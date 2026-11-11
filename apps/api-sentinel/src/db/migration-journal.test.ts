@@ -120,21 +120,34 @@ it.each(['file', 'database'] as const)(
       // transaction source on statements, unknown for those made before it, and an empty record of
       // price history downloads. Saved prices are now kept by source; those saved before, and the
       // lookups made for them, are dropped, since they were only for statements' activity days. It also
-      // adds the owner's profile, with no PIN until one is set.
+      // adds the owner's profile, with no PIN until one is set, and empty Strike balance tables, with
+      // existing exchange accounts including new Strike Stacks automatically.
       const upgradedState = await databaseState(upgraded)
-      const statementsSql = (state: typeof before): string | null | undefined =>
-        state.schema.find((row) => row.name === 'statements')?.sql
-      expect(statementsSql(upgradedState)).toBe(
-        statementsSql(before)?.replace(
+      const tableSql = (state: typeof before, name: string): string | null | undefined =>
+        state.schema.find((row) => row.name === name)?.sql
+      expect(tableSql(upgradedState, 'statements')).toBe(
+        tableSql(before, 'statements')?.replace(
           /\)$/,
           `, \`tx_source\` text CONSTRAINT "statements_tx_source_check" CHECK("tx_source" IN ('electrum', 'node_mempool', 'public_mempool')))`,
         ),
       )
-      const changed = ['statement_counter', 'btc_quote_cache', 'btc_quote_lookups', 'btc_quote_downloads', 'profiles']
+      expect(tableSql(upgradedState, 'exchange_accounts')).toBe(
+        tableSql(before, 'exchange_accounts')?.replace(/\)$/, ', `include_new_stacks` integer DEFAULT true NOT NULL)'),
+      )
+      const changed = [
+        'statement_counter',
+        'btc_quote_cache',
+        'btc_quote_lookups',
+        'btc_quote_downloads',
+        'profiles',
+        'strike_balances',
+        'strike_balance_snapshots',
+      ]
+      const altered = ['statements', 'exchange_accounts']
       expect({
         schema: upgradedState.schema
           .filter((row) => !changed.includes(row.tbl_name))
-          .map((row) => (row.name === 'statements' ? before.schema.find((old) => old.name === row.name) : row)),
+          .map((row) => (altered.includes(row.name) ? before.schema.find((old) => old.name === row.name) : row)),
         data: upgradedState.data
           .filter((table) => !changed.includes(table.table))
           .map((table) => ({
@@ -145,7 +158,12 @@ it.each(['file', 'database'] as const)(
                     expect(tx_source).toBeNull()
                     return row
                   })
-                : table.rows,
+                : table.table === 'exchange_accounts'
+                  ? table.rows.map(({ include_new_stacks, ...row }) => {
+                      expect(include_new_stacks).toBe(1)
+                      return row
+                    })
+                  : table.rows,
           })),
       }).toEqual({
         schema: before.schema.filter((row) => !changed.includes(row.tbl_name)),
@@ -242,11 +260,14 @@ it.each(['legacy', 'drizzle'] as const)(
         'statement_counter',
         'btc_quote_downloads',
         'profiles',
+        'strike_balances',
+        'strike_balance_snapshots',
       ])
+      const altered = ['statements', 'exchange_accounts']
       expect({
         schema: after.schema
           .filter((row) => !addedTables.has(row.tbl_name))
-          .map((row) => (row.name === 'statements' ? before.schema.find((old) => old.name === 'statements') : row)),
+          .map((row) => (altered.includes(row.name) ? before.schema.find((old) => old.name === row.name) : row)),
         data: after.data
           .filter((row) => !addedTables.has(row.table))
           .map((table) => ({
@@ -259,7 +280,12 @@ it.each(['legacy', 'drizzle'] as const)(
                     expect(tx_source).toBeNull()
                     return row
                   })
-                : table.rows,
+                : table.table === 'exchange_accounts'
+                  ? table.rows.map(({ include_new_stacks, ...row }) => {
+                      expect(include_new_stacks).toBe(1)
+                      return row
+                    })
+                  : table.rows,
           })),
       }).toEqual(before)
       await expect(upgraded.all(sql`SELECT * FROM desktop_connection_profiles`)).resolves.toEqual([])

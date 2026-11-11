@@ -3,7 +3,7 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import pino, { type Logger } from 'pino'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { z } from 'zod'
-import { StrikeResponseError, StrikeTransportError, getStrikeBtcBalance, validateStrikeApiKey } from './strike'
+import { StrikeResponseError, StrikeTransportError, getStrikeBalances } from './strike'
 
 async function startSilentServer(options: { sendHeaders: boolean }): Promise<string> {
   const fallbacks = new Set<ReturnType<typeof setTimeout>>()
@@ -68,13 +68,13 @@ describe('Strike client timeout', () => {
       behavior: 'sends nothing',
       sendHeaders: false,
       expectedError: StrikeTransportError,
-      call: (logger: Logger) => validateStrikeApiKey('test-key', logger),
+      call: (logger: Logger) => getStrikeBalances('test-key', logger),
     },
     {
       behavior: 'sends headers then goes quiet',
       sendHeaders: true,
       expectedError: StrikeResponseError,
-      call: (logger: Logger) => getStrikeBtcBalance('test-key', logger),
+      call: (logger: Logger) => getStrikeBalances('test-key', logger),
     },
   ])('times out when Strike $behavior', async ({ sendHeaders, expectedError, call }) => {
     const silentUrl = await startSilentServer({ sendHeaders })

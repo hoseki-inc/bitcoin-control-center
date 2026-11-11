@@ -9,6 +9,7 @@ import {
 import { Link, NavLink, Outlet } from 'react-router'
 import { z } from 'zod'
 import { isDesktop } from '../../mode'
+import { NewStackNotice } from './new-stack-notice'
 import { PublicServerNotice } from './public-server-notice'
 import { ReleaseNotice } from './release-notice'
 import { UserInfo } from './user-info'
@@ -34,6 +35,7 @@ export function AppLayout({ fullWidth }: { fullWidth?: boolean }): JSX.Element {
   const header = (
     <>
       {isDesktop && <PublicServerNotice />}
+      <NewStackNotice />
       <Header logo={logo} menu={menu} userInfo={<UserInfo />} />
     </>
   )

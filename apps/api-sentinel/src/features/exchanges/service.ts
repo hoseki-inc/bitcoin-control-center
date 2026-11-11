@@ -8,7 +8,13 @@ import { nanoid } from 'nanoid'
 import type { Logger } from 'pino'
 import { z } from 'zod'
 import type { SentinelDb } from '../../db/drizzle'
-import { exchangeAccounts, exchangeBalanceSnapshots, exchangeStatementTxs } from '../../db/schema'
+import {
+  exchangeAccounts,
+  exchangeBalanceSnapshots,
+  exchangeStatementTxs,
+  strikeBalanceSnapshots,
+  strikeBalances,
+} from '../../db/schema'
 import { normalizeDbTimestamp } from '../../db/timestamp'
 import { Encrypted } from '../../lib/encrypted'
 import {
@@ -51,7 +57,14 @@ import {
   normalizeKrakenAccountId,
   verifyReconnectIdentity,
 } from './reconnect-identity'
-import { getStrikeBtcBalance, validateStrikeApiKey } from './strike'
+import { type StrikeBalances, getStrikeBalances } from './strike'
+import {
+  type StrikeBalancePart,
+  type StrikeSelection,
+  includedSats,
+  reconcileStrikeBalances,
+  selectStrikeBalances,
+} from './strike-stacks'
 
 export {
   ExchangeAccountMismatchError,
@@ -87,6 +100,17 @@ export interface ExchangeAccountDto {
   balanceAsOf: string | null
   createdAt: string
   connectionStatus: ExchangeConnectionStatus
+}
+
+export interface StrikeBalancesDto {
+  includeNewStacks: boolean
+  balances: StrikeBalancePart[]
+}
+
+export interface NewStrikeStacksDto {
+  accountId: string
+  displayName: string
+  stackNames: string[]
 }
 
 interface BatchRefreshEntry {
@@ -690,26 +714,42 @@ export class ExchangeService {
     },
   )
 
+  /** Reads a Strike account's balances with a key that isn't saved, so someone can choose Stacks first. */
+  public checkStrike = asyncFn(async (apiKey: string): Promise<Result<StrikeBalances, Error>> => {
+    if (!isHeaderSafeApiKey(apiKey)) {
+      return Err(this.invalidCredentialsError('strike'))
+    }
+    const balances = await getStrikeBalances(apiKey, this.logger)
+    if (balances.isErr()) {
+      return Err(this.toSafeConnectError('strike', balances.unwrapErr()))
+    }
+    return Ok(balances.unwrap() ?? { mainSats: ZERO_VALIDATED_SATS, stacks: [] })
+  })
+
   public connectStrike = asyncFn(
     async (args: {
       apiKey: string
       displayName?: string
       replaceAccountId?: string
+      /** Left out when the account had no Stacks to choose from. */
+      selection?: StrikeSelection
     }): Promise<Result<ExchangeAccountDto, Error>> => {
-      const { apiKey, displayName: inputName } = args
+      const { apiKey, displayName: inputName, selection } = args
       this.logger.info('Connecting Strike account via API key')
 
-      if (!isHeaderSafeApiKey(apiKey)) {
-        return Err(this.invalidCredentialsError('strike'))
+      const fetched = await this.checkStrike(apiKey)
+      if (fetched.isErr()) {
+        return Err(fetched.unwrapErr())
       }
 
-      const balancesRes = await validateStrikeApiKey(apiKey, this.logger)
-      if (balancesRes.isErr()) {
-        return Err(this.toSafeConnectError('strike', balancesRes.unwrapErr()))
-      }
-
-      const btcBalance = balancesRes.unwrap().find((b) => b.currency === 'BTC')
-      const balanceSatsRes = btcBalance ? parseBtcBalanceSats(btcBalance.total) : Ok(ZERO_VALIDATED_SATS)
+      // A reconnect without a new selection keeps the account's earlier choices.
+      const replaceAccountId = nonEmpty(args.replaceAccountId)
+      const previous = replaceAccountId === undefined ? null : await this.readStrikeBalances(replaceAccountId)
+      const includeNewStacks = selection?.includeNewStacks ?? previous?.includeNewStacks ?? true
+      const parts = selection
+        ? selectStrikeBalances(fetched.unwrap(), selection)
+        : reconcileStrikeBalances(previous?.balances ?? [], fetched.unwrap(), includeNewStacks)
+      const balanceSatsRes = includedSats(parts)
       if (balanceSatsRes.isErr()) {
         return Err(this.toSafeConnectError('strike', balanceSatsRes.unwrapErr()))
       }
@@ -740,8 +780,11 @@ export class ExchangeService {
         return Err(saved.unwrapErr())
       }
       const { id, createdAt } = saved.unwrap()
+      await this.db.transaction(async (tx) => {
+        await this.writeStrikeParts(tx, id, parts, now, includeNewStacks)
+      })
 
-      this.logger.info({ id, displayName, balanceSats }, 'Strike account connected')
+      this.logger.info({ id, displayName, balanceSats, stackCount: parts.length - 1 }, 'Strike account connected')
       return Ok({
         id,
         exchange: 'strike',
@@ -753,6 +796,76 @@ export class ExchangeService {
       })
     },
   )
+
+  /** The main balance and each Stack as last read, with what counts toward the account's balance. */
+  public async listStrikeBalances(accountId: string): Promise<Result<StrikeBalancesDto, Error>> {
+    const stored = await this.readStrikeBalances(accountId)
+    return stored ? Ok(stored) : Err(new ExchangeUserError('Exchange account not found', 'NOT_FOUND'))
+  }
+
+  /** Changes which parts count toward a Strike account's balance; it settles any new Stacks. */
+  public setStrikeSelection = asyncFn(
+    async (accountId: string, selection: StrikeSelection): Promise<Result<ExchangeAccountDto, Error>> => {
+      const stored = await this.readStrikeBalances(accountId)
+      if (!stored) {
+        return Err(new ExchangeUserError('Exchange account not found', 'NOT_FOUND'))
+      }
+      if (stored.balances.length === 0) {
+        return Err(
+          new ExchangeUserError(
+            "Strike balances haven't been read yet. Refresh the account and try again.",
+            'PRECONDITION_FAILED',
+          ),
+        )
+      }
+      // Freshly read rows, so they can be changed in place.
+      const parts = stored.balances
+      for (const part of parts) {
+        if (part.kind === 'main') {
+          part.included = selection.includeMain
+        } else if (selection.includedStacks.includes(part.name)) {
+          Object.assign(part, { included: true, isNew: false })
+        } else if (selection.excludedStacks.includes(part.name)) {
+          Object.assign(part, { included: false, isNew: false })
+        }
+      }
+      return this.applyStrikeParts(accountId, parts, selection.includeNewStacks)
+    },
+  )
+
+  /** Connected Strike accounts with Stacks that appeared while new Stacks weren't included automatically. */
+  public async listNewStrikeStacks(): Promise<NewStrikeStacksDto[]> {
+    const rows = await this.db
+      .select({ accountId: strikeBalances.accountId, name: strikeBalances.name })
+      .from(strikeBalances)
+      .where(eq(strikeBalances.isNew, true))
+      .orderBy(asc(strikeBalances.name))
+    const accounts = await this.listAccounts('strike')
+    return accounts
+      .filter((account) => account.connectionStatus === 'connected')
+      .map((account) => ({
+        accountId: account.id,
+        displayName: account.displayName,
+        stackNames: rows.filter((row) => row.accountId === account.id).map((row) => row.name),
+      }))
+      .filter((account) => account.stackNames.length > 0)
+  }
+
+  /** Includes or leaves out every new Stack, then stops asking about them. */
+  public settleNewStrikeStacks = asyncFn(async (include: boolean): Promise<Result<void, Error>> => {
+    for (const account of await this.listNewStrikeStacks()) {
+      const stored = await this.readStrikeBalances(account.accountId)
+      if (!stored) {
+        continue
+      }
+      const parts = stored.balances.map((part) => (part.isNew ? { ...part, included: include, isNew: false } : part))
+      const applied = await this.applyStrikeParts(account.accountId, parts, stored.includeNewStacks)
+      if (applied.isErr()) {
+        return Err(applied.unwrapErr())
+      }
+    }
+    return Ok(undefined)
+  })
 
   public connectRobinhood = asyncFn(
     async (args: {
@@ -1074,6 +1187,7 @@ export class ExchangeService {
       }
 
       let balanceSats: ValidatedSats
+      let strikeUpdate: { parts: StrikeBalancePart[]; includeNewStacks: boolean } | undefined
 
       if (provider === 'strike') {
         const apiKey = apiKeyEnc.unwrap().decrypt()
@@ -1081,7 +1195,7 @@ export class ExchangeService {
           return Err(apiKey.unwrapErr())
         }
 
-        const result = await getStrikeBtcBalance(apiKey.unwrap(), this.logger)
+        const result = await getStrikeBalances(apiKey.unwrap(), this.logger)
         if (isAborted()) {
           return Err(new ExchangeRefreshTimeoutError('strike'))
         }
@@ -1097,7 +1211,19 @@ export class ExchangeService {
           }
           return Err(this.toSafeRefreshError('strike', err))
         }
-        balanceSats = result.unwrap()
+        const fetched = result.unwrap()
+        if (!fetched) {
+          return Err(this.toSafeRefreshError('strike', new Error('No BTC balance found in Strike account')))
+        }
+        const stored = await this.readStrikeBalances(accountId)
+        const includeNewStacks = stored?.includeNewStacks ?? true
+        const parts = reconcileStrikeBalances(stored?.balances ?? [], fetched, includeNewStacks)
+        const balanceSatsRes = includedSats(parts)
+        if (balanceSatsRes.isErr()) {
+          return Err(this.toSafeRefreshError('strike', balanceSatsRes.unwrapErr()))
+        }
+        balanceSats = balanceSatsRes.unwrap()
+        strikeUpdate = { parts, includeNewStacks }
       } else if (provider === 'robinhood') {
         const apiKey = apiKeyEnc.unwrap().decrypt()
         if (apiKey.isErr()) {
@@ -1353,6 +1479,9 @@ export class ExchangeService {
             target: [exchangeBalanceSnapshots.accountId, exchangeBalanceSnapshots.timestamp],
             set: { balanceSats },
           })
+        if (strikeUpdate) {
+          await this.writeStrikeParts(tx, accountId, strikeUpdate.parts, now, strikeUpdate.includeNewStacks)
+        }
 
         return true
       })
@@ -2468,6 +2597,85 @@ export class ExchangeService {
       return Err(new ExchangeAccountUnverifiableError('robinhood'))
     }
     return Ok({ externalAccountId: oldId, expectedGeneration })
+  }
+
+  private async readStrikeBalances(accountId: string): Promise<StrikeBalancesDto | null> {
+    const [account] = await this.db
+      .select({ includeNewStacks: exchangeAccounts.includeNewStacks })
+      .from(exchangeAccounts)
+      .where(and(eq(exchangeAccounts.id, accountId), eq(exchangeAccounts.provider, 'strike')))
+    if (!account) {
+      return null
+    }
+    const rows = await this.db
+      .select({
+        kind: strikeBalances.kind,
+        name: strikeBalances.name,
+        balanceSats: strikeBalances.balanceSats,
+        included: strikeBalances.included,
+        isNew: strikeBalances.isNew,
+      })
+      .from(strikeBalances)
+      .where(eq(strikeBalances.accountId, accountId))
+      .orderBy(asc(strikeBalances.kind), asc(strikeBalances.name))
+    return { includeNewStacks: account.includeNewStacks, balances: rows }
+  }
+
+  /** Stores the parts and makes the included total the account's balance from now on. */
+  private async applyStrikeParts(
+    accountId: string,
+    parts: StrikeBalancePart[],
+    includeNewStacks: boolean,
+  ): Promise<Result<ExchangeAccountDto, Error>> {
+    const balanceSatsRes = includedSats(parts)
+    if (balanceSatsRes.isErr()) {
+      return Err(balanceSatsRes.unwrapErr())
+    }
+    const balanceSats = balanceSatsRes.unwrap()
+    const now = new Date().toISOString()
+    await this.db.transaction(async (tx) => {
+      await tx.update(exchangeAccounts).set({ balanceSats, balanceAsOf: now }).where(eq(exchangeAccounts.id, accountId))
+      await tx
+        .insert(exchangeBalanceSnapshots)
+        .values({ accountId, timestamp: now, balanceSats })
+        .onConflictDoUpdate({
+          target: [exchangeBalanceSnapshots.accountId, exchangeBalanceSnapshots.timestamp],
+          set: { balanceSats },
+        })
+      await this.writeStrikeParts(tx, accountId, parts, now, includeNewStacks)
+    })
+    this.historyCache.invalidate(accountId)
+    const account = (await this.listAccounts('strike')).find((row) => row.id === accountId)
+    if (!account) {
+      return Err(new ExchangeUserError('Exchange account not found', 'NOT_FOUND'))
+    }
+    this.logger.info({ accountId, balanceSats }, 'Strike balances updated')
+    return Ok(account)
+  }
+
+  /** Replaces the account's stored parts and records them as of `timestamp`. */
+  private async writeStrikeParts(
+    tx: ExchangeTransaction,
+    accountId: string,
+    parts: StrikeBalancePart[],
+    timestamp: string,
+    includeNewStacks: boolean,
+  ): Promise<void> {
+    await tx.update(exchangeAccounts).set({ includeNewStacks }).where(eq(exchangeAccounts.id, accountId))
+    await tx.delete(strikeBalances).where(eq(strikeBalances.accountId, accountId))
+    await tx.insert(strikeBalances).values(parts.map((part) => ({ accountId, ...part })))
+    await tx
+      .insert(strikeBalanceSnapshots)
+      .values(parts.map(({ isNew: _isNew, ...part }) => ({ accountId, timestamp, ...part })))
+      .onConflictDoUpdate({
+        target: [
+          strikeBalanceSnapshots.accountId,
+          strikeBalanceSnapshots.timestamp,
+          strikeBalanceSnapshots.kind,
+          strikeBalanceSnapshots.name,
+        ],
+        set: { balanceSats: sql`excluded.balance_sats`, included: sql`excluded.included` },
+      })
   }
 
   private async saveConnectedAccount(args: {

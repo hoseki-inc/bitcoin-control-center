@@ -20,6 +20,8 @@ const OWNERS = {
   exchangeAccounts: 'features/exchanges',
   exchangeBalanceSnapshots: 'features/exchanges',
   exchangeStatementTxs: 'features/exchanges',
+  strikeBalanceSnapshots: 'features/exchanges',
+  strikeBalances: 'features/exchanges',
   statements: 'features/statements',
   statementCounter: 'features/statements',
   btcQuoteCache: 'features/price',

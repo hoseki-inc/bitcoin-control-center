@@ -5,6 +5,14 @@ import {
   HStack,
   Heading,
   Icon,
+  IconButton,
+  Modal,
+  ModalBody,
+  ModalCloseButton,
+  ModalContent,
+  ModalFooter,
+  ModalHeader,
+  ModalOverlay,
   Spinner,
   Stack,
   Table,
@@ -13,19 +21,27 @@ import {
   Text,
   Th,
   Thead,
+  Tooltip,
   Tr,
   chakra,
 } from '@chakra-ui/react'
 import { getRecordValue } from '@hoseki/packages/lib'
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { format } from 'date-fns'
+import { LayersIcon } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { ExchangeAccountDetails } from '../../../components/claims/exchange-account-details'
+import {
+  STRIKE_PICKER_DESCRIPTION,
+  STRIKE_PICKER_TITLE,
+  StrikeBalancePicker,
+  useStrikeChoice,
+} from '../../../components/claims/strike/strike-balance-picker'
 import { AccountDetailsSkeleton } from '../../../components/loading/page-skeletons'
 import { parseStrikeCsv } from '../../../lib/strike-csv'
-import { trpc } from '../../../trpc'
+import { type RouterOutput, trpc } from '../../../trpc'
 import { needsExchangeReconnect } from '../../../utils/exchange-connection-status'
 
 const TX_TYPE_COLORS = {
@@ -51,9 +67,14 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const [isDragging, setIsDragging] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null)
+  const [isChoosingStacks, setIsChoosingStacks] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const listQuery = trpc.portalProve.exchanges.strike.list.useQuery()
+  const balancesQuery = trpc.portalProve.exchanges.strike.balances.useQuery(
+    { accountId: accountId ?? '' },
+    { enabled: accountId != null && accountId !== '' },
+  )
   const refreshMutation = trpc.portalProve.exchanges.refreshBalance.useMutation()
   const deleteMutation = trpc.portalProve.exchanges.delete.useMutation()
   const importMutation = trpc.portalProve.exchanges.strike.importStatement.useMutation()
@@ -81,6 +102,8 @@ export function StrikeAccountDetailsPage(): JSX.Element {
 
   const needsReconnect = needsExchangeReconnect(account)
   const accountDisplayName = account.displayName
+  const strikeBalances = balancesQuery.data
+  const hasStacks = strikeBalances?.balances.some((row) => row.kind === 'stack') ?? false
 
   function handleReconnect(): void {
     if (accountId == null || accountId === '') {
@@ -102,7 +125,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
     setIsRefreshing(true)
     try {
       await refreshMutation.mutateAsync({ accountId })
-      await utils.portalProve.exchanges.strike.list.invalidate()
+      await utils.portalProve.exchanges.strike.invalidate()
       await utils.portalProve.exchanges.list.invalidate()
       await utils.portalProve.portfolio.invalidate()
       toast.success('Balance refreshed')
@@ -210,6 +233,24 @@ export function StrikeAccountDetailsPage(): JSX.Element {
       onDelete={() => {
         void handleDelete()
       }}
+      amountAction={
+        hasStacks ? (
+          <Tooltip label="Choose Stacks" hasArrow>
+            <IconButton
+              aria-label="Choose Stacks"
+              icon={<LayersIcon size={14} />}
+              size="xs"
+              h="20px"
+              minW="20px"
+              variant="ghost"
+              color="neutral.500"
+              onClick={() => {
+                setIsChoosingStacks(true)
+              }}
+            />
+          </Tooltip>
+        ) : null
+      }
     >
       <hr />
 
@@ -362,7 +403,85 @@ export function StrikeAccountDetailsPage(): JSX.Element {
           <Spinner mt={4} display="block" mx="auto" />
         )}
       </Box>
+
+      <Modal
+        isOpen={isChoosingStacks}
+        onClose={() => {
+          setIsChoosingStacks(false)
+        }}
+        size="lg"
+        isCentered
+      >
+        <ModalOverlay />
+        {isChoosingStacks && strikeBalances && (
+          <ChooseStacksModalContent
+            accountId={account.id}
+            earlier={strikeBalances}
+            onClose={() => {
+              setIsChoosingStacks(false)
+            }}
+          />
+        )}
+      </Modal>
     </ExchangeAccountDetails>
+  )
+}
+
+/** The connect step's picker, starting from the account's current choices; Save applies them. */
+function ChooseStacksModalContent({
+  accountId,
+  earlier,
+  onClose,
+}: {
+  accountId: string
+  earlier: RouterOutput['portalProve']['exchanges']['strike']['balances']
+  onClose: () => void
+}): JSX.Element {
+  const utils = trpc.useUtils()
+  const setSelection = trpc.portalProve.exchanges.strike.setSelection.useMutation()
+  const choice = useStrikeChoice(earlier.balances, earlier)
+
+  async function save(): Promise<void> {
+    try {
+      await setSelection.mutateAsync({ accountId, selection: choice.selection() })
+      await Promise.all([
+        utils.portalProve.exchanges.strike.invalidate(),
+        utils.portalProve.exchanges.list.invalidate(),
+        utils.portalProve.portfolio.invalidate(),
+      ])
+      onClose()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Couldn't save your choices")
+    }
+  }
+
+  return (
+    <ModalContent>
+      <ModalHeader textStyle="text/lg">{STRIKE_PICKER_TITLE}</ModalHeader>
+      <ModalCloseButton />
+      <ModalBody>
+        <Stack gap={5}>
+          <Text textStyle="text/sm" color="neutral.600">
+            {STRIKE_PICKER_DESCRIPTION}
+          </Text>
+          <StrikeBalancePicker balances={earlier.balances} choice={choice} />
+        </Stack>
+      </ModalBody>
+      <ModalFooter gap={2}>
+        <Button variant="outline" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          isDisabled={choice.included.size === 0}
+          isLoading={setSelection.isLoading}
+          onClick={() => {
+            void save()
+          }}
+        >
+          Save
+        </Button>
+      </ModalFooter>
+    </ModalContent>
   )
 }
 

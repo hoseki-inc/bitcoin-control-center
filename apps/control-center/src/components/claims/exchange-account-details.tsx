@@ -19,6 +19,8 @@ export interface ExchangeAccountDetailsProps {
   onReconnect: () => void
   onRefresh: () => void
   onDelete: () => void
+  /** Shown beside the Amount label while the account is connected. */
+  amountAction?: ReactNode
   children?: ReactNode
 }
 
@@ -36,6 +38,7 @@ export function ExchangeAccountDetails({
   onReconnect,
   onRefresh,
   onDelete,
+  amountAction,
   children,
 }: ExchangeAccountDetailsProps): JSX.Element {
   const removeConfirm = useDisclosure()
@@ -149,7 +152,9 @@ export function ExchangeAccountDetails({
                       <InfoIcon size={14} aria-hidden="true" />
                     </Box>
                   </Tooltip>
-                ) : null}
+                ) : (
+                  amountAction
+                )}
               </HStack>
               {balance === null ? (
                 <Text textStyle="label/sm" color="neutral.400" fontWeight="medium">

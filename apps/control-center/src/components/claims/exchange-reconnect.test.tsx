@@ -512,7 +512,7 @@ it('Strike: transient connect error shows exact retryable toast without navigati
     element: <ConnectStrike />,
     route: '/accounts/verify/strike',
     handle: async (op) => {
-      if (op.path === 'portalProve.exchanges.strike.connect') {
+      if (op.path === 'portalProve.exchanges.strike.check') {
         throw trpcInternalServerError(safeMessage)
       }
       return null
@@ -526,7 +526,7 @@ it('Strike: transient connect error shows exact retryable toast without navigati
 
   await view.fill(displayNameInput, 'My Strike')
   await view.fill(apiKeyInput, 'strike-key-retryable')
-  await view.clickButton('Connect Account')
+  await view.clickButton('Continue')
 
   await vi.waitFor(() => {
     expect(view.toastErrorSpy).toHaveBeenCalledWith(safeMessage)

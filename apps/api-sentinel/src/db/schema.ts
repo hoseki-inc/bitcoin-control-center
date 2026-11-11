@@ -49,6 +49,8 @@ export const exchangeAccounts = sqliteTable(
     createdAt: text('created_at').notNull().default(now),
     externalAccountId: text('external_account_id'),
     credentialsConnectedAt: text('credentials_connected_at'),
+    // Strike only: whether Stacks opened after connecting count toward the balance.
+    includeNewStacks: integer('include_new_stacks', { mode: 'boolean' }).notNull().default(true),
   },
   (table) => [
     check('exchange_accounts_provider_check', sql`${table.provider} IN ('coinbase', 'strike', 'robinhood', 'kraken')`),
@@ -66,6 +68,44 @@ export const exchangeBalanceSnapshots = sqliteTable(
     balanceSats: text('balance_sats').notNull(),
   },
   (table) => [unique('exchange_balance_snapshots_account_id_timestamp_unique').on(table.accountId, table.timestamp)],
+)
+
+/** A Strike account's main BTC balance (kind main, name '') and each open Stack, as last read. */
+export const strikeBalances = sqliteTable(
+  'strike_balances',
+  {
+    accountId: text('account_id')
+      .notNull()
+      .references(() => exchangeAccounts.id, { onDelete: 'cascade' }),
+    kind: text('kind', { enum: ['main', 'stack'] }).notNull(),
+    name: text('name').notNull(),
+    balanceSats: text('balance_sats').notNull(),
+    included: integer('included', { mode: 'boolean' }).notNull(),
+    isNew: integer('is_new', { mode: 'boolean' }).notNull().default(false),
+  },
+  (table) => [
+    primaryKey({ columns: [table.accountId, table.kind, table.name] }),
+    check('strike_balances_kind_check', sql`${table.kind} IN ('main', 'stack')`),
+  ],
+)
+
+/** Each Strike balance part at every refresh, so history can follow which parts are included. */
+export const strikeBalanceSnapshots = sqliteTable(
+  'strike_balance_snapshots',
+  {
+    accountId: text('account_id')
+      .notNull()
+      .references(() => exchangeAccounts.id, { onDelete: 'cascade' }),
+    timestamp: text('timestamp').notNull(),
+    kind: text('kind', { enum: ['main', 'stack'] }).notNull(),
+    name: text('name').notNull(),
+    balanceSats: text('balance_sats').notNull(),
+    included: integer('included', { mode: 'boolean' }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.accountId, table.timestamp, table.kind, table.name] }),
+    check('strike_balance_snapshots_kind_check', sql`${table.kind} IN ('main', 'stack')`),
+  ],
 )
 
 export const statements = sqliteTable(

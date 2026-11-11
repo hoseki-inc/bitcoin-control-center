@@ -1,0 +1,173 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { asc, eq } from 'drizzle-orm'
+import pino from 'pino'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { openDrizzleDatabase } from '../../db/drizzle'
+import { exchangeBalanceSnapshots, strikeBalanceSnapshots } from '../../db/schema'
+import { initEncryption } from '../../lib/encrypted'
+import { ExchangeService } from './service'
+
+initEncryption('11'.repeat(32))
+
+type StrikeBtc = { current?: string; total?: string; stacks?: Array<{ name: string; amount: string }> }
+
+async function setup(initial: StrikeBtc | null) {
+  const directory = mkdtempSync(join(tmpdir(), 'sentinel-strike-'))
+  const logger = pino({ level: 'silent' })
+  const db = await openDrizzleDatabase(directory, logger)
+  let btc = initial
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json(
+        btc
+          ? [
+              { currency: 'USD', current: '5' },
+              { currency: 'BTC', ...btc },
+            ]
+          : [{ currency: 'USD' }],
+      ),
+    ),
+  )
+  onTestFinished(() => {
+    vi.unstubAllGlobals()
+    db.$client.close()
+    rmSync(directory, { recursive: true, force: true })
+  })
+  return {
+    db,
+    service: new ExchangeService({ db, logger }),
+    strike: (next: StrikeBtc | null) => {
+      btc = next
+    },
+  }
+}
+
+const allIncluded = { includeMain: true, includedStacks: [], excludedStacks: [], includeNewStacks: true }
+
+it('checks a key without saving an account', async () => {
+  const { service } = await setup({ current: '0.001', stacks: [{ name: 'House', amount: '0.002' }] })
+  expect((await service.checkStrike('key')).unwrap()).toEqual({
+    mainSats: '100000',
+    stacks: [{ name: 'House', balanceSats: '200000' }],
+  })
+  await expect(service.listAccounts('strike')).resolves.toEqual([])
+})
+
+it('reads the deprecated total when current is missing, and an account without BTC as empty', async () => {
+  const { service, strike } = await setup({ total: '0.5' })
+  expect((await service.checkStrike('key')).unwrap()).toEqual({ mainSats: '50000000', stacks: [] })
+  strike(null)
+  expect((await service.checkStrike('key')).unwrap()).toEqual({ mainSats: '0', stacks: [] })
+})
+
+it('connects with the chosen balances and counts only those', async () => {
+  const { service } = await setup({
+    current: '0.001',
+    stacks: [
+      { name: 'House', amount: '0.002' },
+      { name: 'Travel', amount: '0.0004' },
+    ],
+  })
+  const account = (
+    await service.connectStrike({
+      apiKey: 'key',
+      displayName: 'My Strike',
+      selection: { includeMain: false, includedStacks: ['House'], excludedStacks: ['Travel'], includeNewStacks: false },
+    })
+  ).unwrap()
+  expect(account.balanceSats).toBe('200000')
+  expect((await service.listStrikeBalances(account.id)).unwrap()).toEqual({
+    includeNewStacks: false,
+    balances: [
+      { kind: 'main', name: '', balanceSats: '100000', included: false, isNew: false },
+      { kind: 'stack', name: 'House', balanceSats: '200000', included: true, isNew: false },
+      { kind: 'stack', name: 'Travel', balanceSats: '40000', included: false, isNew: false },
+    ],
+  })
+})
+
+it('includes every Stack on the first refresh of an account connected before Stacks', async () => {
+  const { service, strike } = await setup({ current: '0.001' })
+  const account = (await service.connectStrike({ apiKey: 'key' })).unwrap()
+  strike({ current: '0.001', stacks: [{ name: 'House', amount: '0.002' }] })
+  expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('300000')
+})
+
+it('asks about a new Stack when new Stacks are left out, and includes it once applied', async () => {
+  const { service, strike } = await setup({ current: '0.001' })
+  const account = (
+    await service.connectStrike({ apiKey: 'key', selection: { ...allIncluded, includeNewStacks: false } })
+  ).unwrap()
+  strike({ current: '0.001', stacks: [{ name: 'Vacation', amount: '0.0002' }] })
+  expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('100000')
+  await expect(service.listNewStrikeStacks()).resolves.toEqual([
+    { accountId: account.id, displayName: 'Strike', stackNames: ['Vacation'] },
+  ])
+
+  ;(await service.settleNewStrikeStacks(true)).unwrap()
+  await expect(service.listNewStrikeStacks()).resolves.toEqual([])
+  expect((await service.listAccounts('strike'))[0]?.balanceSats).toBe('120000')
+})
+
+it('keeps a dismissed new Stack out of the balance', async () => {
+  const { service, strike } = await setup({ current: '0.001' })
+  const account = (
+    await service.connectStrike({ apiKey: 'key', selection: { ...allIncluded, includeNewStacks: false } })
+  ).unwrap()
+  strike({ current: '0.001', stacks: [{ name: 'Vacation', amount: '0.0002' }] })
+  await service.refreshBalance(account.id)
+  ;(await service.settleNewStrikeStacks(false)).unwrap()
+  await expect(service.listNewStrikeStacks()).resolves.toEqual([])
+  expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('100000')
+})
+
+it('changes the selection from stored amounts and records the new balance', async () => {
+  const { db, service } = await setup({ current: '0.001', stacks: [{ name: 'House', amount: '0.002' }] })
+  const account = (await service.connectStrike({ apiKey: 'key', selection: allIncluded })).unwrap()
+  const changed = (
+    await service.setStrikeSelection(account.id, {
+      includeMain: true,
+      includedStacks: [],
+      excludedStacks: ['House'],
+      includeNewStacks: false,
+    })
+  ).unwrap()
+  expect(changed.balanceSats).toBe('100000')
+  expect((await service.listStrikeBalances(account.id)).unwrap().includeNewStacks).toBe(false)
+  const snapshots = await db
+    .select({ balanceSats: exchangeBalanceSnapshots.balanceSats })
+    .from(exchangeBalanceSnapshots)
+    .where(eq(exchangeBalanceSnapshots.accountId, account.id))
+    .orderBy(asc(exchangeBalanceSnapshots.timestamp))
+  expect(snapshots.at(-1)?.balanceSats).toBe('100000')
+  const parts = await db
+    .select({ name: strikeBalanceSnapshots.name, included: strikeBalanceSnapshots.included })
+    .from(strikeBalanceSnapshots)
+    .where(eq(strikeBalanceSnapshots.accountId, account.id))
+  expect(parts).toContainEqual({ name: 'House', included: false })
+})
+
+it('keeps earlier choices when reconnecting without a new selection', async () => {
+  const { service } = await setup({ current: '0.001', stacks: [{ name: 'House', amount: '0.002' }] })
+  const account = (
+    await service.connectStrike({
+      apiKey: 'key',
+      selection: { includeMain: true, includedStacks: [], excludedStacks: ['House'], includeNewStacks: true },
+    })
+  ).unwrap()
+  const reconnected = (await service.connectStrike({ apiKey: 'new key', replaceAccountId: account.id })).unwrap()
+  expect(reconnected.balanceSats).toBe('100000')
+})
+
+it("doesn't change a refreshed balance when Strike returns no BTC", async () => {
+  const { service, strike } = await setup({ current: '0.001' })
+  const account = (await service.connectStrike({ apiKey: 'key' })).unwrap()
+  strike(null)
+  expect((await service.refreshBalance(account.id)).unwrapErr().message).toBe(
+    "Couldn't refresh your Strike balance right now. Please try again.",
+  )
+  expect((await service.listAccounts('strike'))[0]?.balanceSats).toBe('100000')
+})

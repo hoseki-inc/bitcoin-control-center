@@ -110,6 +110,9 @@ function rebuildTable(table: string): string {
           `ALTER TABLE ${table}_new ADD COLUMN tx_source TEXT CHECK(tx_source IN ('electrum', 'node_mempool', 'public_mempool'));`,
         ]
       : []),
+    ...(table === 'exchange_accounts'
+      ? [`ALTER TABLE ${table}_new ADD COLUMN include_new_stacks INTEGER NOT NULL DEFAULT 1;`]
+      : []),
     `INSERT INTO ${table}_new SELECT * FROM ${table};`,
     `DROP TABLE ${table};`,
     `ALTER TABLE ${table}_new RENAME TO ${table};`,

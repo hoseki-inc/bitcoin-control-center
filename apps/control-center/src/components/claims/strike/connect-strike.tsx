@@ -20,8 +20,17 @@ import { z } from 'zod'
 import { parseNavigationState } from '../../../lib/navigation-state'
 import { type RouterOutput, trpc } from '../../../trpc'
 import { ExchangeConnected, ExchangeConnecting } from '../exchange-connection'
+import {
+  STRIKE_PICKER_DESCRIPTION,
+  STRIKE_PICKER_TITLE,
+  StrikeBalancePicker,
+  type StrikeSelection,
+  useStrikeChoice,
+} from './strike-balance-picker'
 
 type ConnectedAccount = RouterOutput['portalProve']['exchanges']['strike']['connect']
+type CheckedBalances = RouterOutput['portalProve']['exchanges']['strike']['check']
+type EarlierBalances = RouterOutput['portalProve']['exchanges']['strike']['balances']
 
 const strikeFormSchema = z.object({
   apiKey: z.string().min(1, 'API Key is required'),
@@ -30,7 +39,8 @@ const strikeFormSchema = z.object({
 
 type StrikeFormData = z.infer<typeof strikeFormSchema>
 
-type Step = 'form' | 'loading' | 'success'
+// The key is checked before anything is saved, so someone can choose Stacks first.
+type Step = 'form' | 'checking' | 'choose' | 'loading' | 'success'
 
 export function ConnectStrike(): JSX.Element {
   const navigate = useNavigate()
@@ -41,9 +51,16 @@ export function ConnectStrike(): JSX.Element {
   const isReconnect = Boolean(replaceAccountId)
   const [step, setStep] = useState<Step>('form')
   const [connectedAccount, setConnectedAccount] = useState<ConnectedAccount | null>(null)
+  const [submitted, setSubmitted] = useState<{ form: StrikeFormData; balances: CheckedBalances } | null>(null)
 
   const utils = trpc.useUtils()
+  const checkMutation = trpc.portalProve.exchanges.strike.check.useMutation()
   const connectMutation = trpc.portalProve.exchanges.strike.connect.useMutation()
+  // A reconnect starts from the account's earlier choices.
+  const earlierQuery = trpc.portalProve.exchanges.strike.balances.useQuery(
+    { accountId: replaceAccountId ?? '' },
+    { enabled: isReconnect },
+  )
 
   const {
     register,
@@ -54,24 +71,64 @@ export function ConnectStrike(): JSX.Element {
     defaultValues: { apiKey: '', displayName: routeState?.displayName ?? '' },
   })
 
-  async function onSubmit(data: StrikeFormData): Promise<void> {
+  async function connect(data: StrikeFormData, selection?: StrikeSelection): Promise<void> {
     setStep('loading')
     try {
       const account = await connectMutation.mutateAsync({
         apiKey: data.apiKey,
         displayName: data.displayName,
         replaceAccountId,
+        selection,
       })
       setConnectedAccount(account)
       setStep('success')
       // Invalidate cached control center data so charts refresh with new exchange data
       void utils.portalProve.portfolio.getData.invalidate()
       void utils.portalProve.exchanges.list.invalidate()
+      void utils.portalProve.exchanges.strike.invalidate()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to connect Strike account'
+      toast.error(message)
+      setStep(selection ? 'choose' : 'form')
+    }
+  }
+
+  async function onSubmit(data: StrikeFormData): Promise<void> {
+    setStep('checking')
+    try {
+      const balances = await checkMutation.mutateAsync({ apiKey: data.apiKey })
+      if (balances.stacks.length === 0) {
+        await connect(data)
+        return
+      }
+      setSubmitted({ form: data, balances })
+      setStep('choose')
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to connect Strike account'
       toast.error(message)
       setStep('form')
     }
+  }
+
+  // A reconnect waits for the earlier choices so the picker can start from them.
+  if (step === 'checking' || (step === 'choose' && isReconnect && earlierQuery.isLoading)) {
+    return <ExchangeConnecting exchange="strike" />
+  }
+
+  if (step === 'choose' && submitted) {
+    return (
+      <ChooseStrikeBalances
+        balances={submitted.balances}
+        earlier={earlierQuery.data}
+        isReconnect={isReconnect}
+        onBack={() => {
+          setStep('form')
+        }}
+        onConnect={(selection) => {
+          void connect(submitted.form, selection)
+        }}
+      />
+    )
   }
 
   if (step === 'loading') {
@@ -181,9 +238,63 @@ export function ConnectStrike(): JSX.Element {
               Cancel
             </Button>
           }
-          rightButton={<Button type="submit">{isReconnect ? 'Reconnect Account' : 'Connect Account'}</Button>}
+          rightButton={<Button type="submit">Continue</Button>}
         />
       </form>
+    </ClaimConnectionWrapper>
+  )
+}
+
+function ChooseStrikeBalances({
+  balances,
+  earlier,
+  isReconnect,
+  onBack,
+  onConnect,
+}: {
+  balances: CheckedBalances
+  earlier: EarlierBalances | undefined
+  isReconnect: boolean
+  onBack: () => void
+  onConnect: (selection: StrikeSelection) => void
+}): JSX.Element {
+  const rows = [
+    { kind: 'main' as const, name: '', balanceSats: balances.mainSats },
+    ...balances.stacks.map((stack) => ({ kind: 'stack' as const, ...stack })),
+  ]
+  const choice = useStrikeChoice(rows, earlier)
+
+  return (
+    <ClaimConnectionWrapper>
+      <Stack gap={6} pt={8} pb={WizardFooter.padding}>
+        <Flex align="center" gap={3}>
+          <img src="/images/exchanges/strike-icon.svg" alt="Strike" style={{ height: '32px' }} />
+          <Heading as="h1" textStyle="text/2xl" fontWeight="medium" color="neutral.900">
+            {STRIKE_PICKER_TITLE}
+          </Heading>
+        </Flex>
+        <Text textStyle="text/md" color="neutral.600">
+          {STRIKE_PICKER_DESCRIPTION}
+        </Text>
+        <StrikeBalancePicker balances={rows} choice={choice} />
+      </Stack>
+      <WizardFooter
+        leftButton={
+          <Button variant="outline" onClick={onBack}>
+            Back
+          </Button>
+        }
+        rightButton={
+          <Button
+            isDisabled={choice.included.size === 0}
+            onClick={() => {
+              onConnect(choice.selection())
+            }}
+          >
+            {isReconnect ? 'Reconnect Account' : 'Connect Account'}
+          </Button>
+        }
+      />
     </ClaimConnectionWrapper>
   )
 }
