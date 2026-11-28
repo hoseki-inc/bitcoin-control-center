@@ -4,7 +4,11 @@ import { closeSync, existsSync, mkdirSync, openSync, rmSync, statSync, writeFile
 import { type IncomingMessage, type Server, type ServerResponse, createServer, request } from 'node:http'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
+import { parseUnknown } from '@hoseki/packages/result'
+import { encodeHwAppBtcSignature } from '@hoseki/packages/ui/wallet-ui/ledger/ledger-utils'
+import { Verifier } from 'bip322-js'
 import { describe, it } from 'vitest'
+import { z } from 'zod'
 import { ChildEnv, runCommandResult, startGroup } from '../process'
 import {
   BridgeRecordSchema,
@@ -21,7 +25,6 @@ import {
   readJsonFile,
   readProcessesFile,
   runPaths,
-  stopOwnGroup,
   stopProcess,
   stopRecordedGroups,
   wait,
@@ -32,12 +35,15 @@ import {
   ApduQueue,
   type Bridge,
   type BridgeControl,
+  type BridgeSession,
   SHIM_FILE,
   bridgeControl,
   injectShim,
+  speculosApdu,
   startBridge,
 } from './ledger-bridge'
 import type { ScreenElement, SpeculosApi } from './ledger-driver'
+import { mutateBadSignature } from './ledger-fault'
 import { SHIM_ROUTE } from './webhid-shim'
 
 interface HeldSender {
@@ -77,11 +83,17 @@ const settle = async (): Promise<void> => {
   await wait(5)
 }
 
+const openOk = (queue: ApduQueue): BridgeSession => {
+  const opened = queue.openSession()
+  assert.equal(opened.ok, true, opened.ok ? '' : opened.error)
+  return opened.session
+}
+
 describe('ApduQueue', { timeout: 15_000 }, () => {
   it('forwards one APDU at a time, in order', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const { sessionId } = queue.openSession()
+    const { sessionId } = openOk(queue)
     const answers = ['01', '02', '03'].map(async (apdu) =>
       queue.submit({ sessionId, channel: 1, apdu: Buffer.from(apdu, 'hex') }),
     )
@@ -104,18 +116,17 @@ describe('ApduQueue', { timeout: 15_000 }, () => {
   it('after SW 0xE000 lets only the same generation, session and channel go next', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const { sessionId } = queue.openSession()
+    const { sessionId } = openOk(queue)
     const first = queue.submit({ sessionId, channel: 7, apdu: Buffer.from('a1', 'hex') })
     await settle()
-    // Queued while the first waits: another channel of the same page, then the continuation.
     const other = queue.submit({ sessionId, channel: 8, apdu: Buffer.from('b1', 'hex') })
-    const continuation = queue.submit({ sessionId, channel: 7, apdu: Buffer.from('a2', 'hex') })
+    const continuation = queue.submit({ sessionId, channel: 7, apdu: Buffer.from('f80100000100', 'hex') })
     device.answer('e000')
     await settle()
-    assert.deepEqual(device.sent, ['a1', 'a2'])
+    assert.deepEqual(device.sent, ['a1', 'f80100000100'])
     device.answer('9000')
     await settle()
-    assert.deepEqual(device.sent, ['a1', 'a2', 'b1'])
+    assert.deepEqual(device.sent, ['a1', 'f80100000100', 'b1'])
     device.answer('9000')
     const done = await Promise.all([first, continuation, other])
     assert.deepEqual(
@@ -124,16 +135,15 @@ describe('ApduQueue', { timeout: 15_000 }, () => {
     )
   })
 
-  it('gives the device to the newest session and refuses the older one with 409, lock and all', async () => {
+  it('gives the device to the newest session and refuses the older one with 409 after a terminal reply, and detaches cleanly', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const old = queue.openSession()
-    const interrupted = queue.submit({ sessionId: old.sessionId, channel: 1, apdu: Buffer.from('a1', 'hex') })
+    const old = openOk(queue)
+    const finished = queue.submit({ sessionId: old.sessionId, channel: 1, apdu: Buffer.from('a1', 'hex') })
     await settle()
-    device.answer('e000')
-    assert.equal((await interrupted).status, 200)
-    // A reload: the new page's session takes over, and the old page's continuation no longer counts.
-    const fresh = queue.openSession()
+    device.answer('9000')
+    assert.equal((await finished).status, 200)
+    const fresh = openOk(queue)
     const late = await queue.submit({ sessionId: old.sessionId, channel: 1, apdu: Buffer.from('a2', 'hex') })
     assert.deepEqual(late, { status: 409, error: 'another page now owns the Ledger' })
     const mine = queue.submit({ sessionId: fresh.sessionId, channel: 2, apdu: Buffer.from('c1', 'hex') })
@@ -142,74 +152,301 @@ describe('ApduQueue', { timeout: 15_000 }, () => {
     assert.equal((await mine).status, 200)
     assert.deepEqual(device.sent, ['a1', 'c1'])
 
-    // Detaching ends every session and starts a new generation.
     const waiting = queue.submit({ sessionId: fresh.sessionId, channel: 2, apdu: Buffer.from('c2', 'hex') })
     const blocker = queue.submit({ sessionId: fresh.sessionId, channel: 2, apdu: Buffer.from('c3', 'hex') })
     await settle()
-    queue.detach()
-    // The page no longer owns the device, so it hears 409 at once, not the 200 Speculos sends later.
-    assert.equal((await waiting).status, 409)
-    assert.equal((await blocker).status, 409)
+    queue.disconnect()
+    assert.deepEqual(await waiting, { status: 409, error: 'the Ledger was disconnected' })
+    assert.deepEqual(await blocker, { status: 409, error: 'the Ledger was disconnected' })
     device.answer('9000')
-    assert.equal(queue.openSession().generation, fresh.generation + 1)
+    await settle()
+    assert.equal(queue.quarantineStatus(), null)
+    const detachedGen = queue.generation
+    assert.equal(queue.disconnect(), false)
+    assert.equal(queue.generation, detachedGen)
+    assert.deepEqual(queue.setFault('ok'), { ok: true })
+    assert.equal(openOk(queue).generation, fresh.generation + 2)
   })
 
-  it('answers a page taken over mid-APDU at once, and a late 0xE000 from it never locks out the new owner', async () => {
+  it('answers a page taken over mid-APDU at once, and quarantines if that superseded APDU returns late 0xE000', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const old = queue.openSession()
+    const old = openOk(queue)
     const inFlight = queue.submit({ sessionId: old.sessionId, channel: 1, apdu: Buffer.from('a1', 'hex') })
     await settle()
-    const fresh = queue.openSession()
+    const fresh = openOk(queue)
     // Answered before Speculos is: the old page no longer owns the device.
     assert.deepEqual(await inFlight, { status: 409, error: 'another page now owns the Ledger' })
     const mine = queue.submit({ sessionId: fresh.sessionId, channel: 2, apdu: Buffer.from('b1', 'hex') })
     await settle()
     device.answer('e000')
     await settle()
-    assert.deepEqual(device.sent, ['a1', 'b1'])
-    device.answer('9000')
-    assert.equal((await mine).status, 200)
+    assert.equal((await mine).status, 409)
+    assert.equal(queue.quarantineStatus()?.reason, 'continuation-lost')
+    assert.deepEqual(device.sent, ['a1'])
   })
 
-  it('ignores a late 0xE000 from an APDU whose page left, so another channel still goes', async () => {
+  it('quarantines on a late 0xE000 from an APDU whose page left, answering other channels 409 immediately', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const { sessionId } = queue.openSession()
+    const { sessionId } = openOk(queue)
     const left = new AbortController()
     const gone = queue.submit({ sessionId, channel: 7, apdu: Buffer.from('a1', 'hex') }, left.signal)
     await settle()
     left.abort()
+    assert.deepEqual(await gone, { status: 499, error: 'the page went away' })
     const other = queue.submit({ sessionId, channel: 8, apdu: Buffer.from('b1', 'hex') })
     device.answer('e000')
-    assert.deepEqual(await gone, { status: 499, error: 'the page went away' })
     await settle()
-    assert.deepEqual(device.sent, ['a1', 'b1'])
-    device.answer('9000')
-    assert.equal((await other).status, 200)
+    assert.equal((await other).status, 409)
+    assert.equal(queue.quarantineStatus()?.reason, 'continuation-lost')
+    assert.deepEqual(device.sent, ['a1'])
   })
 
-  it('drops the interrupt lock when a new page takes over after the 0xE000 answer', async () => {
+  it('quarantines when a new page opens the Ledger while a continuation is owed', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const old = queue.openSession()
+    const old = openOk(queue)
     const first = queue.submit({ sessionId: old.sessionId, channel: 1, apdu: Buffer.from('a1', 'hex') })
     await settle()
     device.answer('e000')
     assert.equal((await first).status, 200)
-    const fresh = queue.openSession()
-    const mine = queue.submit({ sessionId: fresh.sessionId, channel: 2, apdu: Buffer.from('b1', 'hex') })
+    assert.notEqual(queue.awaitingContinuation(), null)
+    const takeover = queue.openSession()
+    assert.equal(takeover.ok, false)
+    assert.match(takeover.error, /the Ledger is quarantined: continuation-lost/)
+    assert.equal(queue.quarantineStatus()?.reason, 'continuation-lost')
+    assert.equal(queue.setFault('ok').ok, false)
+    assert.deepEqual(device.sent, ['a1'])
+  })
+
+  it('quarantines on a malformed continuation under the lock, and forwards unsolicited F8 01 with no lock', async () => {
+    const device = heldSender()
+    const queue = new ApduQueue(device.send)
+    const { sessionId } = openOk(queue)
+    const unsolicited = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('f801000000', 'hex') })
     await settle()
-    assert.deepEqual(device.sent, ['a1', 'b1'])
+    assert.deepEqual(device.sent, ['f801000000'])
+    device.answer('6e00')
+    assert.equal((await unsolicited).status, 200)
+
+    const root = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e110000000', 'hex') })
+    await settle()
+    device.answer('e000')
+    assert.equal((await root).status, 200)
+    const waiter = queue.submit({ sessionId, channel: 2, apdu: Buffer.from('b001000000', 'hex') })
+    const malformed = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('f801000002aa', 'hex') })
+    assert.equal((await malformed).status, 409)
+    assert.equal((await waiter).status, 409)
+    assert.equal(queue.quarantineStatus()?.reason, 'continuation-lost')
+    assert.deepEqual(device.sent, ['f801000000', 'e110000000'])
+  })
+
+  it('quarantines when disconnected while a continuation is owed', async () => {
+    const device = heldSender()
+    const queue = new ApduQueue(device.send)
+    const { sessionId } = openOk(queue)
+    const root = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e110000000', 'hex') })
+    await settle()
+    device.answer('e000')
+    assert.equal((await root).status, 200)
+    queue.disconnect()
+    assert.equal(queue.quarantineStatus()?.reason, 'continuation-lost')
+    assert.equal(queue.setFault('ok').ok, false)
+  })
+
+  it('short-circuits locked and wrong-app with 5515 and 6d00, enforces in-flight and detached fault rules', async () => {
+    const device = heldSender()
+    let dispatches = 0
+    const queue = new ApduQueue(device.send, () => {
+      dispatches += 1
+    })
+    const { sessionId } = openOk(queue)
+    assert.deepEqual(queue.setFault('locked'), { ok: true })
+    const locked = await queue.submit({ sessionId, channel: 1, apdu: Buffer.from('b001000000', 'hex') })
+    assert.deepEqual(locked, { status: 200, data: Buffer.from('5515', 'hex') })
+    assert.deepEqual(device.sent, [])
+    assert.equal(dispatches, 0)
+
+    assert.deepEqual(queue.setFault('wrong-app'), { ok: true })
+    const fresh = openOk(queue)
+    const wrongApp = await queue.submit({
+      sessionId: fresh.sessionId,
+      channel: 1,
+      apdu: Buffer.from('b001000000', 'hex'),
+    })
+    assert.deepEqual(wrongApp, { status: 200, data: Buffer.from('6d00', 'hex') })
+    assert.deepEqual(device.sent, [])
+    assert.equal(dispatches, 0)
+
+    assert.deepEqual(queue.setFault('ok'), { ok: true })
+    const live = queue.submit({ sessionId: fresh.sessionId, channel: 1, apdu: Buffer.from('b001000000', 'hex') })
+    await settle()
+    assert.equal(queue.setFault('locked').ok, false)
+    assert.deepEqual(queue.setFault('ok'), { ok: true })
     device.answer('9000')
-    assert.equal((await mine).status, 200)
+    assert.deepEqual(await live, { status: 200, data: Buffer.from('9000', 'hex') })
+
+    const root = queue.submit({ sessionId: fresh.sessionId, channel: 1, apdu: Buffer.from('e110000000', 'hex') })
+    await settle()
+    device.answer('e000')
+    assert.equal((await root).status, 200)
+    assert.equal(queue.setFault('locked').ok, false)
+    assert.deepEqual(queue.setFault('ok'), { ok: true })
+    const cont = queue.submit({ sessionId: fresh.sessionId, channel: 1, apdu: Buffer.from('f801000000', 'hex') })
+    await settle()
+    device.answer('9000')
+    assert.equal((await cont).status, 200)
+
+    queue.disconnect()
+    const detachedFault = queue.setFault('locked')
+    assert.equal(detachedFault.ok, false)
+    assert.match(detachedFault.error, /fault --device ledger --mode ok/)
+  })
+
+  it('mutates only terminal 9000 of SIGN_MESSAGE under bad-sig, verifies captured Flex signature false without throwing, and fails closed on mismatch without quarantining', async () => {
+    // A signature captured from Speculos Flex (app-bitcoin 2.5.1) at m/84'/0'/0'/0/0.
+    const address = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
+    const message =
+      'I, the owner, affirm sole control of this account. No other third-party claims/access permitted. Ownership revocable solely by me. ID=9nQurUa5DFGSQVgVEYE9Y'
+    const rawHex =
+      '1fcc9635e0f506853499422d329a01cb8e58dc4d4e7dd774ceb2f039f8f41ed4bc4db655cd56046f65a1a4d0f458d3c20d7a409725ba421756981e7d5ee9f9a8b49000'
+    const rawBuf = Buffer.from(rawHex, 'hex')
+    const encodeRaw = (buf: Buffer): string =>
+      encodeHwAppBtcSignature({
+        v: (buf[0] ?? 0) - 31,
+        r: buf.subarray(1, 33).toString('hex'),
+        s: buf.subarray(33, 65).toString('hex'),
+      })
+    assert.equal(Verifier.verifySignature(address, message, encodeRaw(rawBuf), false), true)
+
+    const device = heldSender()
+    const queue = new ApduQueue(device.send)
+    const { sessionId } = openOk(queue)
+    assert.deepEqual(queue.setFault('bad-sig'), { ok: true })
+
+    const root = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e11000000100', 'hex') })
+    await settle()
+    device.answer('e000')
+    assert.equal((await root).status, 200)
+    const cont = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('f80100000100', 'hex') })
+    await settle()
+    device.answer(rawHex)
+    const signed = await cont
+    assert.equal(signed.status, 200)
+    assert.equal(signed.data.length, 67)
+    assert.deepEqual(signed.data.subarray(0, 64), rawBuf.subarray(0, 64))
+    assert.equal(signed.data[64], (rawBuf[64] ?? 0) ^ 0x01)
+    assert.deepEqual(signed.data.subarray(65, 67), Buffer.from('9000', 'hex'))
+    assert.equal(Verifier.verifySignature(address, message, encodeRaw(signed.data), false), false)
+
+    for (const apduHex of ['e100000000', 'e104000000', 'b001000000']) {
+      const req = queue.submit({ sessionId, channel: 1, apdu: Buffer.from(apduHex, 'hex') })
+      await settle()
+      device.answer(rawHex)
+      const ans = await req
+      assert.equal(ans.status, 200)
+      assert.equal(ans.data.toString('hex'), rawHex, apduHex)
+    }
+
+    const psbtRoot = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e10400000100', 'hex') })
+    await settle()
+    device.answer('e000')
+    assert.equal((await psbtRoot).status, 200)
+    const psbtCont = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('f80100000100', 'hex') })
+    await settle()
+    device.answer(rawHex)
+    const psbtDone = await psbtCont
+    assert.equal(psbtDone.status, 200)
+    assert.equal(psbtDone.data.toString('hex'), rawHex)
+
+    const rejected = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e110000000', 'hex') })
+    await settle()
+    device.answer('6985')
+    assert.deepEqual(await rejected, { status: 200, data: Buffer.from('6985', 'hex') })
+
+    const badLayout = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e110000000', 'hex') })
+    await settle()
+    device.answer('9000')
+    const mismatch = await badLayout
+    assert.equal(mismatch.status, 502)
+    assert.match(mismatch.error, /bad-sig expected 67-byte/)
+    assert.equal(queue.quarantineStatus(), null)
+
+    const sOne = Buffer.concat([
+      Buffer.from([32]),
+      Buffer.alloc(32, 0x11),
+      Buffer.alloc(31, 0x00),
+      Buffer.from([0x01]),
+      Buffer.from([0x90, 0x00]),
+    ])
+    const guarded = mutateBadSignature(sOne).expect('s=1 mutates safely')
+    assert.equal(guarded[64], 0x03)
+    assert.equal(mutateBadSignature(Buffer.concat([Buffer.from([33]), sOne.subarray(1)])).isErr(), true)
+  })
+
+  it('quarantines on empty or 1-byte upstream replies and never forwards a second command', async () => {
+    for (const shortHex of ['', 'aa']) {
+      let calls = 0
+      const speculos = await serve((req, res) => {
+        calls += 1
+        req.resume()
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ data: shortHex }))
+        })
+      })
+      try {
+        const queue = new ApduQueue(speculosApdu(speculos.url))
+        const { sessionId } = openOk(queue)
+        const first = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('b001000000', 'hex') })
+        const second = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('b001000000', 'hex') })
+        assert.equal((await first).status, 502, `shortHex=${shortHex}`)
+        assert.equal((await second).status, 409, `shortHex=${shortHex}`)
+        assert.equal(queue.quarantineStatus()?.reason, 'upstream-uncertain')
+        assert.equal(calls, 1)
+      } finally {
+        await close(speculos.server)
+      }
+    }
+  })
+
+  it('does not quarantine a disconnect while a continuation is on the device (lock clears at dispatch)', async () => {
+    const device = heldSender()
+    const queue = new ApduQueue(device.send)
+    const opened = queue.openSession()
+    assert.equal(opened.ok, true)
+    const { sessionId } = opened.session
+    const root = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('e11000000100', 'hex') })
+    await settle()
+    device.answer('e000')
+    assert.equal((await root).status, 200)
+    const promptApdu = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('f80100000100', 'hex') })
+    await settle()
+    queue.disconnect()
+    assert.deepEqual(await promptApdu, { status: 409, error: 'the Ledger was disconnected' })
+    assert.equal(queue.quarantineStatus(), null)
+    device.answer('6985')
+    await settle()
+    assert.equal(queue.quarantineStatus(), null)
+    assert.deepEqual(queue.setFault('ok'), { ok: true })
+    const replugged = queue.openSession()
+    assert.equal(replugged.ok, true)
+    const after = queue.submit({
+      sessionId: replugged.session.sessionId,
+      channel: 1,
+      apdu: Buffer.from('b001000000', 'hex'),
+    })
+    await settle()
+    device.answer('9000')
+    assert.equal((await after).status, 200)
   })
 
   it('refuses a stale page at once even while the device is busy', async () => {
     const device = heldSender()
     const queue = new ApduQueue(device.send)
-    const old = queue.openSession()
-    const fresh = queue.openSession()
+    const old = openOk(queue)
+    const fresh = openOk(queue)
     const busy = queue.submit({ sessionId: fresh.sessionId, channel: 1, apdu: Buffer.from('a1', 'hex') })
     await settle()
     // Not queued behind the prompt on the device: refused straight away.
@@ -221,7 +458,7 @@ describe('ApduQueue', { timeout: 15_000 }, () => {
     assert.equal((await busy).status, 200)
   })
 
-  it('answers 499 for an APDU whose page left, queued or on the device, and 502 when Speculos fails', async () => {
+  it('answers 499 at once for an APDU whose page left, and 502 + quarantine when Speculos fails', async () => {
     const device = heldSender()
     let failNext = false
     const queue = new ApduQueue(async (apdu) => {
@@ -230,7 +467,7 @@ describe('ApduQueue', { timeout: 15_000 }, () => {
       }
       return device.send(apdu)
     })
-    const { sessionId } = queue.openSession()
+    const { sessionId } = openOk(queue)
     const onDevice = new AbortController()
     const queued = new AbortController()
     const busy = queue.submit({ sessionId, channel: 1, apdu: Buffer.from('01', 'hex') }, onDevice.signal)
@@ -239,14 +476,17 @@ describe('ApduQueue', { timeout: 15_000 }, () => {
     queued.abort()
     assert.deepEqual(await behind, { status: 499, error: 'the page went away' })
     onDevice.abort()
+    assert.deepEqual(await busy, { status: 499, error: 'the page went away' })
     assert.equal(queue.current()?.aborted, true)
     device.answer('6985')
-    assert.deepEqual(await busy, { status: 499, error: 'the page went away' })
+    await settle()
     failNext = true
     assert.deepEqual(await queue.submit({ sessionId, channel: 1, apdu: Buffer.from('03', 'hex') }), {
       status: 502,
       error: 'Speculos gone',
     })
+    assert.equal(queue.quarantineStatus()?.reason, 'upstream-uncertain')
+    assert.equal((await queue.submit({ sessionId, channel: 1, apdu: Buffer.from('04', 'hex') })).status, 409)
   })
 })
 
@@ -507,6 +747,8 @@ describe('drive proxy', { timeout: 20_000 }, () => {
         const answer = await raw(`${drive}${SHIM_ROUTE}/${path}`, { method, headers: forged })
         assert.equal(answer.status, 403, `${method} ${path}`)
       }
+      assert.equal((await raw(`${drive}${SHIM_FILE}`, { headers: forged })).status, 403)
+      assert.equal((await raw(`${drive}${SHIM_FILE}`)).status, 200)
       // Another port on loopback is another origin too.
       const otherPort = await raw(`${drive}${SHIM_ROUTE}/session`, { headers: { host: `127.0.0.1:${port + 1}` } })
       assert.equal(otherPort.status, 403)
@@ -572,24 +814,103 @@ describe('control port', { timeout: 20_000 }, () => {
       const viaDrive = await raw(`${drive}/press`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
       assert.match(viaDrive.body.toString('utf8'), /"url":"\/press"/)
 
-      const status = await bridgeControl({
+      const ctrl = bridgeControl({
         pid: 1,
         drivePort: bridge.drivePort,
         controlPort: bridge.controlPort,
         token,
-      }).status()
-      assert.deepEqual(status, { model: 'flex', mode: 'manual', generation: 1, queued: 0, inFlight: null })
+      })
+      const status = await ctrl.status()
+      assert.deepEqual(status, {
+        model: 'flex',
+        mode: 'manual',
+        generation: 1,
+        fault: 'ok',
+        attached: true,
+        awaitingContinuation: null,
+        quarantine: null,
+        queued: 0,
+        inFlight: null,
+      })
       assert.equal(
         (await raw(`${control}/press`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: '{bad' }))
           .status,
         400,
       )
+      const statusNow = async (): Promise<string> =>
+        (await raw(`${control}/status`, { headers: { authorization: `Bearer ${token}` } })).body.toString('utf8')
+      const beforeStatus = await statusNow()
+      for (const body of ['{bad', '{}', '{"mode":"bogus"}', '{"mode":"locked","extra":1}']) {
+        const badFault = await raw(`${control}/fault`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}` },
+          body,
+        })
+        assert.equal(badFault.status, 400, body)
+        assert.equal(await statusNow(), beforeStatus)
+      }
+      for (const body of ['{bad', '{"extra":1}']) {
+        const badDisconnect = await raw(`${control}/disconnect`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}` },
+          body,
+        })
+        assert.equal(badDisconnect.status, 400, body)
+        assert.equal(await statusNow(), beforeStatus)
+      }
+      const mismatch = await raw(`${drive}${SHIM_ROUTE}/session`, {
+        method: 'POST',
+        headers: { origin: drive },
+        body: 'generation=99',
+      })
+      assert.equal(mismatch.status, 409)
+      assert.equal(bridge.queue.owner, null)
+
+      bridge.queue.quarantine('abandoned-screen', 'test')
+      const pressQuarantined = await raw(`${control}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: '{}',
+      })
+      assert.equal(pressQuarantined.status, 409)
+      assert.match(pressQuarantined.body.toString('utf8'), /the Ledger is quarantined: abandoned-screen/)
     })
   })
 
-  it('turns auto-approve off at the first manual press', async () => {
+  it('refuses queued manual press and reject with 409 after quarantine with zero device calls, and aborts manual approve on disconnect', async () => {
     const sentinel = await serve(fakeSentinel)
+    let releaseShot = (): void => {}
+    let shotEntered = false
+    let screenCallsAfterQuarantine = 0
+    let actionCallsAfterQuarantine = 0
+    let quarantined = false
+    const heldApi: SpeculosApi = {
+      screen: async () => {
+        if (quarantined) {
+          screenCallsAfterQuarantine += 1
+        }
+        return [box('Bitcoin', 0, 0, 10, 10)]
+      },
+      screenshot: async () =>
+        new Promise<Buffer>((done) => {
+          shotEntered = true
+          releaseShot = () => {
+            done(Buffer.from('png'))
+          }
+        }),
+      button: async () => {
+        if (quarantined) {
+          actionCallsAfterQuarantine += 1
+        }
+      },
+      finger: async () => {
+        if (quarantined) {
+          actionCallsAfterQuarantine += 1
+        }
+      },
+    }
     const token = randomBytes(32).toString('hex')
+    let driveQueued = 0
     const bridge = await startBridge({
       target: sentinel.url,
       speculosUrl: 'http://127.0.0.1:1',
@@ -597,23 +918,98 @@ describe('control port', { timeout: 20_000 }, () => {
       mode: 'auto',
       token,
       shim: '',
-      api: quietApi,
+      api: heldApi,
+      onDriveQueued: () => {
+        driveQueued += 1
+      },
       log: () => {},
     })
     try {
-      const control = bridgeControl(
-        { pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token },
-        15_000,
-      )
+      const control = bridgeControl({ pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })
+      const shot = control.screenshot()
+      await until(() => shotEntered, 'screenshot holds drive')
+      const queuedPress = control.press('next')
+      const queuedReject = control.reject()
+      await until(() => driveQueued >= 3, 'screenshot, press, and reject queued on drive')
+      quarantined = true
+      bridge.queue.quarantine('abandoned-screen', 'while drive held')
+      releaseShot()
+      await shot
+      const resPress = await queuedPress
+      const resReject = await queuedReject
+      assert.equal(resPress.kind, 'not-acted')
+      assert.match(resPress.detail, /quarantined/)
+      assert.equal(resReject.kind, 'not-acted')
+      assert.match(resReject.detail, /quarantined/)
+      assert.equal(screenCallsAfterQuarantine, 0)
+      assert.equal(actionCallsAfterQuarantine, 0)
       assert.equal((await control.status()).mode, 'auto')
-      const pressed = await control.press()
-      assert.equal(pressed.ok, false)
-      assert.equal(bridge.mode(), 'manual')
-      assert.equal((await control.status()).mode, 'manual')
     } finally {
       await bridge.close()
       await close(sentinel.server)
     }
+
+    await withPromptingBridge('manual', async ({ device, drive, control }) => {
+      device.tapMs = 120
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, 'e11000000100')
+      await until(() => device.shown(), 'prompt shown')
+      const manualApprove = control.press()
+      await until(() => device.presses.includes('next'), 'first navigation step')
+      const disc = await control.disconnect()
+      assert.equal(disc.attached, false)
+      const stopped = await manualApprove
+      assert.equal(stopped.kind, 'uncertain')
+      assert.ok(stopped.tapsSent >= 1 && stopped.tapsSent <= 2)
+      assert.deepEqual(stopped.last, { purpose: 'navigate', ack: 'acked' })
+      assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
+      await until(() => device.presses.includes('Yes, reject'), 'background reject runs once')
+      assert.equal(device.presses.includes('Hold to sign'), false)
+      assert.equal(device.presses.filter((p) => p === 'Yes, reject').length, 1)
+    })
+  })
+
+  it('keeps auto on an idle zero-tap press and latches manual only on a real manual tap', async () => {
+    await withPromptingBridge(
+      'auto',
+      async ({ bridge, device, drive, control, controlBase, token }) => {
+        assert.equal((await control.status()).mode, 'auto')
+        const idleRaw = await raw(`${controlBase}/press`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: '{}',
+        })
+        assert.equal(idleRaw.status, 409)
+        assert.equal(parseWire(idleRaw.body).kind, 'not-acted')
+        assert.equal(device.presses.length, 0)
+        assert.equal(bridge.mode(), 'auto')
+        assert.equal((await control.status()).mode, 'auto')
+
+        const session = await openSession(drive)
+        const shotHold = device.holdNextScreenshot()
+        const shot = control.screenshot()
+        await shotHold.reached
+        const pending1 = postApdu(drive, session, 'e11000000100')
+        await until(() => device.shown(), 'prompt shown')
+        const manualPress = control.press()
+        shotHold.release()
+        await shot
+        const decided = await manualPress
+        assert.equal(decided.kind, 'decided')
+        assert.deepEqual(await pending1.answer, { status: 200, text: '9000' })
+        assert.equal(bridge.mode(), 'manual')
+        assert.equal((await control.status()).mode, 'manual')
+
+        const pending2 = postApdu(drive, session, 'e11000000100')
+        await until(() => device.shown(), 'second prompt shown')
+        await wait(120)
+        assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+        const second = await control.press()
+        assert.equal(second.kind, 'decided')
+        assert.deepEqual(await pending2.answer, { status: 200, text: '9000' })
+      },
+      { promptTimeoutMs: 120 },
+    )
   })
 })
 
@@ -923,6 +1319,16 @@ const MESSAGE_PAGES: ScreenElement[][] = [
   [box('Sign message?', 110, 200, 260, 44), REJECT, box('Hold to sign', 32, 408, 209, 44)],
 ]
 
+interface HoldPair {
+  slot: { notify: () => void; wait: Promise<void> }
+  handle: ResultHold
+}
+
+interface ResultHold {
+  reached: Promise<void>
+  release: () => void
+}
+
 /**
  * A Flex that shows a message prompt for each APDU it is sent and answers it only once decided on the device: 9000
  * approved, 6985 rejected. It records every press, and how many ran at once.
@@ -932,11 +1338,67 @@ class PromptingFlex implements SpeculosApi {
   public mostAtOnce = 0
   /** Each tap waits this long, so a test can act between the steps of one drive. */
   public tapMs = 30
+  public afterDecisionMode: 'normal' | 'throw' | 'freeze' | 'disallowed' = 'normal'
+  public failNextScreenshot = false
+  public failNextScreen = false
+  public failNextDecideAck: 'none' | 'deliver' | 'drop' = 'none'
+  public decideSw = '9000'
+  public screenshots = 0
+  public screenReads = 0
+  public onPress?: (hit: string) => void
+  public onDecidePublished: (() => Promise<void>) | null = null
+  public deferNextApduReply = false
+  public waitForReplyOnDecide = false
+  public unknownNextReads = 0
   private pressing = 0
   private page = -1
   private confirming = false
   private result: string | null = null
+  private screenHold: { notify: () => void; wait: Promise<void> } | null = null
+  private screenshotHold: { notify: () => void; wait: Promise<void> } | null = null
+  private resultHold: { notify: () => void; wait: Promise<void> } | null = null
+  private decideHold: { notify: () => void; wait: Promise<void> } | null = null
   private readonly pending: Array<(sw: string) => void> = []
+
+  private makeHold(): HoldPair {
+    let notify = (): void => {}
+    const reached = new Promise<void>((done) => {
+      notify = done
+    })
+    let release = (): void => {}
+    const holdWait = new Promise<void>((done) => {
+      release = done
+    })
+    return { slot: { notify, wait: holdWait }, handle: { reached, release } }
+  }
+
+  public holdNextScreen(): ResultHold {
+    const { slot, handle } = this.makeHold()
+    this.screenHold = slot
+    return handle
+  }
+
+  public holdNextScreenshot(): ResultHold {
+    const { slot, handle } = this.makeHold()
+    this.screenshotHold = slot
+    return handle
+  }
+
+  public holdNextResult(): ResultHold {
+    const { slot, handle } = this.makeHold()
+    this.resultHold = slot
+    return handle
+  }
+
+  public holdNextDecide(): ResultHold {
+    const { slot, handle } = this.makeHold()
+    this.decideHold = slot
+    return handle
+  }
+
+  public releasePendingApdu(sw: string): void {
+    this.pending.shift()?.(sw)
+  }
 
   /** Shows a new prompt and resolves with the status word once it is decided. */
   public async prompt(): Promise<string> {
@@ -953,7 +1415,37 @@ class PromptingFlex implements SpeculosApi {
   }
 
   public async screen(): Promise<ScreenElement[]> {
+    this.screenReads += 1
+    const generalHold = this.screenHold
+    if (generalHold !== null) {
+      this.screenHold = null
+      generalHold.notify()
+      await generalHold.wait
+    }
+    if (this.failNextScreen) {
+      this.failNextScreen = false
+      throw new Error('speculos screen read failed')
+    }
+    if (this.unknownNextReads > 0) {
+      this.unknownNextReads -= 1
+      return []
+    }
     if (this.result !== null) {
+      const hold = this.resultHold
+      if (hold !== null) {
+        this.resultHold = null
+        hold.notify()
+        await hold.wait
+      }
+      if (this.afterDecisionMode === 'throw') {
+        throw new Error('speculos read dropped after decision')
+      }
+      if (this.afterDecisionMode === 'freeze') {
+        return MESSAGE_PAGES[MESSAGE_PAGES.length - 1] ?? []
+      }
+      if (this.afterDecisionMode === 'disallowed') {
+        return [box('Unexpected landing', 10, 10, 200, 30)]
+      }
       return [box(this.result, 99, 304, 281, 44)]
     }
     if (this.confirming) {
@@ -967,6 +1459,17 @@ class PromptingFlex implements SpeculosApi {
   }
 
   public async screenshot(): Promise<Buffer> {
+    this.screenshots += 1
+    const hold = this.screenshotHold
+    if (hold !== null) {
+      this.screenshotHold = null
+      hold.notify()
+      await hold.wait
+    }
+    if (this.failNextScreenshot) {
+      this.failNextScreenshot = false
+      throw new Error('screenshot exploded')
+    }
     return Buffer.from('png')
   }
 
@@ -975,27 +1478,51 @@ class PromptingFlex implements SpeculosApi {
   public async finger(x: number, y: number, delay: number): Promise<void> {
     this.pressing += 1
     this.mostAtOnce = Math.max(this.mostAtOnce, this.pressing)
-    await wait(this.tapMs)
-    this.pressing -= 1
-    const hit = (await this.screen()).find((e) => x >= e.x && x <= e.x + e.w && y >= e.y && y <= e.y + e.h)?.text
-    this.presses.push(hit ?? (x > 380 && y > 520 ? 'next' : 'dismiss'))
-    if (this.result !== null) {
-      this.result = null
-      this.page = this.pending.length > 0 ? 0 : -1
-      return
-    }
-    if (this.confirming) {
-      if (hit === 'Yes, reject') {
-        this.decide('6985', 'Message rejected')
+    try {
+      await wait(this.tapMs)
+      const hit = (await this.screen()).find((e) => x >= e.x && x <= e.x + e.w && y >= e.y && y <= e.y + e.h)?.text
+      const label = hit ?? (x > 380 && y > 520 ? 'next' : 'dismiss')
+      this.presses.push(label)
+      this.onPress?.(label)
+      if (this.result !== null) {
+        this.result = null
+        this.page = this.pending.length > 0 ? 0 : -1
+        return
       }
-      return
-    }
-    if (hit === 'Reject') {
-      this.confirming = true
-    } else if (hit === 'Hold to sign' && delay >= 2) {
-      this.decide('9000', 'Message signed')
-    } else if (hit === undefined && x > 380 && y > 520 && this.page < MESSAGE_PAGES.length - 1) {
-      this.page += 1
+      if (this.confirming) {
+        if (hit === 'Yes, reject') {
+          this.decide('6985', 'Message rejected')
+        }
+        return
+      }
+      if (hit === 'Reject') {
+        this.confirming = true
+      } else if (hit === 'Hold to sign' && delay >= 2) {
+        const dHold = this.decideHold
+        if (dHold !== null) {
+          this.decideHold = null
+          dHold.notify()
+          await dHold.wait
+        }
+        const ackMode = this.failNextDecideAck
+        this.failNextDecideAck = 'none'
+        if (ackMode === 'deliver') {
+          this.decide(this.decideSw, 'Message signed')
+          await this.onDecidePublished?.()
+          throw new Error('POST /finger acknowledgment lost')
+        }
+        if (ackMode === 'drop') {
+          throw new Error('POST /finger acknowledgment lost')
+        }
+        this.decide(this.decideSw, 'Message signed')
+        if (this.decideSw !== '9000' || this.waitForReplyOnDecide) {
+          await this.onDecidePublished?.()
+        }
+      } else if (hit === undefined && x > 380 && y > 520 && this.page < MESSAGE_PAGES.length - 1) {
+        this.page += 1
+      }
+    } finally {
+      this.pressing -= 1
     }
   }
 
@@ -1003,6 +1530,10 @@ class PromptingFlex implements SpeculosApi {
     this.confirming = false
     this.page = -1
     this.result = result
+    if (this.deferNextApduReply) {
+      this.deferNextApduReply = false
+      return
+    }
     this.pending.shift()?.(sw)
   }
 }
@@ -1010,7 +1541,20 @@ class PromptingFlex implements SpeculosApi {
 /** A bridge on the prompting Flex, whose Speculos /apdu answers once the prompt is decided. */
 async function withPromptingBridge(
   mode: 'manual' | 'auto',
-  fn: (ctx: { bridge: Bridge; device: PromptingFlex; drive: string; control: BridgeControl }) => Promise<void>,
+  fn: (ctx: {
+    bridge: Bridge
+    device: PromptingFlex
+    drive: string
+    controlBase: string
+    token: string
+    control: BridgeControl
+  }) => Promise<void>,
+  extra: {
+    promptTimeoutMs?: number
+    stepTimeoutMs?: number
+    onDriveQueued?: () => void
+    log?: (line: string) => void
+  } = {},
 ): Promise<void> {
   const device = new PromptingFlex()
   const speculos = await serve((req, res) => {
@@ -1024,7 +1568,7 @@ async function withPromptingBridge(
   })
   const sentinel = await serve(fakeSentinel)
   const token = randomBytes(32).toString('hex')
-  const bridge = await startBridge({
+  const bridgeOptions: Parameters<typeof startBridge>[0] = {
     target: sentinel.url,
     speculosUrl: speculos.url,
     model: 'flex',
@@ -1033,14 +1577,36 @@ async function withPromptingBridge(
     shim: '',
     api: device,
     pollMs: 20,
-    log: () => {},
-  })
+    log: extra.log ?? (() => {}),
+  }
+  if (extra.promptTimeoutMs !== undefined) {
+    bridgeOptions.promptTimeoutMs = extra.promptTimeoutMs
+  }
+  if (extra.stepTimeoutMs !== undefined) {
+    bridgeOptions.stepTimeoutMs = extra.stepTimeoutMs
+  }
+  if (extra.onDriveQueued !== undefined) {
+    bridgeOptions.onDriveQueued = extra.onDriveQueued
+  }
+  const bridge = await startBridge(bridgeOptions)
+  device.onDecidePublished = async () =>
+    until(
+      () => bridge.queue.currentExchange() === null || bridge.queue.currentExchange()?.reply !== null,
+      'exchange reply published',
+    )
   try {
     const control = bridgeControl(
       { pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token },
       20_000,
     )
-    await fn({ bridge, device, drive: `http://127.0.0.1:${bridge.drivePort}`, control })
+    await fn({
+      bridge,
+      device,
+      drive: `http://127.0.0.1:${bridge.drivePort}`,
+      controlBase: `http://127.0.0.1:${bridge.controlPort}`,
+      token,
+      control,
+    })
   } finally {
     await bridge.close()
     await close(sentinel.server)
@@ -1057,26 +1623,50 @@ async function until(check: () => boolean, what: string, ms = 5_000): Promise<vo
   }
 }
 
+const WireOutcomeTestSchema = z.object({
+  kind: z.string(),
+  detail: z.string().optional(),
+  note: z.string().optional(),
+  tapsSent: z.number().optional(),
+  screenshot: z.string().nullable().optional(),
+  last: z.object({ purpose: z.string(), ack: z.string() }).optional(),
+  evidence: z.object({ kind: z.string(), sw: z.number().optional() }).optional(),
+})
+type WireOutcomeTest = z.infer<typeof WireOutcomeTestSchema>
+const parseWire = (buf: Buffer): WireOutcomeTest => {
+  const val = parseUnknown(WireOutcomeTestSchema, JSON.parse(buf.toString('utf8'))).unwrap()
+  if (val === undefined) {
+    throw new Error('expected wire outcome')
+  }
+  return val
+}
+
+// Unit-test SIGN_MESSAGE header fixture (real LedgerJS exchanges live in ledger-integration.test.ts).
+const SIGN_MESSAGE_OPCODE = 'e11000000100'
+
 describe('bridge driving', { timeout: 30_000 }, () => {
   it('never overlaps two presses sent at once, and each approves one prompt', async () => {
-    await withPromptingBridge('manual', async ({ device, drive, control }) => {
-      const session = await openSession(drive)
-      const first = postApdu(drive, session, 'e04e000001')
-      await until(() => device.shown(), 'the prompt')
-      const presses = await Promise.all([control.press(), control.press()])
-      assert.equal(presses[0].ok, true)
-      assert.deepEqual(await first.answer, { status: 200, text: '9000' })
-      // The second found no prompt left and failed instead of pressing into the first drive.
-      assert.equal(presses[1].ok, false)
-      assert.equal(device.mostAtOnce, 1)
-      assert.equal(device.presses.filter((press) => press === 'Hold to sign').length, 1)
-    })
+    await withPromptingBridge(
+      'manual',
+      async ({ device, drive, control }) => {
+        const session = await openSession(drive)
+        const first = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'the prompt')
+        const presses = await Promise.all([control.press(), control.press()])
+        assert.equal(presses[0].kind, 'decided')
+        assert.deepEqual(await first.answer, { status: 200, text: '9000' })
+        assert.equal(presses[1].kind, 'not-acted')
+        assert.equal(device.mostAtOnce, 1)
+        assert.equal(device.presses.filter((press) => press === 'Hold to sign').length, 1)
+      },
+      { promptTimeoutMs: 200 },
+    )
   })
 
   it('rejects, once and with no approving press, a prompt whose page left before anyone pressed', async () => {
     await withPromptingBridge('manual', async ({ device, drive }) => {
       const session = await openSession(drive)
-      const left = postApdu(drive, session, 'e04e000001')
+      const left = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
       await until(() => device.shown(), 'the prompt')
       left.drop()
       await until(() => device.presses.includes('Yes, reject'), 'the reject')
@@ -1089,7 +1679,7 @@ describe('bridge driving', { timeout: 30_000 }, () => {
   it('approves on its own in auto mode', async () => {
     await withPromptingBridge('auto', async ({ device, drive }) => {
       const session = await openSession(drive)
-      assert.deepEqual(await postApdu(drive, session, 'e04e000001').answer, { status: 200, text: '9000' })
+      assert.deepEqual(await postApdu(drive, session, SIGN_MESSAGE_OPCODE).answer, { status: 200, text: '9000' })
       assert.equal(device.presses.filter((press) => press === 'Hold to sign').length, 1)
     })
   })
@@ -1098,7 +1688,7 @@ describe('bridge driving', { timeout: 30_000 }, () => {
     await withPromptingBridge('auto', async ({ device, drive }) => {
       device.tapMs = 150
       const session = await openSession(drive)
-      const left = postApdu(drive, session, 'e04e000001')
+      const left = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
       await until(() => device.presses.includes('next'), 'the auto drive to start')
       left.drop()
       await until(() => device.presses.includes('Yes, reject'), 'the reject')
@@ -1107,30 +1697,1196 @@ describe('bridge driving', { timeout: 30_000 }, () => {
     })
   })
 
-  it('lets a manual reject during an auto drive win, never approving, and acts on that prompt', async () => {
+  it('compatibility control: lets a manual reject during an auto drive win, never approving, and acts on that prompt', async () => {
     await withPromptingBridge('auto', async ({ bridge, device, drive, control }) => {
       device.tapMs = 150
       const session = await openSession(drive)
-      const pending = postApdu(drive, session, 'e04e000001')
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
       await until(() => device.presses.includes('next'), 'the auto drive to start')
       const rejected = await control.reject()
-      assert.equal(rejected.ok, true, rejected.ok ? '' : rejected.reason)
+      assert.equal(rejected.kind, 'decided')
       assert.deepEqual(await pending.answer, { status: 200, text: '6985' })
       assert.equal(device.presses.includes('Hold to sign'), false)
       assert.equal(bridge.mode(), 'manual')
-      // Auto stays off: the next prompt waits for a person, who approves it.
-      const next = postApdu(drive, session, 'e04e000001')
+      const next = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
       await until(() => device.shown(), 'the next prompt')
       await wait(200)
       assert.equal(device.presses.includes('Hold to sign'), false)
-      assert.equal((await control.press()).ok, true)
+      assert.equal((await control.press()).kind, 'decided')
       assert.deepEqual(await next.answer, { status: 200, text: '9000' })
+    })
+  })
+
+  it('compatibility control: disconnects mid-prompt immediately, rejects on device, and replugs on a new generation', async () => {
+    await withPromptingBridge('manual', async ({ device, drive, control }) => {
+      device.tapMs = 80
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'the prompt')
+      const disc = await control.disconnect()
+      assert.equal(disc.attached, false)
+      assert.equal(disc.generation, 2)
+      assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
+      await until(() => device.presses.includes('Yes, reject'), 'the background reject')
+      assert.equal(device.presses.includes('Hold to sign'), false)
+      const replug = await control.fault('ok')
+      assert.equal(replug.attached, true)
+      assert.equal(replug.generation, 3)
+      assert.equal(replug.quarantine, null)
+      const session2 = await openSession(drive)
+      assert.notEqual(session2, '')
+    })
+  })
+
+  it('skips post-decision Flex result dismissal with zero further taps on detach/replug or owner change', async () => {
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'the prompt')
+      const hold = device.holdNextResult()
+      const pressed = control.press()
+      await hold.reached
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      assert.equal(bridge.queue.current(), null)
+      const pressesAtDecision = device.presses.length
+      assert.equal(device.presses[pressesAtDecision - 1], 'Hold to sign')
+      const disc = await control.disconnect()
+      assert.equal(disc.attached, false)
+      const replug = await control.fault('ok')
+      assert.equal(replug.attached, true)
+      hold.release()
+      const result = await pressed
+      assert.equal(result.kind, 'decided')
+      assert.deepEqual(result.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.match(result.note ?? '', /skipped remaining result cleanup/)
+      assert.equal(device.presses.length, pressesAtDecision)
+      assert.equal(device.presses.includes('dismiss'), false)
+    })
+
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      const session1 = await openSession(drive)
+      const pending = postApdu(drive, session1, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'the prompt')
+      const hold = device.holdNextResult()
+      const pressed = control.press()
+      await hold.reached
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      assert.equal(bridge.queue.current(), null)
+      const pressesAtDecision = device.presses.length
+      const session2 = await openSession(drive)
+      assert.notEqual(session2, '')
+      assert.notEqual(session2, session1)
+      hold.release()
+      const result = await pressed
+      assert.equal(result.kind, 'decided')
+      assert.deepEqual(result.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.match(result.note ?? '', /skipped remaining result cleanup/)
+      assert.equal(device.presses.length, pressesAtDecision)
+      assert.equal(device.presses.includes('dismiss'), false)
+    })
+  })
+
+  it('compatibility control: preserves decided evidence with exact input counts when post-decision cleanup throws or freezes', async () => {
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      device.afterDecisionMode = 'throw'
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const result = await control.press()
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      assert.equal(bridge.queue.current(), null)
+      assert.equal(result.kind, 'decided')
+      assert.deepEqual(result.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.match(result.note ?? '', /result cleanup stopped on screen read error.*speculos read dropped/)
+      assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+      assert.equal(device.presses.includes('dismiss'), false)
+    })
+
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      device.afterDecisionMode = 'throw'
+      const session1 = await openSession(drive)
+      const pending = postApdu(drive, session1, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const hold = device.holdNextResult()
+      const pressed = control.press()
+      await hold.reached
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      assert.equal(bridge.queue.current(), null)
+      const session2 = await openSession(drive)
+      assert.notEqual(session2, session1)
+      hold.release()
+      const result = await pressed
+      assert.equal(result.kind, 'decided')
+      assert.deepEqual(result.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.match(result.note ?? '', /skipped remaining result cleanup|result cleanup stopped on screen read error/)
+      assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+      assert.equal(device.presses.includes('dismiss'), false)
+    })
+
+    await withPromptingBridge(
+      'manual',
+      async ({ bridge, device, drive, control }) => {
+        device.afterDecisionMode = 'freeze'
+        const session = await openSession(drive)
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const result = await control.press()
+        assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+        assert.equal(bridge.queue.current(), null)
+        assert.equal(result.kind, 'decided')
+        assert.deepEqual(result.evidence, { kind: 'apdu', sw: 0x9000 })
+        assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+        assert.equal(device.presses.includes('dismiss'), false)
+      },
+      { stepTimeoutMs: 120 },
+    )
+
+    await withPromptingBridge(
+      'manual',
+      async ({ bridge, device, drive, control }) => {
+        device.afterDecisionMode = 'freeze'
+        const session = await openSession(drive)
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const hold = device.holdNextResult()
+        const pressed = control.press()
+        await hold.reached
+        assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+        assert.equal(bridge.queue.current(), null)
+        await control.disconnect()
+        await control.fault('ok')
+        hold.release()
+        const result = await pressed
+        assert.equal(result.kind, 'decided')
+        assert.deepEqual(result.evidence, { kind: 'apdu', sw: 0x9000 })
+        assert.match(result.note ?? '', /skipped remaining result cleanup/)
+        assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+        assert.equal(device.presses.includes('dismiss'), false)
+      },
+      { stepTimeoutMs: 120 },
+    )
+  })
+
+  it('latches manual when a valid press follows a 409d press, and restores auto on zero-tap 409, throw, or overlapping suspensions', async () => {
+    let driveQueued = 0
+    await withPromptingBridge(
+      'auto',
+      async ({ bridge, device, drive, control }) => {
+        device.tapMs = 15
+        const shotHold = device.holdNextScreenshot()
+        const shot = control.screenshot()
+        await shotHold.reached
+
+        const session1 = await openSession(drive)
+        const stalePress = control.press()
+        await until(() => driveQueued >= 2, 'stale press queued')
+
+        const session2 = await openSession(drive)
+        assert.notEqual(session2, session1)
+        const pending1 = postApdu(drive, session2, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt for session 2')
+        const validPress = control.press()
+        await until(() => driveQueued >= 3, 'valid press queued')
+
+        shotHold.release()
+        await shot
+        const staleRes = await stalePress
+        assert.equal(staleRes.kind, 'not-acted')
+        assert.match(staleRes.detail, /no longer owned/)
+        const validResult = await validPress
+        assert.equal(validResult.kind, 'decided')
+        assert.deepEqual(await pending1.answer, { status: 200, text: '9000' })
+        assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+        assert.equal(bridge.mode(), 'manual')
+        assert.equal((await control.status()).mode, 'manual')
+
+        const pending2 = postApdu(drive, session2, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'second prompt waits for person')
+        await wait(120)
+        assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+        assert.equal((await control.press()).kind, 'decided')
+        assert.deepEqual(await pending2.answer, { status: 200, text: '9000' })
+      },
+      {
+        onDriveQueued: () => {
+          driveQueued += 1
+        },
+      },
+    )
+
+    let overlapQueued = 0
+    await withPromptingBridge(
+      'auto',
+      async ({ bridge, device, drive, control }) => {
+        device.tapMs = 15
+        const session1 = await openSession(drive)
+        const readHold = device.holdNextScreen()
+        const zeroTapPress = control.press()
+        await readHold.reached
+        const session2 = await openSession(drive)
+        assert.notEqual(session2, session1)
+        readHold.release()
+        const zeroTapRes = await zeroTapPress
+        assert.equal(zeroTapRes.kind, 'not-acted')
+        assert.match(zeroTapRes.detail, /no longer owned/)
+        assert.equal(device.presses.length, 0)
+        assert.equal(bridge.mode(), 'auto')
+        assert.equal((await control.status()).mode, 'auto')
+
+        const autoAfterTakeover = postApdu(drive, session2, SIGN_MESSAGE_OPCODE)
+        assert.deepEqual(await autoAfterTakeover.answer, { status: 200, text: '9000' })
+        assert.equal(bridge.mode(), 'auto')
+
+        device.failNextScreenshot = true
+        await assert.rejects(control.screenshot(), /500/)
+        assert.equal(bridge.mode(), 'auto')
+
+        const shotHold = device.holdNextScreenshot()
+        const heldShot = control.screenshot()
+        await shotHold.reached
+        const beforeOverlap = overlapQueued
+        const staleA = control.press()
+        await until(() => overlapQueued >= beforeOverlap + 1, 'stale A queued')
+        const session3 = await openSession(drive)
+        assert.notEqual(session3, session2)
+        const readHoldB = device.holdNextScreen()
+        const currentB = control.press()
+        await until(() => overlapQueued >= beforeOverlap + 2, 'current B queued')
+        shotHold.release()
+        await heldShot
+        const resA = await staleA
+        assert.equal(resA.kind, 'not-acted')
+        assert.match(resA.detail, /no longer owned/)
+        await readHoldB.reached
+        assert.equal(bridge.mode(), 'manual')
+        assert.equal((await control.status()).mode, 'manual')
+
+        const queuedBeforeLive = overlapQueued
+        const liveWhileB = postApdu(drive, session3, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'live prompt shown while B holds claim')
+        await wait(60)
+        assert.equal(overlapQueued, queuedBeforeLive)
+        assert.equal(device.presses.filter((p) => p === 'Hold to sign').length, 1)
+
+        const session4 = await openSession(drive)
+        readHoldB.release()
+        const resB = await currentB
+        assert.equal(resB.kind, 'not-acted')
+        assert.match(resB.detail, /no longer owned/)
+        assert.equal(bridge.mode(), 'auto')
+        assert.equal((await control.status()).mode, 'auto')
+        assert.deepEqual(await liveWhileB.answer, { status: 409, text: 'another page now owns the Ledger' })
+        await until(() => device.presses.includes('Yes, reject'), 'superseded live prompt rejected')
+        const autoAfterOverlap = postApdu(drive, session4, SIGN_MESSAGE_OPCODE)
+        assert.deepEqual(await autoAfterOverlap.answer, { status: 200, text: '9000' })
+        assert.equal(bridge.mode(), 'auto')
+      },
+      {
+        onDriveQueued: () => {
+          overlapQueued += 1
+        },
+      },
+    )
+  })
+
+  it('quarantines an abandoned APDU whose screen stays unknown past abandonUnknownMs', async () => {
+    const sentinel = await serve(fakeSentinel)
+    let releaseSpeculos = (): void => {}
+    const speculos = await serve((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        releaseSpeculos = () => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ data: '6985' }))
+        }
+      })
+    })
+    const unknownApi: SpeculosApi = {
+      screen: async () => [box('Unrecognized screen', 0, 0, 10, 10)],
+      screenshot: async () => Buffer.from('png'),
+      button: async () => {},
+      finger: async () => {},
+    }
+    const token = randomBytes(32).toString('hex')
+    const bridge = await startBridge({
+      target: sentinel.url,
+      speculosUrl: speculos.url,
+      model: 'flex',
+      mode: 'manual',
+      token,
+      shim: '',
+      api: unknownApi,
+      pollMs: 15,
+      abandonUnknownMs: 40,
+      log: () => {},
+    })
+    try {
+      const drive = `http://127.0.0.1:${bridge.drivePort}`
+      const control = bridgeControl({ pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, 'e11000000100')
+      await until(() => bridge.queue.current() !== null, 'busy')
+      pending.drop()
+      await until(() => bridge.queue.quarantineStatus() !== null, 'abandoned-screen quarantine')
+      assert.equal(bridge.queue.quarantineStatus()?.reason, 'abandoned-screen')
+      await assert.rejects(control.fault('ok'), /409/)
+    } finally {
+      releaseSpeculos()
+      await bridge.close()
+      await close(sentinel.server)
+      await close(speculos.server)
+    }
+  })
+
+  it('tracks logical Exchange identity across continuations and records terminal replies before bad-sig, 409, or 499', async () => {
+    const replies: Array<(data: Buffer) => void> = []
+    const queue = new ApduQueue(
+      async () =>
+        new Promise<Buffer>((done) => {
+          replies.push(done)
+        }),
+    )
+    const opened1 = queue.openSession()
+    assert.equal(opened1.ok, true)
+    const s1 = opened1.session.sessionId
+
+    assert.equal(queue.setFault('locked').ok, true)
+    const lockedAns = await queue.submit({ sessionId: s1, channel: 1, apdu: Buffer.from(SIGN_MESSAGE_OPCODE, 'hex') })
+    assert.equal(lockedAns.status, 200)
+    assert.equal(queue.exchangeSeq, 0)
+    assert.equal(queue.setFault('ok').ok, true)
+
+    assert.equal(queue.setFault('bad-sig').ok, true)
+    const rootP = queue.submit({ sessionId: s1, channel: 1, apdu: Buffer.from(SIGN_MESSAGE_OPCODE, 'hex') })
+    const rootEx = queue.currentExchange()
+    assert.ok(rootEx !== null)
+    assert.equal(rootEx.seq, 1)
+    assert.equal(queue.exchangeSeq, 1)
+    replies.shift()?.(Buffer.from('e000', 'hex'))
+    assert.equal((await rootP).status, 200)
+    assert.equal(queue.currentExchange(), rootEx)
+    assert.equal(rootEx.reply, null)
+
+    const contP = queue.submit({ sessionId: s1, channel: 1, apdu: Buffer.from('f80100000100', 'hex') })
+    assert.equal(queue.currentExchange(), rootEx)
+    assert.equal(queue.exchangeSeq, 1)
+    const compactSig = Buffer.concat([
+      Buffer.from([31]),
+      Buffer.alloc(32, 1),
+      Buffer.alloc(32, 2),
+      Buffer.from('9000', 'hex'),
+    ])
+    replies.shift()?.(compactSig)
+    assert.equal((await contP).status, 200)
+    assert.deepEqual(rootEx.reply, { sw: 0x9000 })
+    assert.equal(queue.setFault('ok').ok, true)
+
+    const ac = new AbortController()
+    const abortP = queue.submit({ sessionId: s1, channel: 1, apdu: Buffer.from(SIGN_MESSAGE_OPCODE, 'hex') }, ac.signal)
+    const abortEx = queue.currentExchange()
+    assert.ok(abortEx !== null)
+    assert.equal(abortEx.seq, 2)
+    ac.abort()
+    assert.equal((await abortP).status, 499)
+    replies.shift()?.(Buffer.from('9000', 'hex'))
+    await until(() => abortEx.reply !== null, 'aborted exchange reply recorded')
+    assert.deepEqual(abortEx.reply, { sw: 0x9000 })
+
+    const takeoverP = queue.submit({ sessionId: s1, channel: 1, apdu: Buffer.from(SIGN_MESSAGE_OPCODE, 'hex') })
+    const takeoverEx = queue.currentExchange()
+    assert.ok(takeoverEx !== null)
+    assert.equal(takeoverEx.seq, 3)
+    const opened2 = queue.openSession()
+    assert.equal(opened2.ok, true)
+    assert.equal((await takeoverP).status, 409)
+    replies.shift()?.(Buffer.from('9000', 'hex'))
+    await until(() => takeoverEx.reply !== null, 'takeover exchange reply recorded')
+    assert.deepEqual(takeoverEx.reply, { sw: 0x9000 })
+
+    const errP = queue.submit({
+      sessionId: opened2.session.sessionId,
+      channel: 1,
+      apdu: Buffer.from(SIGN_MESSAGE_OPCODE, 'hex'),
+    })
+    const errEx = queue.currentExchange()
+    assert.ok(errEx !== null)
+    replies.shift()?.(Buffer.from('6b00', 'hex'))
+    assert.equal((await errP).status, 200)
+    assert.deepEqual(errEx.reply, { errorSw: 0x6b00 })
+  })
+
+  it('continues a multi-page full drive across an E000 continuation during navigation and decides on the final page', async () => {
+    let page = 0
+    let pendingReply: ((sw: string) => void) | null = null
+    let holdTaps = 0
+    const navContApi: SpeculosApi = {
+      screen: async () =>
+        page < 0
+          ? FLEX_HOME
+          : page >= MESSAGE_PAGES.length
+            ? [box('Message signed', 99, 304, 281, 44)]
+            : (MESSAGE_PAGES[page] ?? []),
+      screenshot: async () => Buffer.from('png'),
+      button: async () => {},
+      finger: async (x, y, delay) => {
+        if (page >= 0 && page < MESSAGE_PAGES.length - 1 && x > 380 && y > 520) {
+          const wasFirst = page === 0
+          page += 1
+          if (wasFirst) {
+            // Simulate firmware answering E000 during navigation to fetch the next chunk.
+            const r = pendingReply
+            pendingReply = null
+            r?.('e000')
+          }
+          return
+        }
+        if (page >= MESSAGE_PAGES.length) {
+          page = -1
+          return
+        }
+        if (delay >= 2) {
+          await until(() => pendingReply !== null, 'continuation APDU active on Speculos')
+          holdTaps += 1
+          page = MESSAGE_PAGES.length
+          const r = pendingReply
+          pendingReply = null
+          r?.('9000')
+        }
+      },
+    }
+    const speculos = await serve((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        pendingReply = (sw) => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ data: sw }))
+        }
+      })
+    })
+    const sentinel = await serve(fakeSentinel)
+    const token = randomBytes(32).toString('hex')
+    const bridge = await startBridge({
+      target: sentinel.url,
+      speculosUrl: speculos.url,
+      model: 'flex',
+      mode: 'manual',
+      token,
+      shim: '',
+      api: navContApi,
+      pollMs: 20,
+      log: () => {},
+    })
+    try {
+      const drive = `http://127.0.0.1:${bridge.drivePort}`
+      const control = bridgeControl({ pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })
+      const session = await openSession(drive)
+      const rootApdu = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => pendingReply !== null, 'root APDU waiting on Speculos')
+      const drivePromise = control.press()
+      const rootAns = await rootApdu.answer
+      assert.deepEqual(rootAns, { status: 200, text: 'e000' })
+      const contApdu = postApdu(drive, session, 'f80100000100')
+      const outcome = await drivePromise
+      assert.equal(outcome.kind, 'decided')
+      assert.deepEqual(await contApdu.answer, { status: 200, text: '9000' })
+      assert.equal(holdTaps, 1)
+      assert.equal(bridge.queue.exchangeSeq, 1)
+    } finally {
+      await bridge.close()
+      await close(sentinel.server)
+      await close(speculos.server)
+    }
+  })
+
+  it('reports 200 uncertain for Nano both on Review message and approves only on Sign message from device evidence', async () => {
+    let page: 'review' | 'approve' | 'result' = 'review'
+    let presses = 0
+    const pendingApdus: Array<(sw: string) => void> = []
+    const nanoApi: SpeculosApi = {
+      screen: async () =>
+        page === 'review'
+          ? [box('Review message', 0, 0, 128, 16)]
+          : page === 'approve'
+            ? [box('Sign message', 0, 0, 128, 16)]
+            : [box('Message signed', 0, 0, 128, 16)],
+      screenshot: async () => Buffer.from('png'),
+      button: async (btn) => {
+        presses += 1
+        if (page === 'review' && btn === 'right') {
+          page = 'approve'
+        } else if (page === 'approve' && btn === 'both') {
+          page = 'result'
+          pendingApdus.shift()?.('9000')
+        }
+      },
+      finger: async () => {},
+    }
+    const speculos = await serve((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        pendingApdus.push((sw) => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ data: sw }))
+        })
+      })
+    })
+    const sentinel = await serve(fakeSentinel)
+    const token = randomBytes(32).toString('hex')
+    const bridge = await startBridge({
+      target: sentinel.url,
+      speculosUrl: speculos.url,
+      model: 'nanosp',
+      mode: 'manual',
+      token,
+      shim: '',
+      api: nanoApi,
+      stepTimeoutMs: 120,
+      pollMs: 20,
+      log: () => {},
+    })
+    try {
+      const drive = `http://127.0.0.1:${bridge.drivePort}`
+      const controlBase = `http://127.0.0.1:${bridge.controlPort}`
+      const control = bridgeControl({ pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => pendingApdus.length > 0, 'APDU waiting')
+
+      const rawReview = await raw(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ button: 'both' }),
+      })
+      assert.equal(rawReview.status, 200)
+      const reviewBody = parseWire(rawReview.body)
+      assert.equal(reviewBody.kind, 'uncertain')
+      assert.equal(reviewBody.tapsSent, 1)
+      assert.deepEqual(reviewBody.last, { purpose: 'navigate', ack: 'acked' })
+      assert.equal(presses, 1)
+      assert.equal(bridge.queue.current() !== null, true)
+      assert.equal(bridge.mode(), 'manual')
+
+      assert.equal((await control.press('right')).kind, 'stepped')
+      const decided = await control.press('both')
+      assert.equal(decided.kind, 'decided')
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+    } finally {
+      pendingApdus.shift()?.('6985')
+      await bridge.close()
+      await close(sentinel.server)
+      await close(speculos.server)
+    }
+  })
+
+  it('handles lost deciding ack with upstream 9000 (with and without takeover), lost ack without proof, and non-decision error SW 6B00', async () => {
+    await withPromptingBridge('manual', async ({ device, drive, controlBase, token }) => {
+      device.failNextDecideAck = 'deliver'
+      device.afterDecisionMode = 'freeze'
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const res = await raw(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      assert.equal(res.status, 200)
+      const body = parseWire(res.body)
+      assert.equal(body.kind, 'decided')
+      assert.deepEqual(body.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.match(body.note ?? '', /tap acknowledgment was lost/)
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+    })
+
+    await withPromptingBridge('manual', async ({ device, drive, controlBase, token }) => {
+      device.failNextDecideAck = 'deliver'
+      const session1 = await openSession(drive)
+      const pending = postApdu(drive, session1, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const hold = device.holdNextDecide()
+      const resP = raw(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      await hold.reached
+      const session2 = await openSession(drive)
+      assert.notEqual(session2, session1)
+      hold.release()
+      const res = await resP
+      assert.equal(res.status, 200)
+      const body = parseWire(res.body)
+      assert.equal(body.kind, 'decided')
+      assert.deepEqual(body.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.match(body.note ?? '', /tap acknowledgment was lost/)
+      assert.deepEqual(await pending.answer, { status: 409, text: 'another page now owns the Ledger' })
+    })
+
+    await withPromptingBridge(
+      'manual',
+      async ({ device, drive, controlBase, token }) => {
+        device.failNextDecideAck = 'drop'
+        const session = await openSession(drive)
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const res = await raw(`${controlBase}/press`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: '{}',
+        })
+        assert.equal(res.status, 200)
+        const body = parseWire(res.body)
+        assert.equal(body.kind, 'uncertain')
+        assert.deepEqual(body.last, { purpose: 'decide', ack: 'lost' })
+        device.releasePendingApdu('9000')
+        assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      },
+      { stepTimeoutMs: 120 },
+    )
+
+    await withPromptingBridge('manual', async ({ device, drive, control }) => {
+      device.decideSw = '6b00'
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const outcome = await control.press()
+      assert.equal(outcome.kind, 'uncertain')
+      assert.match(outcome.detail, /0x6b00/)
+      assert.deepEqual(await pending.answer, { status: 200, text: '6b00' })
+    })
+  })
+
+  it('keeps auto mode on idle timeout, unsupported button, and first-read error (409 not-acted, 0 inputs), each followed by real watcher approval', async () => {
+    await withPromptingBridge(
+      'auto',
+      async ({ bridge, device, drive, controlBase, token, control }) => {
+        const res = await raw(`${controlBase}/press`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: '{}',
+        })
+        assert.equal(res.status, 409)
+        assert.equal(parseWire(res.body).kind, 'not-acted')
+        assert.equal(device.presses.length, 0)
+        assert.equal(bridge.mode(), 'auto')
+        assert.equal((await control.status()).mode, 'auto')
+        const session = await openSession(drive)
+        assert.deepEqual(await postApdu(drive, session, SIGN_MESSAGE_OPCODE).answer, { status: 200, text: '9000' })
+        assert.equal(bridge.mode(), 'auto')
+      },
+      { promptTimeoutMs: 120 },
+    )
+
+    await withPromptingBridge('auto', async ({ bridge, device, drive, controlBase, token, control }) => {
+      const res = await raw(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ button: 'both' }),
+      })
+      assert.equal(res.status, 409)
+      assert.equal(parseWire(res.body).kind, 'not-acted')
+      assert.equal(device.presses.length, 0)
+      assert.equal(bridge.mode(), 'auto')
+      assert.equal((await control.status()).mode, 'auto')
+      const session = await openSession(drive)
+      assert.deepEqual(await postApdu(drive, session, SIGN_MESSAGE_OPCODE).answer, { status: 200, text: '9000' })
+      assert.equal(bridge.mode(), 'auto')
+    })
+
+    await withPromptingBridge('auto', async ({ bridge, device, drive, controlBase, token, control }) => {
+      device.failNextScreen = true
+      const res = await raw(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      assert.equal(res.status, 409)
+      const body = parseWire(res.body)
+      assert.equal(body.kind, 'not-acted')
+      assert.ok(body.screenshot !== null)
+      assert.equal(device.presses.length, 0)
+      assert.equal(device.screenshots, 1)
+      assert.equal(bridge.mode(), 'auto')
+      assert.equal((await control.status()).mode, 'auto')
+      const session = await openSession(drive)
+      assert.deepEqual(await postApdu(drive, session, SIGN_MESSAGE_OPCODE).answer, { status: 200, text: '9000' })
+      assert.equal(bridge.mode(), 'auto')
+    })
+  })
+
+  it('publishes manual on both views while deciding POST is held, serializes queued B and C without overlap, logs latch once, and returns 200 uncertain on post-nav takeover', async () => {
+    let queued = 0
+    const logs: string[] = []
+    await withPromptingBridge(
+      'auto',
+      async ({ bridge, device, drive, control }) => {
+        const session = await openSession(drive)
+        const shotHold = device.holdNextScreenshot()
+        const shot = control.screenshot()
+        await shotHold.reached
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const decideHold = device.holdNextDecide()
+        const beforeAB = queued
+        const pA = control.press()
+        const pB = control.press()
+        await until(() => queued >= beforeAB + 2, 'A and B queued behind held screenshot before first handoff')
+        shotHold.release()
+        await shot
+        await decideHold.reached
+        assert.equal(bridge.mode(), 'manual')
+        assert.equal((await control.status()).mode, 'manual')
+        const pC = control.press()
+        await until(() => queued >= beforeAB + 3, 'C queued behind held POST')
+        decideHold.release()
+        assert.equal((await pA).kind, 'decided')
+        assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+        assert.equal((await pB).kind, 'not-acted')
+        assert.equal((await pC).kind, 'not-acted')
+        assert.equal(device.mostAtOnce, 1)
+        assert.equal(bridge.mode(), 'manual')
+        assert.equal((await control.status()).mode, 'manual')
+        assert.equal(logs.filter((line) => line.includes('turned auto-approve off')).length, 1)
+      },
+      {
+        promptTimeoutMs: 120,
+        onDriveQueued: () => {
+          queued += 1
+        },
+        log: (line) => {
+          logs.push(line)
+        },
+      },
+    )
+
+    await withPromptingBridge('manual', async ({ device, drive, controlBase, token }) => {
+      device.tapMs = 15
+      const session1 = await openSession(drive)
+      const pending = postApdu(drive, session1, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
+      const resP = raw(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      await until(() => holds.length > 0, 'first nav armed hold')
+      const [holdSecondRead] = holds
+      assert.ok(holdSecondRead !== undefined)
+      await holdSecondRead.reached
+      const session2 = await openSession(drive)
+      assert.notEqual(session2, session1)
+      holdSecondRead.release()
+      const res = await resP
+      assert.equal(res.status, 200)
+      const body = parseWire(res.body)
+      assert.equal(body.kind, 'uncertain')
+      assert.equal(body.tapsSent, 1)
+      assert.deepEqual(body.last, { purpose: 'navigate', ack: 'acked' })
+      assert.deepEqual(device.presses, ['next'])
+      assert.deepEqual(await pending.answer, { status: 409, text: 'another page now owns the Ledger' })
+    })
+  })
+
+  it('returns HTTP 200 decided when the latch logger throws after the first manual handoff', async () => {
+    let latchLogCalls = 0
+    await withPromptingBridge(
+      'auto',
+      async ({ bridge, device, drive, controlBase, token, control }) => {
+        const session = await openSession(drive)
+        const shotHold = device.holdNextScreenshot()
+        const shot = control.screenshot()
+        await shotHold.reached
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const pressP = raw(`${controlBase}/press`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: '{}',
+        })
+        await until(() => bridge.mode() === 'manual', 'manual press admitted before screenshot release')
+        shotHold.release()
+        await shot
+        const res = await pressP
+        assert.equal(res.status, 200)
+        const body = parseWire(res.body)
+        assert.equal(body.kind, 'decided')
+        assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+        assert.equal(bridge.mode(), 'manual')
+        assert.equal((await control.status()).mode, 'manual')
+        assert.equal(latchLogCalls, 1)
+      },
+      {
+        log: (line) => {
+          if (line.includes('turned auto-approve off')) {
+            latchLogCalls += 1
+            throw new Error('latch logger exploded')
+          }
+        },
+      },
+    )
+  })
+
+  it('returns decided with ended=null immediately on bridged pressOnce APDU-first proof even with a disallowed landing, with zero extra reads', async () => {
+    await withPromptingBridge('manual', async ({ device, drive, control }) => {
+      device.afterDecisionMode = 'disallowed'
+      device.waitForReplyOnDecide = true
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      assert.equal((await control.press('next')).kind, 'stepped')
+      assert.equal((await control.press('next')).kind, 'stepped')
+      assert.equal((await control.press('next')).kind, 'stepped')
+      const readsBefore = device.screenReads
+      const outcome = await control.press('approve')
+      assert.equal(outcome.kind, 'decided')
+      assert.deepEqual(outcome.evidence, { kind: 'apdu', sw: 0x9000 })
+      assert.equal(outcome.ended, null)
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      assert.equal(device.presses.includes('dismiss'), false)
+      assert.equal(device.screenReads, readsBefore + 2)
+    })
+  })
+
+  it('dismisses Flex result in manual cleanup when the APDU finishes 9000 during the cleanup screen read', async () => {
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      device.deferNextApduReply = true
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'Hold to sign') {
+          let seenResult = 0
+          const origScreen = device.screen.bind(device)
+          device.screen = async () => {
+            const elements = await origScreen()
+            if (elements.some((el) => el.text === 'Message signed')) {
+              seenResult += 1
+              if (seenResult === 1) {
+                holds.push(device.holdNextResult())
+              }
+            }
+            return elements
+          }
+        }
+      }
+      const pressP = control.press()
+      await until(() => holds.length > 0, 'cleanup result read hold armed')
+      const [hold] = holds
+      assert.ok(hold !== undefined)
+      await hold.reached
+      device.releasePendingApdu('9000')
+      await until(() => bridge.queue.currentExchange() === null, 'APDU completed during cleanup screen read')
+      hold.release()
+      const outcome = await pressP
+      assert.equal(outcome.kind, 'decided')
+      assert.deepEqual(outcome.evidence, { kind: 'screen', text: 'Message signed' })
+      assert.equal(outcome.ended?.kind, 'idle')
+      assert.equal(outcome.note, undefined)
+      assert.equal(device.presses.includes('dismiss'), true)
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+    })
+  })
+
+  it('returns uncertain on pressOnce navigation when same-owner ex2 starts during landing read or takeover occurs during unknown settle loop', async () => {
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      const session = await openSession(drive)
+      const ex1 = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'ex1 prompt shown')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
+      const pressP = control.press('next')
+      await until(() => holds.length > 0, 'landing read hold armed')
+      const [hold] = holds
+      assert.ok(hold !== undefined)
+      await hold.reached
+      device.releasePendingApdu('9000')
+      assert.deepEqual(await ex1.answer, { status: 200, text: '9000' })
+      const ex2 = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => bridge.queue.exchangeSeq === 2, 'same-owner ex2 started')
+      hold.release()
+      const outcome = await pressP
+      assert.equal(outcome.kind, 'uncertain')
+      assert.equal(outcome.tapsSent, 1)
+      assert.deepEqual(outcome.last, { purpose: 'navigate', ack: 'acked' })
+      device.releasePendingApdu('6985')
+      await ex2.answer
+    })
+
+    await withPromptingBridge('manual', async ({ device, drive, control }) => {
+      const session1 = await openSession(drive)
+      const ex1 = postApdu(drive, session1, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt shown')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next') {
+          device.unknownNextReads = 1
+          const origScreen = device.screen.bind(device)
+          let afterNav = 0
+          device.screen = async () => {
+            afterNav += 1
+            if (afterNav === 2) {
+              holds.push(device.holdNextScreen())
+            }
+            return origScreen()
+          }
+        }
+      }
+      const pressP = control.press('next')
+      await until(() => holds.length > 0, 'second landing read after blank frame armed')
+      const [hold] = holds
+      assert.ok(hold !== undefined)
+      await hold.reached
+      const session2 = await openSession(drive)
+      assert.notEqual(session2, session1)
+      hold.release()
+      const outcome = await pressP
+      assert.equal(outcome.kind, 'uncertain')
+      assert.equal(outcome.tapsSent, 1)
+      assert.deepEqual(outcome.last, { purpose: 'navigate', ack: 'acked' })
+      assert.deepEqual(await ex1.answer, { status: 409, text: 'another page now owns the Ledger' })
+      device.releasePendingApdu('6985')
+    })
+  })
+
+  it('handles pre-tap and post-tap client abort without extra inputs, and suppresses post-close watcher reject', async () => {
+    await withPromptingBridge('auto', async ({ bridge, device, drive, controlBase, token, control }) => {
+      const shotHold = device.holdNextScreenshot()
+      const heldShot = control.screenshot()
+      await shotHold.reached
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'live prompt shown')
+      const hold = device.holdNextScreen()
+      const req = request(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      })
+      req.on('error', () => {})
+      const reqClosed = new Promise<void>((done) => {
+        req.once('close', done)
+      })
+      req.end('{}')
+      await until(() => bridge.mode() === 'manual', 'manual press admitted')
+      shotHold.release()
+      await heldShot
+      await hold.reached
+      req.destroy()
+      await reqClosed
+      await control.status()
+      await control.status()
+      hold.release()
+      await until(() => bridge.mode() === 'auto', 'auto restored after pre-tap client abort')
+      assert.deepEqual(await pending.answer, { status: 200, text: '9000' })
+      assert.equal((await control.status()).mode, 'auto')
+    })
+
+    await withPromptingBridge('manual', async ({ device, drive, controlBase, token, control }) => {
+      device.tapMs = 15
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
+      const req = request(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      })
+      req.on('error', () => {})
+      const reqClosed = new Promise<void>((done) => {
+        req.once('close', done)
+      })
+      req.end('{}')
+      await until(() => holds.length > 0, 'first nav tap armed hold')
+      const [holdSecond] = holds
+      assert.ok(holdSecond !== undefined)
+      await holdSecond.reached
+      req.destroy()
+      await reqClosed
+      await control.status()
+      await control.status()
+      holdSecond.release()
+      await control.screenshot()
+      assert.deepEqual(device.presses, ['next'])
+      device.releasePendingApdu('6985')
+      await pending.answer
+    })
+
+    {
+      const device = new PromptingFlex()
+      const speculos = await serve((req, res) => {
+        req.resume()
+        req.on('end', () => {
+          void device.prompt().then((sw) => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ data: sw }))
+          })
+        })
+      })
+      const sentinel = await serve(fakeSentinel)
+      const token = randomBytes(32).toString('hex')
+      const bridge = await startBridge({
+        target: sentinel.url,
+        speculosUrl: speculos.url,
+        model: 'flex',
+        mode: 'manual',
+        token,
+        shim: '',
+        api: device,
+        pollMs: 15,
+        log: () => {},
+      })
+      try {
+        const session = await openSession(`http://127.0.0.1:${bridge.drivePort}`)
+        const pending = postApdu(`http://127.0.0.1:${bridge.drivePort}`, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt shown before close')
+        await bridge.close()
+        await wait(80)
+        assert.deepEqual(device.presses, [])
+        const ans = await pending.answer
+        assert.ok(ans.status === 409 || ans.status === 0, `unexpected status ${ans.status}`)
+      } finally {
+        device.releasePendingApdu('6985')
+        await close(sentinel.server)
+        await close(speculos.server)
+      }
+    }
+  })
+
+  it('skips stale abandoned-reject dismissal across detach/replug (gen 2->3) and does not quarantine when replug cancels a pre-decision watcher read', async () => {
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const holdResult = device.holdNextResult()
+      await control.disconnect()
+      assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
+      await holdResult.reached
+      const pressesBeforeReplug = device.presses.length
+      assert.equal((await control.fault('ok')).generation, 3)
+      holdResult.release()
+      await control.screenshot()
+      assert.equal(device.presses.length, pressesBeforeReplug)
+      assert.equal(device.presses.includes('dismiss'), false)
+      assert.equal(bridge.queue.quarantineStatus(), null)
+    })
+
+    await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'Reject' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
+      await control.disconnect()
+      assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
+      await until(() => holds.length > 0, 'abandoned watcher tapped Reject')
+      const [hold] = holds
+      assert.ok(hold !== undefined)
+      await hold.reached
+      const replugged = await control.fault('ok')
+      assert.equal(replugged.generation, 3)
+      assert.equal(replugged.attached, true)
+      hold.release()
+      await control.screenshot()
+      assert.equal(bridge.queue.quarantineStatus(), null)
+      const status = await control.status()
+      assert.equal(status.attached, true)
+      assert.equal(status.generation, 3)
+      device.releasePendingApdu('6985')
+    })
+  })
+
+  it('stops manual observation immediately with zero extra reads when the page aborts its APDU without a terminal reply', async () => {
+    await withPromptingBridge(
+      'manual',
+      async ({ bridge, device, drive, control }) => {
+        device.failNextDecideAck = 'drop'
+        const session = await openSession(drive)
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const holdDecide = device.holdNextDecide()
+        const pressP = control.press()
+        await holdDecide.reached
+        pending.drop()
+        await until(() => bridge.queue.current()?.aborted === true, 'APDU aborted')
+        const shotsBeforeRelease = device.screenshots
+        const holdScreen = device.holdNextScreen()
+        try {
+          holdDecide.release()
+          const outcome = await pressP
+          assert.equal(outcome.kind, 'uncertain')
+          assert.equal(outcome.detail, 'the prompt is no longer owned by its page before decision was confirmed')
+          assert.equal(outcome.screenshot, null)
+          assert.equal(device.screenshots, shotsBeforeRelease)
+        } finally {
+          holdScreen.release()
+        }
+        await until(() => device.presses.includes('Yes, reject'), 'watcher rejects abandoned prompt')
+        assert.equal(bridge.queue.quarantineStatus(), null)
+      },
+      { stepTimeoutMs: 5_000 },
+    )
+  })
+
+  it('compatibility controls: manual lost-ack then page abort yields one watcher reject (6985, no quarantine), and queued manual reject during watcher final read wins', async () => {
+    await withPromptingBridge(
+      'manual',
+      async ({ bridge, device, drive, control }) => {
+        device.failNextDecideAck = 'drop'
+        const session = await openSession(drive)
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const ex = bridge.queue.currentExchange()
+        const res = await control.press()
+        assert.equal(res.kind, 'uncertain')
+        pending.drop()
+        await until(() => ex?.reply !== null, 'watcher rejects abandoned prompt with 6985')
+        await control.screenshot()
+        assert.deepEqual(ex?.reply, { sw: 0x6985 })
+        assert.equal(device.presses.filter((p) => p === 'Yes, reject').length, 1)
+        assert.equal(bridge.queue.quarantineStatus(), null)
+      },
+      { stepTimeoutMs: 120 },
+    )
+
+    await withPromptingBridge('auto', async ({ bridge, device, drive, control }) => {
+      device.tapMs = 15
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.presses.includes('next'), 'watcher navigated to final screen')
+      const holdFinalRead = device.holdNextScreen()
+      await holdFinalRead.reached
+      const manualReject = control.reject()
+      await until(() => bridge.mode() === 'manual', 'manual reject admitted')
+      holdFinalRead.release()
+      const rejected = await manualReject
+      assert.equal(rejected.kind, 'decided')
+      assert.deepEqual(await pending.answer, { status: 200, text: '6985' })
+      assert.equal(device.presses.includes('Hold to sign'), false)
     })
   })
 })
 
 describe('stopRecordedGroups', { timeout: 30_000 }, () => {
-  it('reports a recorded group that is still running after its stop, and nothing once it is gone', async () => {
+  it('reports a recorded group that is still running after its stop, and confirms gone once stopped', async () => {
     const log = openSync('/dev/null', 'w')
     const child = startGroup('sleep', ['60'], { cwd: REPO_ROOT, env: ChildEnv.with(), log })
     closeSync(log)
@@ -1141,13 +2897,49 @@ describe('stopRecordedGroups', { timeout: 30_000 }, () => {
       })
     })
     try {
-      // A stop that fails to stop it: the group is reported, so emulator stop keeps every record and exits 1.
-      assert.deepEqual(await stopRecordedGroups([recorded, recorded], async () => {}), [recorded])
-      assert.deepEqual(await stopRecordedGroups([recorded]), [])
+      const stillAlive = await stopRecordedGroups([recorded, recorded], async () => ({ state: 'stopped' }))
+      assert.deepEqual(stillAlive.gone, [])
+      assert.deepEqual(
+        stillAlive.unresolved.map((u) => u.recorded),
+        [recorded],
+      )
+      const stopped = await stopRecordedGroups([recorded])
+      assert.deepEqual(stopped, { gone: [recorded], unresolved: [] })
       await exited
     } finally {
-      await stopOwnGroup(recorded.pid)
+      if (child.exitCode === null && child.signalCode === null) {
+        if (recorded.startedAt !== '') {
+          await stopProcess(recorded)
+        } else {
+          child.kill('SIGKILL')
+        }
+        await exited
+      }
     }
+  })
+
+  it('prunes stopped ledger-bridge rows across two stop/start cycles and keeps sentinel', async () => {
+    await withDaemonRun(async (paths, target) => {
+      writeJson(paths.stateFile, minimalRunState(paths.runId, target))
+      writeJson(paths.processesFile, [{ name: 'sentinel', pid: 999_999, startedAt: 'never' }])
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        const bridge = (
+          await launchBridge(paths, { mode: 'manual', target, model: 'flex', speculosUrl: 'http://127.0.0.1:9' })
+        ).expect(`bridge cycle ${cycle} starts`)
+        const stop = runCommandResult(
+          join(REPO_ROOT, HELPER),
+          ['emulator', 'stop', '--device', 'ledger', '--run', paths.runId],
+          { cwd: REPO_ROOT, env: ChildEnv.with() },
+        )
+        assert.equal(stop.status, 0, `${stop.stdout}${stop.stderr}`)
+        assert.doesNotMatch(stop.stdout, /not running/)
+        assert.match(stop.stdout, new RegExp(`ledger-bridge: stopped PID ${bridge.pid}`))
+        assert.deepEqual(readProcessesFile(paths), {
+          status: 'ok',
+          value: [{ name: 'sentinel', pid: 999_999, startedAt: 'never' }],
+        })
+      }
+    })
   })
 })
 

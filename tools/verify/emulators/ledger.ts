@@ -14,9 +14,11 @@ import {
   REPO_ROOT,
   type RecordedProcess,
   type RunPaths,
+  type StopOutcome,
   bridgeRecordFile,
   createTrackedContainer,
   discardContainer,
+  forgetLedgerBridges,
   invalidMessage,
   isOurProcess,
   ownStartedAt,
@@ -193,16 +195,34 @@ export type BridgeLauncher = (
 const TSX = join(REPO_ROOT, 'node_modules/.bin/tsx')
 const BRIDGE_READY_MS = 30_000
 
-/** Starts the detached bridge, records its process at once, and waits until it writes its ports and token. */
-/**
- * Starts the detached bridge, records its process at once, and waits until it writes its ports and token. Any failure
- * stops the group it started, confirmed gone, before the error returns. `readStartTime` is for tests.
- */
-export async function launchBridge(
+export interface KeptBridge {
+  pid: number
+  detail: string
+}
+
+export interface LedgerStartFailure {
+  message: string
+  bridgeKept?: KeptBridge
+}
+
+export interface LaunchBridgeDeps {
+  readStartTime?: (pid: number) => string | null
+  stopGroup?: (leader: number) => Promise<Result<void, string>>
+  stopBridge?: (recorded: RecordedProcess) => Promise<StopOutcome>
+  record?: (paths: RunPaths, recorded: RecordedProcess) => Promise<void>
+  forget?: (paths: RunPaths, gone: readonly RecordedProcess[]) => Promise<void>
+}
+
+async function launchBridgeChecked(
   paths: RunPaths,
   request: BridgeRequest & { model: LedgerModel; speculosUrl: string },
-  readStartTime: (pid: number) => string | null = processStartTime,
-): Promise<Result<BridgeState, string>> {
+  deps: LaunchBridgeDeps = {},
+): Promise<Result<BridgeState, LedgerStartFailure>> {
+  const readStartTime = deps.readStartTime ?? processStartTime
+  const stopGroup = deps.stopGroup ?? stopOwnGroup
+  const stopBridge = deps.stopBridge ?? stopProcess
+  const record = deps.record ?? recordProcess
+  const forget = deps.forget ?? forgetLedgerBridges
   mkdirSync(paths.logsDir, { recursive: true })
   const log = openSync(join(paths.logsDir, 'ledger-bridge.log'), 'a')
   const { pid } = startGroup(
@@ -218,16 +238,38 @@ export async function launchBridge(
   )
   closeSync(log)
   if (pid === undefined) {
-    return Err('the Ledger bridge did not start')
+    return Err({ message: 'the Ledger bridge did not start' })
   }
-  // From here on, every failure stops the group this call started, by its PID since this call saw it start, and
-  // removes the bridge's record only once the group is gone, so the daemon can't write it again afterwards.
-  const giveUp = async (detail: string): Promise<Result<BridgeState, string>> => {
-    if (!(await stopOwnGroup(pid))) {
-      return Err(`${detail}; its process group ${pid} did not stop, so ${bridgeRecordFile(paths)} is kept`)
+  let knownBridge: RecordedProcess | null = null
+  let journaled = false
+  const giveUp = async (detail: string): Promise<Result<BridgeState, LedgerStartFailure>> => {
+    if (knownBridge !== null) {
+      const outcome = await stopBridge(knownBridge)
+      if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+        return Err({
+          message: `${detail}; bridge (PID ${pid}) could not be confirmed stopped (${outcome.detail}), so ${bridgeRecordFile(paths)} is kept`,
+          bridgeKept: { pid, detail: outcome.detail },
+        })
+      }
+    } else {
+      const stopped = await stopGroup(pid)
+      if (stopped.isErr()) {
+        return Err({
+          message: `${detail}; its process group ${pid} could not be confirmed stopped (${stopped.unwrapErr()}), so ${bridgeRecordFile(paths)} is kept`,
+          bridgeKept: { pid, detail: stopped.unwrapErr() },
+        })
+      }
     }
     rmSync(bridgeRecordFile(paths), { force: true })
-    return Err(detail)
+    if (journaled && knownBridge !== null) {
+      try {
+        await forget(paths, [knownBridge])
+      } catch (error) {
+        const pruneErr = error instanceof Error ? error.message : String(error)
+        return Err({ message: `${detail}; could not prune ${paths.processesFile} (${pruneErr})` })
+      }
+    }
+    return Err({ message: detail })
   }
   // ps can miss a process in the moment after it starts; ask again briefly before giving up.
   let startedAt = readStartTime(pid)
@@ -238,25 +280,35 @@ export async function launchBridge(
   if (startedAt === null) {
     return giveUp('the Ledger bridge did not start: its start time could not be read')
   }
-  const bridgeProcess: RecordedProcess = { name: 'ledger-bridge', pid, startedAt }
-  // recordProcess throws when processes.json doesn't parse; that is a failed start like any other.
+  knownBridge = { name: 'ledger-bridge', pid, startedAt }
   let ready: Result<BridgeState, string>
   try {
-    ready = await bridgeReady(paths, bridgeProcess, request.mode)
+    await record(paths, knownBridge)
+    journaled = true
+    ready = await waitBridgeReady(paths, knownBridge, request.mode)
   } catch (error) {
     ready = Err(error instanceof Error ? error.message : String(error))
   }
-  return ready.isOk() ? ready : giveUp(`the Ledger bridge did not start: ${ready.unwrapErr()}`)
+  return ready.isOk() ? Ok(ready.unwrap()) : giveUp(`the Ledger bridge did not start: ${ready.unwrapErr()}`)
 }
 
-/** Records the bridge's process, then waits for the record it writes once it listens. */
-async function bridgeReady(
+export async function launchBridge(
+  paths: RunPaths,
+  request: BridgeRequest & { model: LedgerModel; speculosUrl: string },
+  readStartTime: (pid: number) => string | null = processStartTime,
+  stopGroup: (leader: number) => Promise<Result<void, string>> = stopOwnGroup,
+  deps: Omit<LaunchBridgeDeps, 'readStartTime' | 'stopGroup'> = {},
+): Promise<Result<BridgeState, string>> {
+  const result = await launchBridgeChecked(paths, request, { ...deps, readStartTime, stopGroup })
+  return result.isOk() ? Ok(result.unwrap()) : Err(result.unwrapErr().message)
+}
+
+async function waitBridgeReady(
   paths: RunPaths,
   bridgeProcess: RecordedProcess,
   mode: BridgeMode,
 ): Promise<Result<BridgeState, string>> {
   const { pid } = bridgeProcess
-  await recordProcess(paths, bridgeProcess)
   for (const deadline = Date.now() + BRIDGE_READY_MS; Date.now() < deadline;) {
     const record = readJsonFile(BridgeRecordSchema, bridgeRecordFile(paths))
     if (record.status === 'ok' && record.value.pid === pid) {
@@ -283,28 +335,23 @@ export interface LedgerStart {
   arch: LedgerArch
   elfPath: string
   daemon: DockerDaemon
-  /** Also start the bridge, so a browser can reach the device. */
   bridge?: BridgeRequest
   launchBridge?: BridgeLauncher
-  /** How long Speculos may take to show the idle screen. */
+  launchBridgeDeps?: LaunchBridgeDeps
+  stopBridge?: (recorded: RecordedProcess) => Promise<StopOutcome>
   bootTimeoutMs?: number
 }
 
-/**
- * Starts Speculos for this run, and its bridge when asked, and registers both in run.json once the app shows the idle
- * screen. The start is reserved first, so stop and cleanup wait for it and a second start is refused. The container is
- * recorded before it starts, and it and the bridge are removed again when any later step fails, so a failed start
- * leaves nothing running.
- */
-export async function startLedgerEmulator(
+/** Returns `bridgeKept` when a failed start could not confirm the bridge group stopped (keeping the container and any existing bridge record). */
+export async function startLedgerEmulatorChecked(
   paths: RunPaths,
   start: LedgerStart,
   docker: DockerCommandRunner = runDocker,
   api: (baseUrl: string) => SpeculosApi = speculosApi,
-): Promise<Result<EmulatorState, string>> {
+): Promise<Result<EmulatorState, LedgerStartFailure>> {
   const refused = await reserve(paths)
   if (refused !== null) {
-    return Err(refused)
+    return Err({ message: refused })
   }
   try {
     return await startReserved(paths, start, docker, api)
@@ -313,12 +360,22 @@ export async function startLedgerEmulator(
   }
 }
 
+export async function startLedgerEmulator(
+  paths: RunPaths,
+  start: LedgerStart,
+  docker: DockerCommandRunner = runDocker,
+  api: (baseUrl: string) => SpeculosApi = speculosApi,
+): Promise<Result<EmulatorState, string>> {
+  const result = await startLedgerEmulatorChecked(paths, start, docker, api)
+  return result.isOk() ? Ok(result.unwrap()) : Err(result.unwrapErr().message)
+}
+
 async function startReserved(
   paths: RunPaths,
   start: LedgerStart,
   docker: DockerCommandRunner,
   api: (baseUrl: string) => SpeculosApi,
-): Promise<Result<EmulatorState, string>> {
+): Promise<Result<EmulatorState, LedgerStartFailure>> {
   const created = await createTrackedContainer(
     paths,
     {
@@ -343,15 +400,31 @@ async function startReserved(
     docker,
   )
   if (created.isErr()) {
-    return Err(created.unwrapErr())
+    return Err({ message: created.unwrapErr() })
   }
   const containerId = created.unwrap()
   let bridge: BridgeState | undefined
-  const abandon = async (detail: string): Promise<Result<EmulatorState, string>> => {
+  const abandon = async (detail: string): Promise<Result<EmulatorState, LedgerStartFailure>> => {
+    let pruneSuffix = ''
     if (bridge !== undefined) {
-      await stopProcess(bridge)
+      const outcome = await (start.stopBridge ?? stopProcess)(bridge)
+      if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+        return Err({
+          message: `${detail}; could not confirm bridge (PID ${bridge.pid}) stopped (${outcome.detail}), so ${bridgeRecordFile(paths)} and container ${containerId} are kept`,
+          bridgeKept: { pid: bridge.pid, detail: outcome.detail },
+        })
+      }
+      rmSync(bridgeRecordFile(paths), { force: true })
+      try {
+        await forgetLedgerBridges(paths, [bridge])
+      } catch (error) {
+        const pruneErr = error instanceof Error ? error.message : String(error)
+        pruneSuffix = `; could not prune ${paths.processesFile} (${pruneErr})`
+      }
     }
-    return Err(`${detail}; ${await discardContainer(paths, containerId, start.daemon, docker)}`)
+    return Err({
+      message: `${detail}${pruneSuffix}; ${await discardContainer(paths, containerId, start.daemon, docker)}`,
+    })
   }
 
   const step = (args: string[]): string | null => {
@@ -377,20 +450,36 @@ async function startReserved(
     return abandon(`Speculos did not reach the Bitcoin app's idle screen: ${idle}`)
   }
   if (start.bridge !== undefined) {
-    let launched: Result<BridgeState, string>
-    try {
-      launched = await (start.launchBridge ?? launchBridge)(paths, {
-        ...start.bridge,
-        model: start.model,
-        speculosUrl: `http://127.0.0.1:${apiPort}`,
-      })
-    } catch (error) {
-      launched = Err(error instanceof Error ? error.message : String(error))
+    const bridgeReq = {
+      ...start.bridge,
+      model: start.model,
+      speculosUrl: `http://127.0.0.1:${apiPort}`,
     }
-    if (launched.isErr()) {
-      return abandon(launched.unwrapErr())
+    if (start.launchBridge === undefined) {
+      const checked = await launchBridgeChecked(paths, bridgeReq, start.launchBridgeDeps)
+      if (checked.isErr()) {
+        const failure = checked.unwrapErr()
+        if (failure.bridgeKept !== undefined) {
+          return Err({
+            message: `${failure.message}; keeping container ${containerId}`,
+            bridgeKept: failure.bridgeKept,
+          })
+        }
+        return abandon(failure.message)
+      }
+      bridge = checked.unwrap()
+    } else {
+      let launched: Result<BridgeState, string>
+      try {
+        launched = await start.launchBridge(paths, bridgeReq)
+      } catch (error) {
+        launched = Err(error instanceof Error ? error.message : String(error))
+      }
+      if (launched.isErr()) {
+        return abandon(launched.unwrapErr())
+      }
+      bridge = launched.unwrap()
     }
-    bridge = launched.unwrap()
   }
   const emulator: EmulatorState = {
     device: 'ledger',

@@ -38,6 +38,8 @@ import {
   cleanupRunResources,
   createTrackedContainer,
   forgetContainer,
+  forgetLedgerBridges,
+  groupState,
   inspectContainer,
   invalidMessage,
   isLoopbackUrlForPort,
@@ -45,6 +47,8 @@ import {
   isValidContainerId,
   ledgerElfCacheDir,
   ownsSentinel,
+  parseProcessSnapshot,
+  processIdentity,
   processStartTime,
   quitProcessCleanly,
   readAsarFile,
@@ -62,6 +66,9 @@ import {
   resolveDataDir,
   resolveSeedFile,
   runPaths,
+  stopOwnGroup,
+  stopProcess,
+  stopRecordedGroups,
   trackContainers,
   verifyCapableBundleProblem,
   wait,
@@ -501,7 +508,7 @@ function runStateFixture(runId: string, emulators: EmulatorState[] = []): RunSta
 }
 
 const noopCleanup = (root: string): Pick<CleanupDeps, 'evidenceRoot' | 'log' | 'stopProcess'> => ({
-  stopProcess: async () => {},
+  stopProcess: async () => ({ state: 'stopped' }),
   evidenceRoot: join(root, 'evidence'),
   log: () => {},
 })
@@ -930,6 +937,7 @@ describe('container tracking and cleanup', () => {
       const summary = await cleanupRunResources(paths, {
         stopProcess: async (recorded) => {
           stopped.push(recorded)
+          return { state: 'stopped' }
         },
         removeContainer: (containerId, daemon) => {
           removed.push([containerId, daemon?.daemonId])
@@ -1064,6 +1072,7 @@ describe('container tracking and cleanup', () => {
         const summary = await cleanupRunResources(paths, {
           stopProcess: async (recorded) => {
             stopped.push(recorded.pid)
+            return { state: 'stopped' }
           },
           removeContainer: (containerId) => {
             removed.push(containerId)
@@ -1112,6 +1121,7 @@ describe('container tracking and cleanup', () => {
         ...noopCleanup(root),
         stopProcess: async (recorded) => {
           stopped.push(recorded.pid)
+          return { state: 'stopped' }
         },
         removeContainer: (containerId) => ({ containerId, removed: true, detail: 'removed' }),
       })
@@ -1393,6 +1403,7 @@ for (let i = 0; i < Number(count); i++) {
         stopProcess: async () => {
           entered()
           await held
+          return { state: 'stopped' }
         },
       })
       await stopping
@@ -1817,4 +1828,466 @@ describe('daemon conflicts and interrupted creates', { timeout: 15_000 }, () => 
       assert.deepEqual(kept.status === 'ok' ? kept.value.map((intent) => intent.containerName) : [], [longer])
     })
   })
+})
+
+describe('process identity, stopProcess and journal pruning', () => {
+  const rec = (pid = 500, startedAt = 'Mon Jan 1 00:00:00 2026', name = 'ledger-bridge'): RecordedProcess => ({
+    name,
+    pid,
+    startedAt,
+  })
+  const noWait = async (): Promise<void> => {}
+
+  it('parses checked ps snapshots and rejects failed, empty or malformed output', () => {
+    const ok = parseProcessSnapshot({
+      status: 0,
+      stdout: '  10 10 Ss\n  11 10 S\n  12 10 Z\n',
+      stderr: '',
+      error: null,
+    })
+    assert.deepEqual(ok, {
+      ok: true,
+      rows: [
+        { pid: 10, pgid: 10, stat: 'Ss' },
+        { pid: 11, pgid: 10, stat: 'S' },
+        { pid: 12, pgid: 10, stat: 'Z' },
+      ],
+    })
+    assert.equal(parseProcessSnapshot({ status: 1, stdout: '', stderr: 'ps error', error: null }).ok, false)
+    assert.equal(parseProcessSnapshot({ status: 0, stdout: '   \n', stderr: '', error: null }).ok, false)
+    assert.equal(parseProcessSnapshot({ status: 0, stdout: '10 bad Ss\n', stderr: '', error: null }).ok, false)
+  })
+
+  it('classifies groupState across matching, reused, orphan, zombie, unknown and contradictory observations', () => {
+    const target = rec(500, 't1')
+    assert.deepEqual(
+      groupState(target, {
+        identify: () => ({ state: 'running', startedAt: 't1' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 500, pgid: 500, stat: 'Ss' }] }),
+      }),
+      { state: 'ours', leaderAlive: true },
+    )
+    assert.deepEqual(
+      groupState(target, {
+        identify: () => ({ state: 'running', startedAt: 't2' }),
+        snapshot: () => {
+          throw new Error('snapshot not needed on positive PID reuse')
+        },
+      }),
+      { state: 'gone' },
+    )
+    assert.deepEqual(
+      groupState(target, {
+        identify: () => ({ state: 'exited' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 501, pgid: 500, stat: 'S' }] }),
+      }),
+      { state: 'ours', leaderAlive: false },
+    )
+    assert.deepEqual(
+      groupState(target, {
+        identify: () => ({ state: 'exited' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 501, pgid: 500, stat: 'Z' }] }),
+      }),
+      { state: 'gone' },
+    )
+    assert.deepEqual(
+      groupState(target, {
+        identify: () => ({ state: 'running', startedAt: 't1' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 500, pgid: 500, stat: 'Z' }] }),
+      }),
+      { state: 'gone' },
+    )
+    assert.equal(
+      groupState(target, {
+        identify: () => ({ state: 'unknown', detail: 'ps failed' }),
+        snapshot: () => ({ ok: true, rows: [] }),
+      }).state,
+      'unknown',
+    )
+    assert.equal(
+      groupState(target, {
+        identify: () => ({ state: 'exited' }),
+        snapshot: () => ({ ok: false, detail: 'ps broken' }),
+      }).state,
+      'unknown',
+    )
+    let reads = 0
+    assert.deepEqual(
+      groupState(target, {
+        identify: () => (++reads === 1 ? { state: 'running', startedAt: 't1' } : { state: 'exited' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 1, pgid: 1, stat: 'Ss' }] }),
+      }),
+      { state: 'gone' },
+    )
+    assert.equal(
+      groupState(target, {
+        identify: () => ({ state: 'running', startedAt: 't1' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 1, pgid: 1, stat: 'Ss' }] }),
+      }).state,
+      'unknown',
+    )
+    const psFail = parseProcessSnapshot({ stdout: '', stderr: '', status: 1, error: null })
+    assert.equal(psFail.ok, false)
+    assert.match(psFail.detail, /ps exited with status 1/)
+    assert.doesNotMatch(psFail.detail, /docker/)
+  })
+
+  it('never signals on unknown, rechecks before SIGKILL on PID reuse, signals electron leader first, and reports still-running survivors', async () => {
+    const signals: string[] = []
+    const unknown = await stopProcess(rec(500, 't1'), {
+      identify: () => ({ state: 'unknown', detail: 'ps unavailable' }),
+      snapshot: () => ({ ok: true, rows: [] }),
+      signalProcess: (pid, sig) => {
+        signals.push(`p:${pid}:${sig}`)
+      },
+      signalGroup: (pgid, sig) => {
+        signals.push(`g:${pgid}:${sig}`)
+      },
+      log: () => {},
+      wait: noWait,
+    })
+    assert.equal(unknown.state, 'unknown')
+    assert.deepEqual(signals, [])
+
+    const electronSignals: string[] = []
+    let electronChecks = 0
+    const electronOut = await stopProcess(rec(505, 't-el', 'electron'), {
+      identify: () => (++electronChecks === 1 ? { state: 'running', startedAt: 't-el' } : { state: 'exited' }),
+      snapshot: () => ({
+        ok: true,
+        rows: electronChecks === 1 ? [{ pid: 505, pgid: 505, stat: 'Ss' }] : [{ pid: 1, pgid: 1, stat: 'Ss' }],
+      }),
+      signalProcess: (pid, sig) => {
+        electronSignals.push(`p:${pid}:${sig}`)
+      },
+      signalGroup: (pgid, sig) => {
+        electronSignals.push(`g:${pgid}:${sig}`)
+      },
+      log: () => {},
+      wait: noWait,
+      electronGraceMs: 200,
+    })
+    assert.deepEqual(electronOut, { state: 'stopped' })
+    assert.deepEqual(electronSignals, ['p:505:SIGTERM'])
+
+    const reuseSignals: string[] = []
+    let phase = 0
+    const reused = await stopProcess(rec(500, 't1'), {
+      identify: () => (++phase <= 2 ? { state: 'running', startedAt: 't1' } : { state: 'running', startedAt: 't-new' }),
+      snapshot: () => ({ ok: true, rows: [{ pid: 500, pgid: 500, stat: 'Ss' }] }),
+      signalGroup: (pgid, sig) => {
+        reuseSignals.push(`${pgid}:${sig}`)
+      },
+      log: () => {},
+      wait: noWait,
+      termGraceMs: 200,
+    })
+    assert.deepEqual(reused, { state: 'stopped' })
+    assert.deepEqual(reuseSignals, ['500:SIGTERM'])
+
+    const killSignals: string[] = []
+    const survivor = await stopProcess(rec(500, 't1'), {
+      identify: () => ({ state: 'running', startedAt: 't1' }),
+      snapshot: () => ({ ok: true, rows: [{ pid: 500, pgid: 500, stat: 'Ss' }] }),
+      signalGroup: (pgid, sig) => {
+        killSignals.push(`${pgid}:${sig}`)
+      },
+      log: () => {},
+      wait: noWait,
+      termGraceMs: 200,
+      killConfirmMs: 100,
+    })
+    assert.equal(survivor.state, 'still-running')
+    assert.deepEqual(killSignals, ['500:SIGTERM', '500:SIGKILL'])
+  })
+
+  it('stopOwnGroup never signals or confirms empty when snapshot fails', async () => {
+    const signals: string[] = []
+    const res = await stopOwnGroup(777, {
+      snapshot: () => ({ ok: false, detail: 'ps unavailable' }),
+      signalGroup: (pgid, sig) => {
+        signals.push(`${pgid}:${sig}`)
+      },
+      wait: noWait,
+    })
+    assert.equal(res.isErr(), true)
+    assert.deepEqual(signals, [])
+  })
+
+  it('stopRecordedGroups dedupes by (pid, startedAt) and separates gone from unresolved', async () => {
+    const a = rec(500, 't1', 'ledger-bridge')
+    const b = rec(500, 't2', 'ledger-bridge')
+    const calls: string[] = []
+    const result = await stopRecordedGroups(
+      [a, a, b],
+      async (entry) => {
+        calls.push(`${entry.pid}:${entry.startedAt}`)
+        return entry.startedAt === 't1' ? { state: 'stopped' } : { state: 'unknown', detail: 'ps error' }
+      },
+      {
+        identify: () => ({ state: 'exited' }),
+        snapshot: () => ({ ok: true, rows: [{ pid: 1, pgid: 1, stat: 'Ss' }] }),
+        wait: noWait,
+      },
+    )
+    assert.deepEqual(calls, ['500:t1', '500:t2'])
+    assert.deepEqual(result.gone, [a])
+    assert.deepEqual(result.unresolved, [{ recorded: b, detail: 'ps error' }])
+  })
+
+  it('cleanup keeps runDir and ledger container when a bridge stop is unknown, and prunes only confirmed bridges', async () => {
+    await withRun('verify-cleanup-unknown-', 'cleanup-unknown-run', async (paths, root) => {
+      const CID_LEDGER = 'a'.repeat(64)
+      const CID_OTHER = 'b'.repeat(64)
+      await recordProcess(paths, { name: 'sentinel', pid: 1001, startedAt: 't-s' })
+      await recordProcess(paths, { name: 'ledger-bridge', pid: 1002, startedAt: 't-old' })
+      await recordProcess(paths, { name: 'ledger-bridge', pid: 1002, startedAt: 't-live' })
+      await recordContainer(paths, {
+        name: 'emulator:ledger',
+        containerId: CID_LEDGER,
+        image: 'speculos:test',
+        startedAt: 't',
+        daemon: DAEMON_A,
+      })
+      await recordContainer(paths, {
+        name: 'emulator:coldcard',
+        containerId: CID_OTHER,
+        image: 'coldcard:test',
+        startedAt: 't',
+        daemon: DAEMON_A,
+      })
+      const removedIds: string[] = []
+      const summary = await cleanupRunResources(paths, {
+        stopProcess: async (entry) =>
+          entry.startedAt === 't-live' ? { state: 'unknown', detail: 'ps failed' } : { state: 'stopped' },
+        removeContainer: (containerId) => {
+          removedIds.push(containerId)
+          return { containerId, removed: true, detail: 'removed' }
+        },
+        evidenceRoot: join(root, 'evidence'),
+        log: () => {},
+      })
+      assert.equal(summary.ok, false)
+      assert.equal(summary.removedRunDir, false)
+      assert.equal(existsSync(paths.runDir), true)
+      assert.deepEqual(removedIds, [CID_OTHER])
+      assert.deepEqual(
+        readContainers(paths).map((c) => c.containerId),
+        [CID_LEDGER],
+      )
+      assert.deepEqual(
+        summary.stoppedProcesses.map((p) => `${p.pid}:${p.startedAt}`),
+        ['1001:t-s', '1002:t-old'],
+      )
+      assert.deepEqual(readProcesses(paths), [
+        { name: 'sentinel', pid: 1001, startedAt: 't-s' },
+        { name: 'ledger-bridge', pid: 1002, startedAt: 't-live' },
+      ])
+    })
+  }, 15_000)
+
+  it('cleanup prunes confirmed-gone ledger-bridge rows even when only container removal fails', async () => {
+    await withRun('verify-cleanup-rmfail-', 'cleanup-rmfail-run', async (paths, root) => {
+      const CID_LEDGER = 'c'.repeat(64)
+      await recordProcess(paths, { name: 'sentinel', pid: 2001, startedAt: 't-s' })
+      await recordProcess(paths, { name: 'ledger-bridge', pid: 2002, startedAt: 't-b' })
+      await recordContainer(paths, {
+        name: 'emulator:ledger',
+        containerId: CID_LEDGER,
+        image: 'speculos:test',
+        startedAt: 't',
+        daemon: DAEMON_A,
+      })
+      const summary = await cleanupRunResources(paths, {
+        stopProcess: async () => ({ state: 'stopped' }),
+        removeContainer: (containerId) => ({ containerId, removed: false, detail: 'daemon busy' }),
+        evidenceRoot: join(root, 'evidence'),
+        log: () => {},
+      })
+      assert.equal(summary.ok, false)
+      assert.equal(summary.removedRunDir, false)
+      assert.deepEqual(readProcesses(paths), [{ name: 'sentinel', pid: 2001, startedAt: 't-s' }])
+    })
+  }, 15_000)
+
+  it('forgetLedgerBridges prunes exact (pid, startedAt) ledger-bridge rows only and refuses corrupt files', async () => {
+    await withRun('verify-forget-bridges-', 'forget-bridges-run', async (paths) => {
+      await recordProcess(paths, { name: 'sentinel', pid: 100, startedAt: 't1' })
+      await recordProcess(paths, { name: 'ledger-bridge', pid: 200, startedAt: 't-old' })
+      await recordProcess(paths, { name: 'ledger-bridge', pid: 200, startedAt: 't-new' })
+      await forgetLedgerBridges(paths, [
+        { name: 'sentinel', pid: 100, startedAt: 't1' },
+        { name: 'ledger-bridge', pid: 200, startedAt: 't-old' },
+      ])
+      assert.deepEqual(readProcesses(paths), [
+        { name: 'sentinel', pid: 100, startedAt: 't1' },
+        { name: 'ledger-bridge', pid: 200, startedAt: 't-new' },
+      ])
+      writeFileSync(paths.processesFile, '{bad')
+      await assert.rejects(
+        forgetLedgerBridges(paths, [{ name: 'ledger-bridge', pid: 200, startedAt: 't-new' }]),
+        /processes\.json does not parse/,
+      )
+    })
+  }, 15_000)
+
+  it('processIdentity re-probes on empty or failed ps to classify exit-in-between as exited while keeping live/zombie and EPERM guarantees', () => {
+    const errno = (code: string): Error & { code: string } => Object.assign(new Error(code), { code })
+    const psEmpty: CommandResult = { stdout: '', stderr: '', status: 0, error: null }
+    const psExited1: CommandResult = { stdout: '', stderr: '', status: 1, error: null }
+    const psRunning: CommandResult = { stdout: 'Mon Jan  1 00:00:00 2026\n', stderr: '', status: 0, error: null }
+
+    let probesA = 0
+    assert.deepEqual(
+      processIdentity(48629, {
+        probe: () => {
+          probesA += 1
+          if (probesA === 2) {
+            throw errno('ESRCH')
+          }
+        },
+        readStart: () => psEmpty,
+      }),
+      { state: 'exited' },
+    )
+    assert.equal(probesA, 2)
+
+    let probesStatus1 = 0
+    assert.deepEqual(
+      processIdentity(48629, {
+        probe: () => {
+          probesStatus1 += 1
+          if (probesStatus1 === 2) {
+            throw errno('ESRCH')
+          }
+        },
+        readStart: () => psExited1,
+      }),
+      { state: 'exited' },
+    )
+    assert.equal(probesStatus1, 2)
+
+    let probesB = 0
+    const stillAlive = processIdentity(48629, {
+      probe: () => {
+        probesB += 1
+      },
+      readStart: () => psEmpty,
+    })
+    assert.equal(probesB, 2)
+    assert.equal(stillAlive.state, 'unknown')
+    assert.match(stillAlive.detail, /ps -p 48629 gave no start time/)
+
+    assert.deepEqual(
+      processIdentity(48629, {
+        probe: () => {
+          throw errno('EPERM')
+        },
+        readStart: () => psRunning,
+      }),
+      { state: 'running', startedAt: 'Mon Jan  1 00:00:00 2026' },
+    )
+
+    let probesEpermUnknown = 0
+    const epermUnknown = processIdentity(48629, {
+      probe: () => {
+        probesEpermUnknown += 1
+        throw errno('EPERM')
+      },
+      readStart: () => psExited1,
+    })
+    assert.equal(probesEpermUnknown, 2)
+    assert.equal(epermUnknown.state, 'unknown')
+    assert.match(epermUnknown.detail, /ps exited with status 1/)
+
+    let probesEpermExit = 0
+    assert.deepEqual(
+      processIdentity(48629, {
+        probe: () => {
+          probesEpermExit += 1
+          throw errno(probesEpermExit === 1 ? 'EPERM' : 'ESRCH')
+        },
+        readStart: () => psExited1,
+      }),
+      { state: 'exited' },
+    )
+
+    let psCalled = false
+    const einval = processIdentity(48629, {
+      probe: () => {
+        throw errno('EINVAL')
+      },
+      readStart: () => {
+        psCalled = true
+        return psRunning
+      },
+    })
+    assert.equal(psCalled, false)
+    assert.deepEqual(einval, { state: 'unknown', detail: 'EINVAL' })
+  })
+
+  it('stopProcess and cleanup finish cleanly and remove the journal when electron exits between kill(0) and ps', async () => {
+    const errno = (code: string): Error & { code: string } => Object.assign(new Error(code), { code })
+    await withRun('verify-cleanup-race-', 'cleanup-race-run', async (paths, root) => {
+      const electron = rec(48629, 'Mon Jan  1 00:00:00 2026', 'electron')
+      await recordProcess(paths, electron)
+      const logs: string[] = []
+      let step = 0
+      const racedIdentify = (pid: number): ReturnType<typeof processIdentity> => {
+        step += 1
+        if (step === 1) {
+          return processIdentity(pid, {
+            probe: () => {},
+            readStart: () => ({ stdout: `${electron.startedAt}\n`, stderr: '', status: 0, error: null }),
+          })
+        }
+        let probes = 0
+        return processIdentity(pid, {
+          probe: () => {
+            probes += 1
+            if (probes === 2) {
+              throw errno('ESRCH')
+            }
+          },
+          readStart: () => ({ stdout: '', stderr: '', status: 1, error: null }),
+        })
+      }
+      const snapshot = (): ReturnType<typeof parseProcessSnapshot> => ({
+        ok: true,
+        rows: step === 1 ? [{ pid: electron.pid, pgid: electron.pid, stat: 'Ss' }] : [{ pid: 1, pgid: 1, stat: 'Ss' }],
+      })
+      const summary = await cleanupRunResources(paths, {
+        stopProcess: async (entry) =>
+          stopProcess(entry, {
+            identify: racedIdentify,
+            snapshot,
+            signalProcess: () => {},
+            signalGroup: () => {},
+            log: (line) => {
+              logs.push(line)
+            },
+            wait: noWait,
+            electronGraceMs: 200,
+          }),
+        removeContainer: (containerId) => ({ containerId, removed: true, detail: 'removed' }),
+        evidenceRoot: join(root, 'evidence'),
+        log: (line) => {
+          logs.push(line)
+        },
+      })
+      assert.equal(summary.ok, true)
+      assert.deepEqual(summary.errors, [])
+      assert.equal(summary.removedRunDir, true)
+      assert.equal(existsSync(paths.runDir), false)
+      assert.equal(existsSync(paths.processesFile), false)
+      assert.equal(
+        logs.some((line) => line.includes('not signalled further')),
+        false,
+      )
+      assert.equal(
+        logs.some((line) => line.includes(`electron: stopped PID ${electron.pid}`)),
+        true,
+      )
+    })
+  }, 15_000)
 })

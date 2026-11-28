@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { BridgeMode } from './emulators/ledger-bridge'
 import { LEDGER_BUTTONS, type LedgerButton } from './emulators/ledger-driver'
+import { LEDGER_FAULTS, type LedgerFault, isLedgerFault } from './emulators/ledger-fault'
 import { ChildEnv } from './process'
 import {
   type ContainerInspectResult,
@@ -636,7 +637,8 @@ export type EmulatorCommand =
   | { action: 'reject'; device: EmulatorDevice }
   | { action: 'screenshot'; device: EmulatorDevice; recipe: string | undefined; step: string }
   | { action: 'disconnect'; device: EmulatorDevice }
-  | { action: 'fault'; device: EmulatorDevice; mode: string }
+  | { action: 'fault'; device: 'ledger'; mode: LedgerFault }
+  | { action: 'fault'; device: Exclude<EmulatorDevice, 'ledger'>; mode: string }
 
 export type ParsedEmulatorCommand = { ok: true; command: EmulatorCommand } | { ok: false; error: string }
 
@@ -751,6 +753,15 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
     case 'fault': {
       if (input.mode === undefined || input.mode.trim() === '') {
         return { ok: false, error: '--mode is required for emulator fault' }
+      }
+      if (input.device === 'ledger') {
+        if (!isLedgerFault(input.mode)) {
+          return {
+            ok: false,
+            error: `Unknown Ledger --mode ${input.mode}. Expected: ${LEDGER_FAULTS.join('|')}`,
+          }
+        }
+        return { ok: true, command: { action: 'fault', device: 'ledger', mode: input.mode } }
       }
       return { ok: true, command: { action: 'fault', device: input.device, mode: input.mode } }
     }

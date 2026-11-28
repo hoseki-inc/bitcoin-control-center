@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result'
@@ -20,14 +21,18 @@ import {
   HELPER,
   REPO_ROOT,
   type RunState,
+  boundPort,
   dockerDaemonProblem,
   isOurProcess,
   readRunState,
   reportsOnlyAbsence,
   runDocker,
   runPaths,
+  wait,
   writeJson,
 } from '../run'
+import { bridgeControl, startBridge } from './ledger-bridge'
+import { type SpeculosApi, classifyScreen, speculosApi } from './ledger-driver'
 import { LEDGER_VENDOR_ID, installWebHidShim } from './webhid-shim'
 
 // Opt-in: BCC_VERIFY_EMULATOR_TESTS=1 pnpm exec vitest run --root tools/verify. Builds or reuses the cached ELFs,
@@ -58,14 +63,26 @@ class SpeculosTransport extends Transport {
   }
 }
 
-async function helper(dir: string, args: string[]): Promise<{ output: string; failed: boolean }> {
+interface HelperOutcome {
+  output: string
+  failed: boolean
+  code: number | null
+  timedOut: boolean
+}
+
+async function helper(dir: string, args: string[], timeoutMs = 600_000): Promise<HelperOutcome> {
   const result = await runAsync(join(REPO_ROOT, HELPER), args, {
     cwd: REPO_ROOT,
     // The caller's cache and Docker settings, as helpers/verify forwards them, with this test's own temp folder.
     env: verifyHelperEnv({ TMPDIR: dir }),
-    timeoutMs: 600_000,
+    timeoutMs,
   })
-  return { output: `${result.stdout}${result.stderr}`, failed: result.code !== 0 }
+  return {
+    output: `${result.stdout}${result.stderr}`,
+    failed: result.code !== 0,
+    code: result.code,
+    timedOut: result.timedOut,
+  }
 }
 
 /** A run folder with a run.json, laid out where the helper looks when its temp folder is `dir`. */
@@ -103,15 +120,37 @@ async function shimPage(drive: string): Promise<TransportWebHID> {
   return new TransportWebHID(device)
 }
 
-async function teardown(dir: string, runId: string): Promise<void> {
-  // On a failure, cleanup removes what the run recorded. If it can't, the run and its journal stay for a look.
-  const cleaned = await helper(dir, ['cleanup', '--run', runId])
-  rmSync(join(EVIDENCE_ROOT, runId), { recursive: true, force: true })
-  if (cleaned.failed) {
-    console.error(`Kept ${dir}: cleanup of ${runId} failed:\n${cleaned.output}`)
-  } else {
-    rmSync(dir, { recursive: true, force: true })
+async function withLiveRun(
+  prefix: string,
+  runId: string,
+  body: (dir: string, runDir: string) => Promise<void>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const runDir = fakeRun(dir, runId)
+  let bodyError: unknown
+  let hasBodyError = false
+  try {
+    await body(dir, runDir)
+  } catch (error) {
+    bodyError = error
+    hasBodyError = true
   }
+  const cleaned = await helper(dir, ['cleanup', '--run', runId])
+  const evidenceDir = join(EVIDENCE_ROOT, runId)
+  if (cleaned.failed) {
+    const teardownError = new Error(`cleanup of ${runId} failed (kept ${dir} and ${evidenceDir}):\n${cleaned.output}`)
+    console.error(teardownError.message)
+    if (hasBodyError) {
+      throw new AggregateError([bodyError, teardownError], `Test failed and teardown also failed for ${runId}`)
+    }
+    throw teardownError
+  }
+  rmSync(dir, { recursive: true, force: true })
+  if (!hasBodyError) {
+    rmSync(evidenceDir, { recursive: true, force: true })
+    return
+  }
+  throw bodyError
 }
 
 const MESSAGE =
@@ -124,11 +163,8 @@ describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_
   it.each(['flex', 'nanosp'] as const)(
     'starts %s through the CLI, matches every xpub, signs and rejects on the device, then cleans up',
     async (model) => {
-      const dir = mkdtempSync(join(tmpdir(), 'verify-speculos-'))
       const runId = `itest-${model}-${Math.random().toString(36).slice(2, 8)}`
-      // The helper gets `dir` as its temp folder, so the run lives there, as helper.test.ts lays it out.
-      try {
-        const runDir = fakeRun(dir, runId)
+      await withLiveRun('verify-speculos-', runId, async (dir, runDir) => {
         const start = await helper(dir, ['emulator', 'start', '--device', 'ledger', '--model', model, '--run', runId])
         assert.equal(start.failed, false, start.output)
         assert.match(start.output, new RegExp(`Ledger ${model} is ready`))
@@ -200,9 +236,7 @@ describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_
         const cleanup = await helper(dir, ['cleanup', '--run', runId])
         assert.equal(cleanup.failed, false, cleanup.output)
         assert.equal(existsSync(runDir), false)
-      } finally {
-        await teardown(dir, runId)
-      }
+      })
     },
     600_000,
   )
@@ -210,10 +244,8 @@ describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_
   it.each(['flex', 'nanosp'] as const)(
     'drives %s from LedgerJS over WebHID through the bridge: xpubs, approve, reject, and a reload taking over',
     async (model) => {
-      const dir = mkdtempSync(join(tmpdir(), 'verify-bridge-'))
       const runId = `ibridge-${model}-${Math.random().toString(36).slice(2, 8)}`
-      try {
-        const runDir = fakeRun(dir, runId)
+      await withLiveRun('verify-bridge-', runId, async (dir, runDir) => {
         const start = await helper(dir, [
           'emulator',
           'start',
@@ -282,18 +314,14 @@ describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_
         assert.equal(stop.failed, false, stop.output)
         await assert.rejects(fetch(bridge.url), 'the drive proxy is gone after stop')
         assert.equal(isOurProcess(bridge), false)
-      } finally {
-        await teardown(dir, runId)
-      }
+      })
     },
     600_000,
   )
 
   it('approves on its own with --auto-approve, until a manual press turns that off', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'verify-bridge-auto-'))
     const runId = `iauto-${Math.random().toString(36).slice(2, 8)}`
-    try {
-      const runDir = fakeRun(dir, runId)
+    await withLiveRun('verify-bridge-auto-', runId, async (dir, runDir) => {
       const start = await helper(dir, [
         'emulator',
         'start',
@@ -318,10 +346,330 @@ describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_
       )
       const idle = await helper(dir, ['emulator', 'press', '--device', 'ledger', '--run', runId])
       assert.equal(idle.failed, true)
+      assert.equal(idle.code, 1)
       assert.match(idle.output, /no prompt appeared/)
+      assert.match((await helper(dir, ['emulator', 'status', '--run', runId])).output, /bridge=.* auto\)/)
+
+      const refusing = assert.rejects(btc.signMessage("m/84'/0'/0'/0/0", Buffer.from(APP_MESSAGE).toString('hex')), {
+        statusCode: 0x6985,
+      })
+      const manualReject = await helper(dir, ['emulator', 'reject', '--device', 'ledger', '--run', runId])
+      assert.equal(manualReject.failed, false, manualReject.output)
+      await refusing
       assert.match((await helper(dir, ['emulator', 'status', '--run', runId])).output, /bridge=.* manual\)/)
-    } finally {
-      await teardown(dir, runId)
-    }
+
+      let thirdSettled = false
+      const thirdSigning = btc.signMessage("m/84'/0'/0'/0/0", Buffer.from(APP_MESSAGE).toString('hex')).finally(() => {
+        thirdSettled = true
+      })
+      let waitedOnPrompt = false
+      for (const deadline = Date.now() + 15_000; Date.now() < deadline;) {
+        const st = await helper(dir, ['emulator', 'status', '--run', runId])
+        if (st.output.includes('screen=review') && st.output.includes('manual, APDU waiting')) {
+          waitedOnPrompt = true
+          break
+        }
+        await wait(200)
+      }
+      assert.equal(waitedOnPrompt, true, 'expected prompt to appear and wait in manual mode')
+      await wait(1_500)
+      assert.equal(thirdSettled, false, 'prompt must wait in manual mode after manual reject latched manual')
+      const manualApprove = await helper(dir, ['emulator', 'press', '--device', 'ledger', '--run', runId])
+      assert.equal(manualApprove.failed, false, manualApprove.output)
+      const sig3 = encodeHwAppBtcSignature(await thirdSigning)
+      assert.equal(
+        Verifier.verifySignature('bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', APP_MESSAGE, sig3, false),
+        true,
+      )
+    })
   }, 600_000)
+
+  it('exercises locked, wrong-app recovery on the same LedgerBtcApp, bad-sig, disconnect/replug, and raw-APDU quarantine restart recovery on Flex', async () => {
+    const runId = `ifault-flex-${Math.random().toString(36).slice(2, 8)}`
+    await withLiveRun('verify-bridge-fault-', runId, async (dir, runDir) => {
+      const start = await helper(dir, [
+        'emulator',
+        'start',
+        '--device',
+        'ledger',
+        '--model',
+        'flex',
+        '--bridge',
+        '--run',
+        runId,
+      ])
+      assert.equal(start.failed, false, start.output)
+      const recorded = readRunState({ ...runPaths(runId), stateFile: join(runDir, 'run.json') })
+      const bridge = recorded.status === 'ok' ? recorded.value.emulators?.[0]?.bridge : undefined
+      assert.ok(bridge !== undefined)
+
+      // Keep the same LedgerBtcApp instance across locked, wrong-app, and ok to prove no BtcOld latch.
+      const hid = installWebHidShim({
+        navigator: {},
+        fetch: async (input, init) =>
+          fetch(`${bridge.url}${input instanceof Request ? input.url : input.toString()}`, init),
+      })
+      assert.ok(hid !== null)
+      const [dev1] = await hid.requestDevice({ filters: [{ vendorId: LEDGER_VENDOR_ID }] })
+      assert.ok(dev1 !== undefined)
+      await dev1.open()
+      const btc = new LedgerBtcApp({ transport: new TransportWebHID(dev1) })
+
+      assert.equal(
+        (await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'locked', '--run', runId])).failed,
+        false,
+      )
+      await assert.rejects(btc.getWalletXpub({ path: "m/84'/0'/0'", xpubVersion: 0x0488b21e }), { statusCode: 0x5515 })
+
+      assert.equal(
+        (await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'wrong-app', '--run', runId])).failed,
+        false,
+      )
+      await assert.rejects(btc.getWalletXpub({ path: "m/84'/0'/0'", xpubVersion: 0x0488b21e }), { statusCode: 0x6d00 })
+
+      assert.equal(
+        (await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId])).failed,
+        false,
+      )
+      assert.equal(
+        await btc.getWalletXpub({ path: "m/84'/0'/0'", xpubVersion: 0x0488b21e }),
+        EMULATOR_PRIMARY.accounts.nativeSegwit.xpub.toString(),
+      )
+
+      assert.equal(
+        (await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'bad-sig', '--run', runId])).failed,
+        false,
+      )
+      const badSigning = btc.signMessage("m/84'/0'/0'/0/0", Buffer.from(APP_MESSAGE).toString('hex'))
+      assert.equal((await helper(dir, ['emulator', 'press', '--device', 'ledger', '--run', runId])).failed, false)
+      const badSig = encodeHwAppBtcSignature(await badSigning)
+      assert.equal(
+        Verifier.verifySignature('bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', APP_MESSAGE, badSig, false),
+        false,
+      )
+
+      assert.equal(
+        (await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId])).failed,
+        false,
+      )
+      const goodSigning = btc.signMessage("m/84'/0'/0'/0/0", Buffer.from(APP_MESSAGE).toString('hex'))
+      assert.equal((await helper(dir, ['emulator', 'press', '--device', 'ledger', '--run', runId])).failed, false)
+      const goodSig = encodeHwAppBtcSignature(await goodSigning)
+      assert.equal(
+        Verifier.verifySignature('bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', APP_MESSAGE, goodSig, false),
+        true,
+      )
+
+      // Attach the rejection handler BEFORE triggering disconnect so Node never sees an unhandled rejection.
+      const interrupted = assert.rejects(
+        btc.signMessage("m/84'/0'/0'/0/0", Buffer.from(APP_MESSAGE).toString('hex')),
+        /write|disconnected/i,
+      )
+      let sawReview = false
+      let lastNonEmptyStatus = ''
+      let lastOutcome = 'no status poll ran'
+      const promptDeadline = Date.now() + 20_000
+      while (Date.now() < promptDeadline) {
+        const remaining = promptDeadline - Date.now()
+        if (remaining <= 0) {
+          break
+        }
+        const callTimeout = Math.min(remaining, 10_000)
+        const st = await helper(dir, ['emulator', 'status', '--device', 'ledger', '--run', runId], callTimeout)
+        if (st.output.trim() !== '') {
+          lastNonEmptyStatus = st.output
+        }
+        lastOutcome = st.timedOut
+          ? `timed out after ${callTimeout} ms`
+          : `exited ${st.code ?? 'null'}${st.output.trim() === '' ? ' (empty output)' : ''}`
+        if (!st.failed && st.output.includes('screen=review') && st.output.includes('Review message')) {
+          sawReview = true
+          break
+        }
+        const sleepMs = Math.min(150, promptDeadline - Date.now())
+        if (sleepMs > 0) {
+          await new Promise((done) => {
+            setTimeout(done, sleepMs)
+          })
+        }
+      }
+      assert.equal(
+        sawReview,
+        true,
+        `expected Review message prompt before disconnect within 20 s; final status call ${lastOutcome}; latest non-empty status:\n${lastNonEmptyStatus || '(none)'}`,
+      )
+      const disc = await helper(dir, ['emulator', 'disconnect', '--device', 'ledger', '--run', runId])
+      assert.equal(disc.failed, false, disc.output)
+      await interrupted
+      assert.equal(
+        (await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId])).failed,
+        false,
+      )
+      const [dev2] = await hid.getDevices()
+      assert.ok(dev2 !== undefined && dev2 !== dev1)
+      await dev2.open()
+      const btc2 = new LedgerBtcApp({ transport: new TransportWebHID(dev2) })
+      assert.equal(
+        await btc2.getWalletXpub({ path: "m/84'/0'/0'", xpubVersion: 0x0488b21e }),
+        EMULATOR_PRIMARY.accounts.nativeSegwit.xpub.toString(),
+      )
+
+      const sessRes = await fetch(`${bridge.url}/__bcc_verify/ledger/session`, { method: 'POST' })
+      assert.equal(sessRes.status, 200)
+      const rawSession = new URLSearchParams(await sessRes.text()).get('session') ?? ''
+      // Minimal E1 10 root APDU (path m/84'/0'/0'/0/0 + message len + empty merkle root) -> Speculos returns 0xE000.
+      const rootPayload = 'e110000036' + '058000005480000000800000000000000000000000' + '10' + '00'.repeat(32)
+      const e000Res = await fetch(`${bridge.url}/__bcc_verify/ledger/apdu`, {
+        method: 'POST',
+        body: new URLSearchParams({ session: rawSession, channel: '257', apdu: rootPayload }),
+      })
+      assert.equal(e000Res.status, 200)
+      assert.match(await e000Res.text(), /e000$/i)
+      const quarantinedSess = await fetch(`${bridge.url}/__bcc_verify/ledger/session`, { method: 'POST' })
+      assert.equal(quarantinedSess.status, 409)
+      assert.match(await quarantinedSess.text(), /the Ledger is quarantined: continuation-lost/)
+      const refusedOk = await helper(dir, ['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId])
+      assert.equal(refusedOk.failed, true)
+      assert.match(refusedOk.output, /quarantined/)
+      assert.equal((await helper(dir, ['emulator', 'stop', '--device', 'ledger', '--run', runId])).failed, false)
+      assert.equal(
+        (await helper(dir, ['emulator', 'start', '--device', 'ledger', '--model', 'flex', '--bridge', '--run', runId]))
+          .failed,
+        false,
+      )
+      const recorded2 = readRunState({ ...runPaths(runId), stateFile: join(runDir, 'run.json') })
+      const bridge2 = recorded2.status === 'ok' ? recorded2.value.emulators?.[0]?.bridge : undefined
+      assert.ok(bridge2 !== undefined)
+      const btc3 = new LedgerBtcApp({ transport: await shimPage(bridge2.url) })
+      assert.equal(
+        await btc3.getWalletXpub({ path: "m/84'/0'/0'", xpubVersion: 0x0488b21e }),
+        EMULATOR_PRIMARY.accounts.nativeSegwit.xpub.toString(),
+      )
+    })
+  }, 600_000)
+
+  it.each(['flex', 'nanosp'] as const)(
+    'logs logical exchangeSeq and continuation counts across multi-page signing and displayed pubkey on %s',
+    async (model) => {
+      const runId = `iexch-${model}-${Math.random().toString(36).slice(2, 8)}`
+      await withLiveRun('verify-exchange-', runId, async (dir, runDir) => {
+        const start = await helper(dir, ['emulator', 'start', '--device', 'ledger', '--model', model, '--run', runId])
+        assert.equal(start.failed, false, start.output)
+        const recorded = readRunState({ ...runPaths(runId), stateFile: join(runDir, 'run.json') })
+        const emulator = recorded.status === 'ok' ? recorded.value.emulators?.[0] : undefined
+        assert.ok(emulator !== undefined)
+
+        const dummyTarget = createServer((_req, res) => {
+          res.writeHead(200).end('ok')
+        })
+        await new Promise<void>((done) => {
+          dummyTarget.listen(0, '127.0.0.1', done)
+        })
+        const targetPort = boundPort(dummyTarget.address())
+        const realApi = speculosApi(`http://127.0.0.1:${emulator.apiPort}`)
+        const token = randomBytes(32).toString('hex')
+        const entries: string[] = []
+        let continuations = 0
+        let lastKey = ''
+        let activeBridge: Awaited<ReturnType<typeof startBridge>> | null = null
+        const recordScreen = async (tag: string): Promise<ReturnType<SpeculosApi['screen']>> => {
+          const els = await realApi.screen()
+          const s = classifyScreen(model, els)
+          const ex = activeBridge?.queue.currentExchange()
+          const seq = activeBridge?.queue.exchangeSeq ?? 0
+          const key = `${tag}|seq=${seq}|cur=${ex?.seq ?? 'none'}|cont=${continuations}|${s.kind}:${JSON.stringify(s.texts)}`
+          if (key !== lastKey) {
+            lastKey = key
+            entries.push(key)
+          }
+          return els
+        }
+        const instrumentedApi: SpeculosApi = {
+          screen: async () => recordScreen('screen'),
+          screenshot: async () => realApi.screenshot(),
+          button: async (b) => {
+            entries.push(
+              `input|btn=${b}|seq=${activeBridge?.queue.exchangeSeq ?? 0}|cur=${activeBridge?.queue.currentExchange()?.seq ?? 'none'}|cont=${continuations}`,
+            )
+            return realApi.button(b)
+          },
+          finger: async (x, y, delay) => {
+            entries.push(
+              `input|tap=${x},${y},${delay}|seq=${activeBridge?.queue.exchangeSeq ?? 0}|cur=${activeBridge?.queue.currentExchange()?.seq ?? 'none'}|cont=${continuations}`,
+            )
+            return realApi.finger(x, y, delay)
+          },
+        }
+        const bridge = await startBridge({
+          target: `http://127.0.0.1:${targetPort}`,
+          speculosUrl: `http://127.0.0.1:${emulator.apiPort}`,
+          model,
+          mode: 'manual',
+          token,
+          shim: '',
+          api: instrumentedApi,
+          log: () => {},
+        })
+        activeBridge = bridge
+        try {
+          const driveUrl = `http://127.0.0.1:${bridge.drivePort}`
+          const control = bridgeControl(
+            { pid: 1, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token },
+            60_000,
+          )
+          const hid = installWebHidShim({
+            navigator: {},
+            fetch: async (input, init) => {
+              const url = input instanceof Request ? input.url : input.toString()
+              const body = init?.body === undefined || init.body === null ? '' : await new Response(init.body).text()
+              if (url.endsWith('/apdu')) {
+                const apdu = new URLSearchParams(body).get('apdu') ?? ''
+                if (apdu.toLowerCase().startsWith('f801')) {
+                  continuations += 1
+                }
+              }
+              return fetch(`${driveUrl}${url}`, init)
+            },
+          })
+          assert.ok(hid !== null)
+          const [device] = await hid.requestDevice({ filters: [{ vendorId: LEDGER_VENDOR_ID }] })
+          assert.ok(device !== undefined)
+          await device.open()
+          const transport = new TransportWebHID(device)
+          const btc = new LedgerBtcApp({ transport })
+          const client = new AppClient(transport)
+
+          continuations = 0
+          entries.length = 0
+          lastKey = ''
+          const signP = btc.signMessage("m/84'/0'/0'/0/0", Buffer.from(APP_MESSAGE).toString('hex'))
+          const signOutcome = await control.press()
+          assert.equal(signOutcome.kind, 'decided')
+          const sig = encodeHwAppBtcSignature(await signP)
+          assert.equal(
+            Verifier.verifySignature('bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', APP_MESSAGE, sig, false),
+            true,
+          )
+          console.log(`[exchange-log:${model}:signMessage] totalCont=${continuations}\n${entries.join('\n')}`)
+
+          continuations = 0
+          entries.length = 0
+          lastKey = ''
+          const pubP = client.getExtendedPubkey(true, pathStringToArray("m/48'/0'/0'/2'"))
+          const pubOutcome = await control.press()
+          assert.equal(pubOutcome.kind, 'decided')
+          assert.equal(await pubP, EMULATOR_PRIMARY.multisigXpub.toString())
+          console.log(`[exchange-log:${model}:getExtendedPubkey] totalCont=${continuations}\n${entries.join('\n')}`)
+        } finally {
+          await bridge.close()
+          await new Promise<void>((done) => {
+            dummyTarget.close(() => {
+              done()
+            })
+          })
+        }
+      })
+    },
+    600_000,
+  )
 })

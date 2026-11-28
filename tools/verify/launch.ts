@@ -5,7 +5,7 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
 import { readArgs } from './args'
 import { VERIFY_PIN, sentinelClient, signIn } from './client'
-import { bridgeModeNow } from './emulators/ledger'
+import { type KeptBridge, bridgeModeNow } from './emulators/ledger'
 import { startLedger } from './emulators/ledger-launch'
 import { describeBundle } from './evidence-record'
 import { ChildEnv, runToLog, startGroup } from './process'
@@ -24,6 +24,7 @@ import {
   buildStamp,
   canonicalizePath,
   fail,
+  invalidMessage,
   isOurProcess,
   newRunId,
   portOwnedBy,
@@ -179,21 +180,50 @@ const started: RecordedProcess[] = []
 let aborting: Promise<never> | null = null
 
 /** Stops what the run started and exits 1. A second call, as from a repeated Ctrl-C, waits for the first. */
-async function abort(message: string): Promise<never> {
-  aborting ??= stopEverything(message)
+async function abort(message: string, keptBridge?: KeptBridge): Promise<never> {
+  aborting ??= stopEverything(message, keptBridge)
   return aborting
 }
 
-async function stopEverything(message: string): Promise<never> {
+async function stopEverything(message: string, keptBridge?: KeptBridge): Promise<never> {
   // Every process recorded for the run, the Ledger bridge included, and those launch started itself.
   const recorded = readProcessesFile(paths)
-  for (const recordedProcess of [...(recorded.status === 'ok' ? recorded.value : []), ...started]) {
-    await stopProcess(recordedProcess)
+  if (recorded.status === 'invalid') {
+    console.error(`${invalidMessage(recorded)}.`)
+  }
+  const all = [...(recorded.status === 'ok' ? recorded.value : []), ...started]
+  const unique = all.filter(
+    (entry, index) =>
+      all.findIndex((other) => other.pid === entry.pid && other.startedAt === entry.startedAt) === index,
+  )
+  let unresolvedLedgerBridge = keptBridge !== undefined
+  const keptBridgePids: number[] = []
+  if (keptBridge !== undefined) {
+    keptBridgePids.push(keptBridge.pid)
+    console.error(
+      `ledger-bridge (PID/PGID ${keptBridge.pid}): could not be confirmed stopped (${keptBridge.detail}); keeping the Ledger container`,
+    )
+  }
+  for (const recordedProcess of unique) {
+    const outcome = await stopProcess(recordedProcess)
+    if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+      console.error(`${recordedProcess.name} (PID ${recordedProcess.pid}): ${outcome.detail}`)
+      if (recordedProcess.name === 'ledger-bridge') {
+        unresolvedLedgerBridge = true
+        if (!keptBridgePids.includes(recordedProcess.pid)) {
+          keptBridgePids.push(recordedProcess.pid)
+        }
+      }
+    }
   }
   // Containers recorded for the run (none yet in a plain launch) are removed too, each on its own daemon.
   if (existsSync(paths.runDir)) {
     try {
-      const { errors } = await withRunLock(paths, (tracking) => removeRunContainers(paths, tracking, {}))
+      const { errors } = await withRunLock(paths, (tracking) =>
+        removeRunContainers(paths, tracking, {
+          select: (name) => !unresolvedLedgerBridge || name !== 'emulator:ledger',
+        }),
+      )
       for (const error of errors) {
         console.error(error)
       }
@@ -201,7 +231,12 @@ async function stopEverything(message: string): Promise<never> {
       console.error(error instanceof Error ? error.message : String(error))
     }
   }
-  return fail(`${message}\nLogs: ${paths.logsDir}\nThen run ${HELPER} cleanup --run ${runId}`)
+  const firstKeptPid = keptBridgePids[0]
+  const nextStep =
+    firstKeptPid !== undefined
+      ? `Confirm process group ${keptBridgePids.join(', ')} has exited (for example \`ps -g ${firstKeptPid}\`), then run ${HELPER} cleanup --run ${runId}`
+      : `Then run ${HELPER} cleanup --run ${runId}`
+  return fail(`${message}\nLogs: ${paths.logsDir}\n${nextStep}`)
 }
 
 // Kept for the whole launch, so a second Ctrl-C can't kill launch halfway through stopping what it started. tsx
@@ -573,7 +608,10 @@ try {
       bridge: { mode: autoApprove ? 'auto' : 'manual', target: url },
     })
     const { bridge } = ledgerStart.isErr()
-      ? await abort(`The Ledger emulator did not start: ${ledgerStart.unwrapErr()}`)
+      ? await abort(
+          `The Ledger emulator did not start: ${ledgerStart.unwrapErr().message}`,
+          ledgerStart.unwrapErr().bridgeKept,
+        )
       : ledgerStart.unwrap()
     ledger = `\n  ledger: ${model}, seed ${seed}, ${autoApprove ? 'auto-approve' : 'manual'}${bridge === undefined ? '' : `\n  open:  ${bridge.url} (reaches the Ledger; ${url} does not)`}`
   }

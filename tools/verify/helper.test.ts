@@ -17,8 +17,8 @@ import { delimiter, join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { describe, it } from 'vitest'
 import { z } from 'zod'
-import { ChildEnv, runAsync, runCommand, runToLog, startGroup } from './process'
-import { wait } from './run'
+import type { BridgeStatus } from './emulators/ledger-bridge'
+import { ChildEnv, runAsync, runCommand, runCommandResult, runToLog, startGroup } from './process'
 import {
   type EmulatorState,
   HELPER,
@@ -26,6 +26,9 @@ import {
   type RecordedContainer,
   type RunState,
   boundPort,
+  processGroup,
+  processStartTime,
+  wait,
   writeJson,
 } from './run'
 
@@ -274,7 +277,7 @@ describe('helpers/verify', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it("starts the scripts without the caller's NODE_OPTIONS or proxy settings", () => {
     const { output } = helper(['query', '--run', 'no-such-run', '--sql', 'SELECT 1'], {
@@ -283,24 +286,24 @@ describe('helpers/verify', () => {
       HTTP_PROXY: 'http://127.0.0.1:9',
     })
     assert.doesNotMatch(output, /no-such-hook/)
-  })
+  }, 30_000)
 
   it('refuses a flag without its value instead of picking a run', () => {
     const { output, failed } = helper(['cleanup', '--run'])
     assert.equal(failed, true)
     assert.match(output, /argument missing/)
-  })
+  }, 30_000)
 
   it('refuses a retired or unknown flag', () => {
     const { output, failed } = helper(['evidence', 'record', 'statements', '--sub', 'listed', '--run', 'no-such-run'])
     assert.equal(failed, true)
     assert.match(output, /Unknown option '--sub'/)
-  })
+  }, 30_000)
 
   it('reads --run=ID as that run', () => {
     const { output } = helper(['doctor', '--run=no-such-run'])
     assert.match(output, /no-such-run/)
-  })
+  }, 30_000)
 
   it(
     'validates emulator CLI flags, treats BCC_VERIFY_CACHE_DIR as cache root, rejects relative cache paths, and makes zero Docker calls',
@@ -331,13 +334,22 @@ describe('helpers/verify', () => {
         assert.equal(startTrezor.failed, true)
         assert.match(startTrezor.output, /Trezor emulator runner is not implemented yet \(seed: primary\)/)
         for (const action of ['disconnect', 'fault']) {
-          const later = helperIn(
+          const trezorStub = helperIn(
             dir,
-            ['emulator', action, '--device', 'ledger', ...(action === 'fault' ? ['--mode', 'ok'] : [])],
+            ['emulator', action, '--device', 'trezor', ...(action === 'fault' ? ['--mode', 'ok'] : [])],
             env,
           )
-          assert.equal(later.failed, true)
-          assert.match(later.output, new RegExp(`cannot run '${action}'`))
+          assert.equal(trezorStub.failed, true)
+          assert.match(trezorStub.output, new RegExp(`cannot run '${action}'`))
+        }
+        for (const badMode of ['bogus', 'disconnect']) {
+          const badFault = runCommandResult(
+            join(REPO_ROOT, HELPER),
+            ['emulator', 'fault', '--device', 'ledger', '--mode', badMode, '--run', 'no-such-run'],
+            { cwd: REPO_ROOT, env: ChildEnv.with({ TMPDIR: dir, ...env }) },
+          )
+          assert.equal(badFault.status, 2, `${badFault.stdout}${badFault.stderr}`)
+          assert.match(`${badFault.stdout}${badFault.stderr}`, /Unknown Ledger --mode/)
         }
         const badButton = helperIn(dir, ['emulator', 'press', '--device', 'ledger', '--button', 'up'], env)
         assert.equal(badButton.failed, true)
@@ -345,8 +357,17 @@ describe('helpers/verify', () => {
 
         mkdirSync(runDirIn(dir, 'no-ledger-run'), { recursive: true })
         writeJson(join(runDirIn(dir, 'no-ledger-run'), 'run.json'), runStateRecord('no-ledger-run'))
-        for (const action of ['press', 'reject', 'screenshot']) {
-          const idle = helperIn(dir, ['emulator', action, '--device', 'ledger', '--run', 'no-ledger-run'], env)
+        for (const action of ['press', 'reject', 'screenshot', 'disconnect', 'fault']) {
+          const args = [
+            'emulator',
+            action,
+            '--device',
+            'ledger',
+            ...(action === 'fault' ? ['--mode', 'locked'] : []),
+            '--run',
+            'no-ledger-run',
+          ]
+          const idle = helperIn(dir, args, env)
           assert.equal(idle.failed, true)
           assert.match(idle.output, /No Ledger emulator is running for run no-ledger-run/)
         }
@@ -749,7 +770,7 @@ describe('helpers/verify', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it('skips health HTTP probes when inspect says container is down, passes on loopback 200 when running, and rejects 3xx redirects', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-doctor-health-'))
@@ -959,6 +980,48 @@ describe('helpers/verify', () => {
     }
   }, 60_000)
 
+  it('tells the operator to confirm retained ledger-bridge process groups exited before cleanup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'verify-launch-kept-'))
+    try {
+      const runId = `kept-${Math.random().toString(36).slice(2, 10)}`
+      const runDir = runDirIn(dir, runId)
+      const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
+      const bin = join(dir, 'bin')
+      mkdirSync(bin)
+      const realGit = runCommand('which', ['git'], { env: ChildEnv.with() }).trim()
+      const stagedContainers = join(dir, 'containers.json')
+      const stagedProcesses = join(dir, 'processes.json')
+      writeJson(stagedContainers, [containerRecord('emulator:ledger', CID_1, DAEMON_A)])
+      writeJson(stagedProcesses, [
+        { name: 'ledger-bridge', pid: 99_911, startedAt: 't1' },
+        { name: 'ledger-bridge', pid: 99_922, startedAt: 't2' },
+      ])
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh\nif [ "$1" = diff ]; then cp ${JSON.stringify(stagedContainers)} ${JSON.stringify(join(runDir, 'containers.json'))}; cp ${JSON.stringify(stagedProcesses)} ${JSON.stringify(join(runDir, 'processes.json'))}; echo "git broken" >&2; exit 1; fi\nexec ${JSON.stringify(realGit)} "$@"\n`,
+        { mode: 0o755 },
+      )
+      writeFileSync(join(bin, 'ps'), '#!/bin/sh\necho "ps unavailable" >&2\nexit 1\n', { mode: 0o755 })
+      const result = await helperInAsync(dir, ['launch', '--run', runId], {
+        PATH: `${bin}${delimiter}${fakeDocker.pathEnv}`,
+      })
+      assert.equal(result.failed, true)
+      assert.match(
+        result.output,
+        new RegExp(
+          `Confirm process group 99911, 99922 has exited \\(for example \`ps -g 99911\`\\), then run .*cleanup --run ${runId}`,
+        ),
+      )
+      assert.equal(fakeDocker.world().daemons['daemon-a']?.containers[CID_1], 'running')
+      assert.equal(
+        fakeDocker.readCalls().some((call) => call.args.startsWith('rm ')),
+        false,
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 45_000)
+
   it('refuses to touch a container whose records name two daemons, in status, doctor, stop and cleanup', () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-conflict-cli-'))
     try {
@@ -1059,6 +1122,13 @@ describe('helpers/verify', () => {
       const prompt = await helperInAsync(dir, ['doctor', '--run', runId], env)
       assert.match(prompt.output, /FAIL\s+emulators\s+.*screen is review \["Review message".*not idle/)
 
+      body = screen('Message signed')
+      const flexResult = await helperInAsync(dir, ['doctor', '--run', runId], env)
+      assert.match(
+        flexResult.output,
+        /FAIL\s+emulators\s+.*screen is result \["Message signed"\], not idle; it returns to idle by itself in a few seconds; if it stays, dismiss it with .*emulator press --device ledger --button dismiss/,
+      )
+
       body = screen('Something went wrong')
       const stuck = await helperInAsync(dir, ['doctor', '--run', runId], env)
       assert.match(stuck.output, /FAIL\s+emulators\s+.*screen is unknown \["Something went wrong"\]/)
@@ -1083,5 +1153,165 @@ describe('helpers/verify', () => {
       })
       rmSync(dir, { recursive: true, force: true })
     }
-  }, 30_000)
+  }, 60_000)
+
+  async function withDoctorBridge(
+    fn: (ctx: {
+      runDoctor: () => Promise<HelperResult>
+      setScreen: (...texts: string[]) => void
+      setStatus: (patch: Partial<BridgeStatus>) => void
+      setContainerState: (state: 'running' | 'stopped') => void
+    }) => Promise<void>,
+  ): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), 'verify-doctor-bridge-'))
+    const screen = (...texts: string[]): string =>
+      JSON.stringify({ events: texts.map((text) => ({ text, x: 0, y: 0, w: 10, h: 10, clear: false })) })
+    let speculosBody = screen('Bitcoin app is ready')
+    const speculosServer: Server = createServer((_req, res) => {
+      res.writeHead(200, { connection: 'close', 'content-type': 'application/json' })
+      res.end(speculosBody)
+    })
+    const driveServer: Server = createServer((_req, res) => {
+      res.writeHead(200, { connection: 'close', 'content-type': 'text/javascript' })
+      res.end('/* bcc-verify.webhid-shim */')
+    })
+    let bridgeStatus: BridgeStatus = {
+      model: 'nanosp',
+      mode: 'manual',
+      generation: 1,
+      fault: 'ok',
+      attached: true,
+      awaitingContinuation: null,
+      quarantine: null,
+      queued: 0,
+      inFlight: null,
+    }
+    const controlServer: Server = createServer((_req, res) => {
+      res.writeHead(200, { connection: 'close', 'content-type': 'application/json' })
+      res.end(JSON.stringify(bridgeStatus))
+    })
+    for (const s of [speculosServer, driveServer, controlServer]) {
+      await new Promise<void>((done) => {
+        s.listen(0, '127.0.0.1', () => {
+          done()
+        })
+      })
+    }
+    try {
+      const apiPort = boundPort(speculosServer.address())
+      const drivePort = boundPort(driveServer.address())
+      const controlPort = boundPort(controlServer.address())
+      const leader = processGroup(process.pid) ?? process.pid
+      const leaderStart = processStartTime(leader) ?? 't'
+      const token = 'f'.repeat(64)
+      const runId = 'doctor-bridge-run'
+      const runDir = runDirIn(dir, runId)
+      mkdirSync(runDir, { recursive: true })
+      writeJson(join(runDir, 'containers.json'), [containerRecord('emulator:ledger', CID_1, DAEMON_A)])
+      writeJson(join(runDir, 'ledger-bridge.json'), { pid: leader, drivePort, controlPort, token })
+      writeJson(
+        join(runDir, 'run.json'),
+        runStateRecord(runId, [
+          {
+            device: 'ledger',
+            model: 'nanosp',
+            seed: 'primary',
+            containerId: CID_1,
+            daemon: DAEMON_A,
+            apiPort,
+            healthUrl: `http://127.0.0.1:${apiPort}/events?currentscreenonly=true`,
+            bridge: {
+              name: 'ledger-bridge',
+              pid: leader,
+              startedAt: leaderStart,
+              port: drivePort,
+              url: `http://127.0.0.1:${drivePort}`,
+              controlPort,
+              mode: 'manual',
+            },
+          },
+        ]),
+      )
+      const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
+      const env = { PATH: fakeDocker.pathEnv }
+      await fn({
+        runDoctor: async () => helperInAsync(dir, ['doctor', '--run', runId], env),
+        setScreen: (...texts) => {
+          speculosBody = screen(...texts)
+        },
+        setStatus: (patch) => {
+          bridgeStatus = { ...bridgeStatus, ...patch }
+        },
+        setContainerState: (state) => {
+          fakeDocker.setWorld((world) => {
+            world.daemons['daemon-a'] = { containers: { [CID_1]: state } }
+          })
+        },
+      })
+    } finally {
+      for (const s of [speculosServer, driveServer, controlServer]) {
+        s.closeAllConnections()
+        await new Promise<void>((done) => {
+          s.close(() => {
+            done()
+          })
+        })
+      }
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  it('reports doctor Nano result, active fault, and detached bridge states', async () => {
+    await withDoctorBridge(async ({ runDoctor, setScreen, setStatus }) => {
+      setScreen('Message signed')
+      const nanoResult = await runDoctor()
+      assert.match(nanoResult.output, /FAIL\s+emulators.*it returns to idle by itself; run doctor again in a moment/)
+
+      setScreen('Bitcoin app is ready')
+      setStatus({ fault: 'locked' })
+      const faulted = await runDoctor()
+      assert.match(faulted.output, /FAIL\s+emulators.*fault locked is active.*fault --device ledger --mode ok/)
+
+      setStatus({ fault: 'ok', attached: false })
+      const detached = await runDoctor()
+      assert.match(detached.output, /FAIL\s+emulators.*the Ledger is detached.*fault --device ledger --mode ok/)
+    })
+  }, 45_000)
+
+  it('reports doctor quarantine state and suppresses fault-clear and press/reject hints', async () => {
+    await withDoctorBridge(async ({ runDoctor, setStatus }) => {
+      setStatus({
+        fault: 'bad-sig',
+        attached: false,
+        quarantine: { generation: 2, reason: 'continuation-lost' },
+        inFlight: { seconds: 15, aborted: true },
+      })
+      const quarantined = await runDoctor()
+      assert.match(
+        quarantined.output,
+        /FAIL\s+emulators.*quarantined \(continuation-lost, generation 2\).*stop --device ledger/,
+      )
+      assert.doesNotMatch(quarantined.output, /fault --device ledger --mode ok/)
+      assert.doesNotMatch(quarantined.output, /emulator press\|reject/)
+    })
+  }, 45_000)
+
+  it('reports doctor continuation threshold and stopped-container+owed-continuation states', async () => {
+    await withDoctorBridge(async ({ runDoctor, setStatus, setContainerState }) => {
+      setStatus({ awaitingContinuation: { seconds: 9 } })
+      const belowThreshold = await runDoctor()
+      assert.match(belowThreshold.output, /PASS\s+emulators/)
+
+      setStatus({ awaitingContinuation: { seconds: 10 } })
+      const owed = await runDoctor()
+      assert.match(owed.output, /FAIL\s+emulators.*a continuation has been owed for 10 s.*stop --device ledger/)
+
+      setContainerState('stopped')
+      const stoppedAndOwed = await runDoctor()
+      assert.match(
+        stoppedAndOwed.output,
+        /FAIL\s+emulators.*is not running.*a continuation has been owed for 10 s.*stop --device ledger/,
+      )
+    })
+  }, 45_000)
 })

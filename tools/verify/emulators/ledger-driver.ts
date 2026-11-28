@@ -1,31 +1,21 @@
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
-import type { LedgerModel } from '../run'
-
-// Reads the Speculos screen and works its buttons (Nano S Plus) or touchscreen (Flex) as a person would. Each screen
-// is classified strictly from its text; a screen the driver doesn't know stops it with a screenshot, so it never
-// presses through something it can't read.
+import { type LedgerModel, wait } from '../run'
 
 const ElementSchema = z.object({ text: z.string(), x: z.number(), y: z.number(), w: z.number(), h: z.number() })
 const EventsSchema = z.object({ events: z.array(ElementSchema) })
 export type ScreenElement = z.infer<typeof ElementSchema>
 
-/** The screen in the body of a Speculos `/events` answer, or null when it isn't one. */
 export function screenFromEvents(body: string): ScreenElement[] | null {
-  let decoded: unknown
   try {
-    decoded = JSON.parse(body)
+    return parseUnknown(EventsSchema, JSON.parse(body)).unwrapOr(null)?.events ?? null
   } catch {
     return null
   }
-  const parsed = parseUnknown(EventsSchema, decoded)
-  return parsed.isOk() ? parsed.unwrap().events : null
 }
 
 export const NANO_BUTTONS = ['left', 'right', 'both'] as const
 export type NanoButton = (typeof NANO_BUTTONS)[number]
-
-/** The Speculos REST API the driver uses. */
 export interface SpeculosApi {
   screen: () => Promise<ScreenElement[]>
   screenshot: () => Promise<Buffer>
@@ -64,53 +54,64 @@ export function speculosApi(baseUrl: string): SpeculosApi {
   }
 }
 
-export type ScreenKind =
-  /** The Bitcoin app's home screen. */
-  | 'idle'
-  /** A page of a review to page through. */
-  | 'review'
-  /** The page whose confirm action approves. */
-  | 'approve'
-  /** Nano S Plus: the page whose confirm action rejects. */
-  | 'reject'
-  /** Flex: "Reject …?", answered with "Yes, reject". */
-  | 'confirm-reject'
-  /** The outcome shown after a decision; the Flex keeps it until tapped. */
-  | 'result'
-  | 'unknown'
+const SCREEN_KINDS = ['idle', 'review', 'approve', 'reject', 'confirm-reject', 'result', 'unknown'] as const
+export type ScreenKind = (typeof SCREEN_KINDS)[number]
+const ScreenSchema = z.object({ kind: z.enum(SCREEN_KINDS), texts: z.array(z.string()) })
+export type Screen = z.infer<typeof ScreenSchema>
+export type PromptOperation = 'message' | 'pubkey'
+export type ObservedDecision = 'approved' | 'rejected'
+const TapAttemptSchema = z.object({
+  purpose: z.enum(['navigate', 'decide', 'dismiss']),
+  ack: z.enum(['acked', 'lost']),
+})
+export type TapAttempt = z.infer<typeof TapAttemptSchema>
+export type AttemptPurpose = TapAttempt['purpose']
+export type AttemptAck = TapAttempt['ack']
 
-export interface Screen {
-  kind: ScreenKind
-  texts: string[]
-}
-
+export const RESULT_TEXT_LIST = [
+  'Message signed',
+  'Message rejected',
+  'Public key approved',
+  'Public key rejected',
+] as const
+export type ResultText = (typeof RESULT_TEXT_LIST)[number]
 // Screen text from app-bitcoin 2.5.1 under Speculos 0.27.4 (LEDGER-EMU-SPIKE.md), matched exactly.
+export const RESULT_TEXTS: Readonly<
+  Record<ResultText, { readonly operation: PromptOperation; readonly decision: ObservedDecision }>
+> = {
+  'Message signed': { operation: 'message', decision: 'approved' },
+  'Message rejected': { operation: 'message', decision: 'rejected' },
+  'Public key approved': { operation: 'pubkey', decision: 'approved' },
+  'Public key rejected': { operation: 'pubkey', decision: 'rejected' },
+}
+export const isResultText = (text: string): text is ResultText => Object.hasOwn(RESULT_TEXTS, text)
+
 const NANO_REVIEW = /^(?:Review message|Confirm public key|Path|Message \(\d+\/\d+\)|Public key \(\d+\/\d+\))$/
 const NANO_APPROVE = new Set(['Sign message', 'Approve public key'])
 const NANO_REJECT = new Set(['Reject message', 'Reject operation'])
-const RESULTS = new Set(['Public key approved', 'Public key rejected', 'Message signed', 'Message rejected'])
-// A message too long to share the Path page gets a page of its own, headed "Message content".
 const FLEX_REVIEW = new Set(['Review message', 'Confirm public key', 'Path', 'Message content'])
+const LEFT_ALONE: ReadonlySet<ScreenKind> = new Set(['idle', 'review', 'approve', 'confirm-reject'])
+const PROMPT_KINDS: ReadonlySet<ScreenKind> = new Set(['review', 'approve', 'reject', 'confirm-reject'])
+const PUBKEY_SCREENS = new Set(['Approve public key', 'Reject operation', 'Reject operation?'])
 
 function kindOf(model: LedgerModel, texts: readonly string[]): ScreenKind {
-  const has = (text: string): boolean => texts.includes(text)
   const [first = ''] = texts
   const joined = texts.join(' ')
-  if (RESULTS.has(joined)) {
+  if (isResultText(joined)) {
     return 'result'
   }
   if (model === 'nanosp') {
-    if (joined === 'Bitcoin app is ready') {
-      return 'idle'
-    }
-    if (NANO_APPROVE.has(joined)) {
-      return 'approve'
-    }
-    if (NANO_REJECT.has(joined)) {
-      return 'reject'
-    }
-    return NANO_REVIEW.test(first) ? 'review' : 'unknown'
+    return joined === 'Bitcoin app is ready'
+      ? 'idle'
+      : NANO_APPROVE.has(joined)
+        ? 'approve'
+        : NANO_REJECT.has(joined)
+          ? 'reject'
+          : NANO_REVIEW.test(first)
+            ? 'review'
+            : 'unknown'
   }
+  const has = (t: string): boolean => texts.includes(t)
   if (first === 'Bitcoin' && has('This app enables signing') && has('Quit app')) {
     return 'idle'
   }
@@ -120,24 +121,21 @@ function kindOf(model: LedgerModel, texts: readonly string[]): ScreenKind {
   if (!has('Reject')) {
     return 'unknown'
   }
-  // "Approve public key" is the page's title; only the exact "Approve" element is the button.
-  if ((first === 'Approve public key' && has('Approve')) || (first === 'Sign message?' && has('Hold to sign'))) {
-    return 'approve'
-  }
-  return FLEX_REVIEW.has(first) ? 'review' : 'unknown'
+  return (first === 'Approve public key' && has('Approve')) || (first === 'Sign message?' && has('Hold to sign'))
+    ? 'approve'
+    : FLEX_REVIEW.has(first)
+      ? 'review'
+      : 'unknown'
 }
 
 export function classifyScreen(model: LedgerModel, elements: readonly ScreenElement[]): Screen {
-  const texts = elements.map((element) => element.text)
+  const texts = elements.map((el) => el.text)
   return { kind: kindOf(model, texts), texts }
 }
 
-/** One thing to do to the device. */
 export type DeviceAction =
   | { type: 'button'; button: NanoButton }
   | { type: 'tap'; x: number; y: number; delay: number; label: string }
-
-/** The Flex's text-less Next arrow and the spot that dismisses a result screen. */
 export const FLEX_NEXT = { x: 415, y: 550 } as const
 export const FLEX_DISMISS = { x: 240, y: 300 } as const
 const TAP_DELAY = 0.1
@@ -145,24 +143,14 @@ const TAP_DELAY = 0.1
 export const HOLD_DELAY = 2.5
 
 function tapOn(elements: readonly ScreenElement[], text: string, delay = TAP_DELAY): DeviceAction | null {
-  const element = elements.find((candidate) => candidate.text === text)
-  return element === undefined
+  const el = elements.find((c) => c.text === text)
+  return el === undefined
     ? null
-    : {
-        type: 'tap',
-        x: Math.round(element.x + element.w / 2),
-        y: Math.round(element.y + element.h / 2),
-        delay,
-        label: text,
-      }
+    : { type: 'tap', x: Math.round(el.x + el.w / 2), y: Math.round(el.y + el.h / 2), delay, label: text }
 }
 
 export type Decision = 'approve' | 'reject'
 
-/**
- * What to do on this screen to carry `decision` through, or null when the device needs nothing (idle, or a Nano
- * result screen that returns by itself). Undefined means the screen can't be handled and the driver must stop.
- */
 export function nextAction(
   model: LedgerModel,
   screen: Screen,
@@ -173,39 +161,49 @@ export function nextAction(
     return null
   }
   if (model === 'nanosp') {
-    switch (screen.kind) {
-      case 'review':
-        return { type: 'button', button: 'right' }
-      case 'approve':
-        return { type: 'button', button: decision === 'approve' ? 'both' : 'right' }
-      case 'reject':
-        return decision === 'reject' ? { type: 'button', button: 'both' } : undefined
-      case 'result':
-        // The Nano S Plus returns to idle by itself.
-        return null
-      case 'confirm-reject':
-      case 'unknown':
-        return undefined
-    }
+    // The Nano S Plus returns to idle by itself.
+    return screen.kind === 'review'
+      ? { type: 'button', button: 'right' }
+      : screen.kind === 'approve'
+        ? { type: 'button', button: decision === 'approve' ? 'both' : 'right' }
+        : screen.kind === 'reject'
+          ? decision === 'reject'
+            ? { type: 'button', button: 'both' }
+            : undefined
+          : screen.kind === 'result'
+            ? null
+            : undefined
   }
-  switch (screen.kind) {
-    case 'result':
-      return { type: 'tap', ...FLEX_DISMISS, delay: TAP_DELAY, label: 'dismiss' }
-    case 'confirm-reject':
-      return decision === 'reject' ? (tapOn(elements, 'Yes, reject') ?? undefined) : undefined
-    case 'review':
-      return decision === 'reject'
-        ? (tapOn(elements, 'Reject') ?? undefined)
-        : { type: 'tap', ...FLEX_NEXT, delay: TAP_DELAY, label: 'next' }
-    case 'approve':
-      if (decision === 'reject') {
-        return tapOn(elements, 'Reject') ?? undefined
-      }
-      return tapOn(elements, 'Approve') ?? tapOn(elements, 'Hold to sign', HOLD_DELAY) ?? undefined
-    case 'reject':
-    case 'unknown':
-      return undefined
+  return screen.kind === 'result'
+    ? { type: 'tap', ...FLEX_DISMISS, delay: TAP_DELAY, label: 'dismiss' }
+    : screen.kind === 'confirm-reject'
+      ? decision === 'reject'
+        ? (tapOn(elements, 'Yes, reject') ?? undefined)
+        : undefined
+      : screen.kind === 'review'
+        ? decision === 'reject'
+          ? (tapOn(elements, 'Reject') ?? undefined)
+          : { type: 'tap', ...FLEX_NEXT, delay: TAP_DELAY, label: 'next' }
+        : screen.kind === 'approve'
+          ? decision === 'reject'
+            ? (tapOn(elements, 'Reject') ?? undefined)
+            : (tapOn(elements, 'Approve') ?? tapOn(elements, 'Hold to sign', HOLD_DELAY) ?? undefined)
+          : undefined
+}
+
+export function purposeOf(model: LedgerModel, kind: ScreenKind, action: DeviceAction): AttemptPurpose {
+  if (model === 'nanosp') {
+    return (kind === 'approve' || kind === 'reject') && action.type === 'button' && action.button === 'both'
+      ? 'decide'
+      : 'navigate'
   }
+  return kind === 'result' && action.type === 'tap'
+    ? 'dismiss'
+    : action.type === 'tap' &&
+        ((kind === 'approve' && (action.label === 'Approve' || action.label === 'Hold to sign')) ||
+          (kind === 'confirm-reject' && action.label === 'Yes, reject'))
+      ? 'decide'
+      : 'navigate'
 }
 
 export async function perform(api: SpeculosApi, action: DeviceAction): Promise<void> {
@@ -215,14 +213,8 @@ export async function perform(api: SpeculosApi, action: DeviceAction): Promise<v
 export const describeAction = (action: DeviceAction): string =>
   action.type === 'button' ? `press ${action.button}` : `tap ${action.label} at (${action.x}, ${action.y})`
 
-const sleep = async (ms: number): Promise<void> =>
-  new Promise((done) => {
-    setTimeout(done, ms)
-  })
-
 const POLL_MS = 150
 
-/** Waits until the screen is the idle screen. Null when it is; otherwise what it showed last. */
 export async function waitForIdle(api: SpeculosApi, model: LedgerModel, timeoutMs: number): Promise<string | null> {
   const deadline = Date.now() + timeoutMs
   let last = 'no answer from the Speculos API'
@@ -239,34 +231,64 @@ export async function waitForIdle(api: SpeculosApi, model: LedgerModel, timeoutM
     if (Date.now() > deadline) {
       return last
     }
-    await sleep(POLL_MS)
+    await wait(POLL_MS)
   }
 }
 
-/** The screen once it is one the driver knows, or the unknown one still showing at `deadline`. */
-async function settledScreen(api: SpeculosApi, model: LedgerModel, deadline: number): Promise<Screen> {
-  for (;;) {
-    const screen = classifyScreen(model, await api.screen())
-    if (screen.kind !== 'unknown' || Date.now() > deadline) {
-      return screen
-    }
-    await sleep(POLL_MS)
-  }
+const EvidenceSchema = z.union([
+  z.object({ kind: z.literal('apdu'), sw: z.union([z.literal(0x9000), z.literal(0x6985)]) }),
+  z.object({ kind: z.literal('screen'), text: z.enum(RESULT_TEXT_LIST) }),
+])
+export type DecisionEvidence = z.infer<typeof EvidenceSchema>
+export const observedFromEvidence = (ev: DecisionEvidence): ObservedDecision =>
+  ev.kind === 'apdu' ? (ev.sw === 0x9000 ? 'approved' : 'rejected') : RESULT_TEXTS[ev.text].decision
+
+export type TerminalReply = { readonly sw: 0x9000 | 0x6985 } | { readonly errorSw: number }
+const TraceSchema = z.array(z.string())
+const ShotSchema = z
+  .string()
+  .min(1)
+  .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/)
+  .nullable()
+export const DriveOutcomeSchema = z.union([
+  z.object({
+    kind: z.literal('decided'),
+    evidence: EvidenceSchema,
+    ended: ScreenSchema.nullable(),
+    trace: TraceSchema,
+    note: z.string().optional(),
+  }),
+  z.object({ kind: z.literal('stepped'), ended: ScreenSchema, trace: TraceSchema }),
+  z.object({
+    kind: z.literal('uncertain'),
+    tapsSent: z.number().int().positive(),
+    last: TapAttemptSchema,
+    lastScreen: ScreenSchema.nullable(),
+    detail: z.string(),
+    trace: TraceSchema,
+    screenshot: ShotSchema,
+  }),
+  z.object({ kind: z.literal('not-acted'), detail: z.string(), trace: TraceSchema, screenshot: ShotSchema }),
+])
+export type DriveOutcome = z.infer<typeof DriveOutcomeSchema>
+type DecidedOutcome = Extract<DriveOutcome, { kind: 'decided' }>
+type UncertainOutcome = Extract<DriveOutcome, { kind: 'uncertain' }>
+type NotActedOutcome = Extract<DriveOutcome, { kind: 'not-acted' }>
+
+export interface DriveObserver {
+  readonly snapshot: () => number
+  readonly mayInput: (forPrompt: boolean) => string | null
+  readonly handoff: (snap: number, purpose: AttemptPurpose, isPrompt: boolean) => boolean
+  readonly stillAttributable: () => string | null
+  readonly reply: () => TerminalReply | null
 }
 
-/** Waits for a screen other than `before`, returning its elements; null once the time runs out. */
-async function nextScreen(api: SpeculosApi, before: string, timeoutMs: number): Promise<ScreenElement[] | null> {
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    const elements = await api.screen()
-    if (JSON.stringify(elements.map((element) => element.text)) !== before) {
-      return elements
-    }
-    if (Date.now() > deadline) {
-      return null
-    }
-    await sleep(POLL_MS)
-  }
+const DIRECT_OBSERVER: DriveObserver = {
+  snapshot: () => 0,
+  mayInput: () => null,
+  handoff: () => true,
+  stillAttributable: () => null,
+  reply: () => null,
 }
 
 export interface DriveOptions {
@@ -275,132 +297,26 @@ export interface DriveOptions {
   /** How long one action may take to change the screen. */
   stepTimeoutMs?: number
   maxSteps?: number
-  /**
-   * Asked after each screen read and right before each press until the decision is made; false calls the drive off
-   * before it presses again, as when the page that sent the prompt goes away or a person takes over.
-   */
-  shouldContinue?: () => boolean
+  observer?: DriveObserver
 }
 
-export type DriveResult =
-  /** `ended` is the screen the device was left on: idle, a result, or a prompt the driver left alone. */
-  | { ok: true; trace: string[]; ended: Screen }
-  | { ok: false; trace: string[]; reason: string; screenshot: Buffer | null }
+const operationOf = (screen: Screen): PromptOperation =>
+  PUBKEY_SCREENS.has(screen.texts.join(' ')) || PUBKEY_SCREENS.has(screen.texts[0] ?? '') ? 'pubkey' : 'message'
 
-/** What may follow a decision: the idle screen, or the start of another prompt, which the driver leaves alone. */
-const LEFT_ALONE_AFTER_DECISION: ReadonlySet<ScreenKind> = new Set(['idle', 'review', 'approve', 'confirm-reject'])
-
-/** True for the press that decides the prompt: both buttons on a Nano, or Approve, Hold to sign or Yes, reject on a Flex. */
-const decides = (action: DeviceAction): boolean =>
-  action.type === 'button'
-    ? action.button === 'both'
-    : ['Approve', 'Hold to sign', 'Yes, reject'].includes(action.label)
-
-/**
- * Carries the prompt on screen through to `decision`, then dismisses the Flex's result screen. Waits briefly for a
- * prompt when the device is idle and fails when none comes, so it never arms a decision for a later prompt; once the
- * decision is made it stops, leaving alone any prompt that comes after it. A result screen left over from before is
- * dismissed (Flex) or waited out (Nano) without counting as the decision.
- */
-export async function drivePrompt(
-  api: SpeculosApi,
-  model: LedgerModel,
-  decision: Decision,
-  options: DriveOptions = {},
-): Promise<DriveResult> {
-  const trace: string[] = []
-  return carefully(model, trace, async () => driveSteps(api, model, decision, trace, options))
+function screenEvidence(op: PromptOperation, screen: Screen): DecisionEvidence | null {
+  const joined = screen.texts.join(' ')
+  return isResultText(joined) && RESULT_TEXTS[joined].operation === op ? { kind: 'screen', text: joined } : null
 }
 
-/** A drive whose screen read failed (Speculos gone, a non-JSON answer) becomes a failure instead of a rejection. */
-async function carefully(model: LedgerModel, trace: string[], run: () => Promise<DriveResult>): Promise<DriveResult> {
-  try {
-    return await run()
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return { ok: false, trace, reason: `could not read the ${model} screen: ${detail}`, screenshot: null }
-  }
-}
+const joinNote = (prev: string | undefined, extra: string): string => (prev === undefined ? extra : `${prev}; ${extra}`)
+const appendNote = (d: DecidedOutcome, ended: Screen | null, extra: string): DecidedOutcome => ({
+  kind: 'decided',
+  evidence: d.evidence,
+  ended,
+  trace: [...d.trace, extra],
+  note: joinNote(d.note, extra),
+})
 
-async function driveSteps(
-  api: SpeculosApi,
-  model: LedgerModel,
-  decision: Decision,
-  trace: string[],
-  { promptTimeoutMs = 5_000, stepTimeoutMs = 8_000, maxSteps = 40, shouldContinue = () => true }: DriveOptions,
-): Promise<DriveResult> {
-  const stop = async (reason: string): Promise<DriveResult> => ({
-    ok: false,
-    trace,
-    reason,
-    screenshot: await api.screenshot().catch(() => null),
-  })
-  let decided = false
-  const calledOff = (): DriveResult | null =>
-    !decided && !shouldContinue()
-      ? { ok: false, trace, reason: `the ${decision} drive was called off before its next press`, screenshot: null }
-      : null
-  let steps = 0
-  let waitDeadline = Date.now() + promptTimeoutMs
-  while (steps < maxSteps) {
-    const elements = await api.screen()
-    const offAfterRead = calledOff()
-    if (offAfterRead !== null) {
-      return offAfterRead
-    }
-    const screen = classifyScreen(model, elements)
-    // A redraw can show a blank or partial frame, so an unknown screen is waited out before it stops the driver. A
-    // Nano reject menu after the decision means the deciding press didn't take; it gets the same wait.
-    const stuckOnReject = decided && screen.kind === 'reject'
-    if (screen.kind === 'unknown' || stuckOnReject) {
-      if (Date.now() > waitDeadline) {
-        return stop(
-          stuckOnReject
-            ? `the ${model} still shows its reject menu after the decision: ${JSON.stringify(screen.texts)}`
-            : `the ${model} shows a screen the driver doesn't handle${decided ? ' after the decision' : ''}: ${JSON.stringify(screen.texts)}`,
-        )
-      }
-      await sleep(POLL_MS)
-      continue
-    }
-    if (decided && LEFT_ALONE_AFTER_DECISION.has(screen.kind)) {
-      trace.push(screen.kind === 'idle' ? 'idle' : `next prompt left alone: ${JSON.stringify(screen.texts)}`)
-      return { ok: true, trace, ended: screen }
-    }
-    const action = nextAction(model, screen, elements, decision)
-    if (action === undefined) {
-      return stop(
-        `the ${model} shows a screen the driver doesn't handle for ${decision}: ${JSON.stringify(screen.texts)}`,
-      )
-    }
-    if (action === null) {
-      if (Date.now() > waitDeadline) {
-        return stop(
-          decided
-            ? `the ${model} did not leave its result screen: ${JSON.stringify(screen.texts)}`
-            : `no prompt appeared on the ${model} within ${promptTimeoutMs} ms`,
-        )
-      }
-      await sleep(POLL_MS)
-      continue
-    }
-    const offBeforePress = calledOff()
-    if (offBeforePress !== null) {
-      return offBeforePress
-    }
-    trace.push(`${JSON.stringify(screen.texts)} -> ${describeAction(action)}`)
-    await perform(api, action)
-    decided ||= decides(action)
-    steps += 1
-    if ((await nextScreen(api, JSON.stringify(screen.texts), stepTimeoutMs)) === null) {
-      return stop(`the ${model} screen did not change after ${describeAction(action)}`)
-    }
-    waitDeadline = Date.now() + (decided ? stepTimeoutMs : promptTimeoutMs)
-  }
-  return stop(`gave up after ${maxSteps} steps`)
-}
-
-/** Single steps for `emulator press --button`: the Nano S Plus buttons, or the Flex's Next arrow, Approve and dismiss. */
 export const LEDGER_BUTTONS = ['left', 'right', 'both', 'next', 'approve', 'dismiss'] as const
 export type LedgerButton = (typeof LEDGER_BUTTONS)[number]
 const MODEL_BUTTONS: Readonly<Record<LedgerModel, readonly LedgerButton[]>> = {
@@ -425,12 +341,7 @@ function singleAction(
   return screen.kind === wanted[button] ? (nextAction(model, screen, elements, 'approve') ?? undefined) : undefined
 }
 
-/**
- * The screens each single press can lead to. A Nano's right steps to the next page, which after the approve page is
- * the reject menu; left steps back; both decides, leaving a result, idle, or the next prompt. On a Flex, Next leads to
- * the next page, Approve to the result (or the next prompt), and dismissing a result to idle or the next prompt.
- */
-export const BUTTON_LANDINGS: Readonly<Record<LedgerButton, ReadonlySet<ScreenKind>>> = {
+const SINGLE_PRESS_LANDINGS: Readonly<Record<LedgerButton, ReadonlySet<ScreenKind>>> = {
   right: new Set(['review', 'approve', 'reject']),
   left: new Set(['review', 'approve']),
   both: new Set(['idle', 'result', 'review']),
@@ -439,74 +350,349 @@ export const BUTTON_LANDINGS: Readonly<Record<LedgerButton, ReadonlySet<ScreenKi
   dismiss: new Set(['idle', 'review']),
 }
 
+async function runDrive(
+  api: SpeculosApi,
+  model: LedgerModel,
+  mode: { kind: 'full'; decision: Decision } | { kind: 'single'; button: LedgerButton },
+  { promptTimeoutMs = 5_000, stepTimeoutMs = 8_000, maxSteps = 40, observer = DIRECT_OBSERVER }: DriveOptions,
+): Promise<DriveOutcome> {
+  const trace: string[] = []
+  let tapsSent = 0
+  let last: TapAttempt | null = null
+  let lastScreen: Screen | null = null
+  if (mode.kind === 'single' && !MODEL_BUTTONS[model].includes(mode.button)) {
+    return {
+      kind: 'not-acted',
+      detail: `the ${model} takes --button ${MODEL_BUTTONS[model].join('|')}`,
+      trace,
+      screenshot: null,
+    }
+  }
+  const shotIf = async (ok: boolean): Promise<string | null> => {
+    if (!ok) {
+      return null
+    }
+    const buf = await api.screenshot().catch(() => null)
+    return buf !== null && buf.length > 0 ? buf.toString('base64') : null
+  }
+  const uncertain = (detail: string, attempt: TapAttempt, screenshot: string | null = null): UncertainOutcome => ({
+    kind: 'uncertain',
+    tapsSent,
+    last: attempt,
+    lastScreen,
+    detail,
+    trace,
+    screenshot,
+  })
+  const stop = async (detail: string, takeShot: boolean): Promise<NotActedOutcome | UncertainOutcome> => {
+    const shot = await shotIf(takeShot)
+    return tapsSent === 0 || last === null
+      ? { kind: 'not-acted', detail, trace, screenshot: shot }
+      : uncertain(detail, last, shot)
+  }
+  const send = async (
+    action: DeviceAction,
+    purpose: AttemptPurpose,
+    isPrompt: boolean,
+    snap: number,
+    screen: Screen,
+  ): Promise<TapAttempt | null> => {
+    if (!observer.handoff(snap, purpose, isPrompt)) {
+      return null
+    }
+    const ack: AttemptAck = await perform(api, action).then(
+      () => 'acked',
+      () => 'lost',
+    )
+    const attempt: TapAttempt = { purpose, ack }
+    tapsSent += 1
+    last = attempt
+    trace.push(`${JSON.stringify(screen.texts)} -> ${describeAction(action)}${ack === 'lost' ? ' (ack lost)' : ''}`)
+    return attempt
+  }
+  const pollWait = async (deadline: number): Promise<void> =>
+    wait(Math.min(POLL_MS, Math.max(1, deadline - Date.now())))
+  const observe = async (
+    op: PromptOperation,
+    requested: Decision | null,
+    attempt: TapAttempt,
+  ): Promise<DecidedOutcome | UncertainOutcome> => {
+    const decide = (evidence: DecisionEvidence, ended: Screen | null): DecidedOutcome => {
+      const obs = observedFromEvidence(evidence)
+      const exp = requested === null ? null : requested === 'approve' ? 'approved' : 'rejected'
+      let note = attempt.ack === 'lost' ? 'tap acknowledgment was lost; confirmed from device' : undefined
+      if (requested !== null && obs !== exp) {
+        note = joinNote(note, `requested ${requested} but device ${obs}`)
+      }
+      if (note !== undefined) {
+        trace.push(note)
+      }
+      return note === undefined
+        ? { kind: 'decided', evidence, ended, trace }
+        : { kind: 'decided', evidence, ended, trace, note }
+    }
+    const settleReply = (ended: Screen | null): DecidedOutcome | UncertainOutcome | null => {
+      const r = observer.reply()
+      return r === null
+        ? null
+        : 'sw' in r
+          ? decide({ kind: 'apdu', sw: r.sw }, ended)
+          : uncertain(`device answered terminal status 0x${r.errorSw.toString(16).padStart(4, '0')}`, attempt)
+    }
+    const deadline = Date.now() + stepTimeoutMs
+    let lastErr: string | null = null
+    for (;;) {
+      const pre = settleReply(null)
+      if (pre !== null) {
+        return pre
+      }
+      const preErr = observer.stillAttributable()
+      if (preErr !== null) {
+        return uncertain(`${preErr} before decision was confirmed`, attempt)
+      }
+      let frame: Screen | null = null
+      try {
+        frame = classifyScreen(model, await api.screen())
+        lastScreen = frame
+        lastErr = null
+      } catch (error) {
+        lastErr = error instanceof Error ? error.message : String(error)
+      }
+      const post = settleReply(frame)
+      if (post !== null) {
+        return post
+      }
+      const postErr = observer.stillAttributable()
+      if (postErr !== null) {
+        return uncertain(`${postErr} before decision was confirmed`, attempt)
+      }
+      if (frame !== null) {
+        const ev = screenEvidence(op, frame)
+        if (ev !== null) {
+          return decide(ev, frame)
+        }
+      }
+      if (Date.now() >= deadline) {
+        const shot = await shotIf(observer.stillAttributable() === null)
+        const why =
+          lastErr !== null
+            ? `after ${attempt.ack === 'lost' ? 'lost tap acknowledgment' : 'deciding input'}; last screen read failed: ${lastErr}`
+            : `on ${model} within ${stepTimeoutMs} ms; last screen ${JSON.stringify(lastScreen?.texts ?? [])}`
+        return uncertain(`decision not confirmed ${why}`, attempt, shot)
+      }
+      await pollWait(deadline)
+    }
+  }
+  const cleanup = async (decided: DecidedOutcome, op: PromptOperation): Promise<DecidedOutcome> => {
+    const expected = observedFromEvidence(decided.evidence)
+    const deadline = Date.now() + stepTimeoutMs
+    const skipped = 'skipped remaining result cleanup because the device or owner changed'
+    let dismissed = false
+    let ended = decided.ended
+    try {
+      for (;;) {
+        if (observer.stillAttributable() !== null) {
+          return appendNote(decided, ended, skipped)
+        }
+        const snap = observer.snapshot()
+        const screen = classifyScreen(model, await api.screen())
+        ended = screen
+        if (LEFT_ALONE.has(screen.kind)) {
+          const line = screen.kind === 'idle' ? 'idle' : `next prompt left alone: ${JSON.stringify(screen.texts)}`
+          return { ...decided, ended: screen, trace: [...decided.trace, line] }
+        }
+        if (observer.stillAttributable() !== null) {
+          return appendNote(decided, screen, skipped)
+        }
+        if (model === 'flex' && !dismissed && screen.kind === 'result') {
+          const matched = screenEvidence(op, screen)
+          if (matched !== null && observedFromEvidence(matched) === expected && observer.mayInput(false) === null) {
+            const att = await send(
+              { type: 'tap', ...FLEX_DISMISS, delay: TAP_DELAY, label: 'dismiss' },
+              'dismiss',
+              false,
+              snap,
+              screen,
+            )
+            if (att === null || att.ack === 'lost') {
+              return appendNote(decided, screen, att === null ? skipped : 'result dismissal acknowledgment was lost')
+            }
+            dismissed = true
+            continue
+          }
+        }
+        if (Date.now() >= deadline) {
+          return appendNote(
+            decided,
+            screen,
+            `the ${model} remained on ${screen.kind} ${JSON.stringify(screen.texts)} after the decision`,
+          )
+        }
+        await pollWait(deadline)
+      }
+    } catch (error) {
+      return appendNote(
+        decided,
+        ended,
+        `result cleanup stopped on screen read error: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+  const waitChange = async (
+    before: Screen,
+    action: DeviceAction,
+    attempt: TapAttempt,
+    skipUnknown: boolean,
+  ): Promise<Screen | UncertainOutcome> => {
+    const beforeKey = JSON.stringify(before.texts)
+    const deadline = Date.now() + stepTimeoutMs
+    for (;;) {
+      const preErr = observer.stillAttributable()
+      if (preErr !== null) {
+        return uncertain(preErr, attempt)
+      }
+      const screen = classifyScreen(model, await api.screen())
+      lastScreen = screen
+      const postErr = observer.stillAttributable()
+      if (postErr !== null) {
+        return uncertain(postErr, attempt)
+      }
+      const changed = JSON.stringify(screen.texts) !== beforeKey
+      if (changed && (!skipUnknown || screen.kind !== 'unknown')) {
+        return screen
+      }
+      if (Date.now() >= deadline) {
+        const detail =
+          changed && screen.kind === 'unknown'
+            ? `after ${describeAction(action)} the ${model} shows a screen the driver doesn't handle: ${JSON.stringify(screen.texts)}`
+            : `the ${model} screen did not change after ${describeAction(action)}`
+        return uncertain(detail, attempt, await shotIf(observer.stillAttributable() === null))
+      }
+      await pollWait(deadline)
+    }
+  }
+  try {
+    let deadline = Date.now() + promptTimeoutMs
+    while (tapsSent < maxSteps) {
+      const preInputErr = observer.mayInput(tapsSent > 0)
+      if (preInputErr !== null) {
+        return await stop(preInputErr, false)
+      }
+      const snapBefore = observer.snapshot()
+      const elements = await api.screen()
+      const snapAfter = observer.snapshot()
+      const screen = classifyScreen(model, elements)
+      lastScreen = screen
+      const isPrompt = PROMPT_KINDS.has(screen.kind)
+      const postInputErr = observer.mayInput(isPrompt || tapsSent > 0)
+      if (postInputErr !== null) {
+        return await stop(postInputErr, false)
+      }
+      if (snapBefore !== snapAfter || screen.kind === 'unknown') {
+        if (Date.now() >= deadline) {
+          const msg =
+            snapBefore !== snapAfter
+              ? `the ${model} exchange changed while reading the screen`
+              : `the ${model} shows a screen the driver doesn't handle: ${JSON.stringify(screen.texts)}`
+          return await stop(msg, snapBefore === snapAfter)
+        }
+        await wait(POLL_MS)
+        continue
+      }
+      const action =
+        mode.kind === 'full'
+          ? nextAction(model, screen, elements, mode.decision)
+          : screen.kind === 'idle'
+            ? null
+            : singleAction(model, mode.button, screen, elements)
+      if (action === undefined) {
+        return await stop(
+          mode.kind === 'full'
+            ? `the ${model} shows a screen the driver doesn't handle for ${mode.decision}: ${JSON.stringify(screen.texts)}`
+            : `--button ${mode.button} doesn't fit the ${screen.kind} screen ${JSON.stringify(screen.texts)}`,
+          true,
+        )
+      }
+      if (action === null) {
+        if (Date.now() >= deadline) {
+          return await stop(`no prompt appeared on the ${model} within ${promptTimeoutMs} ms`, true)
+        }
+        await wait(POLL_MS)
+        continue
+      }
+      const purpose = purposeOf(model, screen.kind, action)
+      const attempt = await send(action, purpose, isPrompt, snapAfter, screen)
+      if (attempt === null) {
+        const err = observer.mayInput(isPrompt || tapsSent > 0)
+        if (err !== null || Date.now() >= deadline) {
+          return await stop(err ?? 'the device exchange changed before input', false)
+        }
+        await wait(POLL_MS)
+        continue
+      }
+      if (purpose === 'decide') {
+        const op = operationOf(screen)
+        const observed = await observe(
+          op,
+          mode.kind === 'full' ? mode.decision : mode.button === 'approve' ? 'approve' : null,
+          attempt,
+        )
+        return mode.kind === 'full' && observed.kind === 'decided' ? await cleanup(observed, op) : observed
+      }
+      if (attempt.ack === 'lost') {
+        return uncertain(
+          `${describeAction(action)} acknowledgment was lost`,
+          attempt,
+          await shotIf(observer.stillAttributable() === null),
+        )
+      }
+      const next = await waitChange(screen, action, attempt, mode.kind === 'single')
+      if ('tapsSent' in next) {
+        return next
+      }
+      if (mode.kind === 'single') {
+        if (!SINGLE_PRESS_LANDINGS[mode.button].has(next.kind)) {
+          return uncertain(
+            `after ${describeAction(action)} the ${model} shows a ${next.kind} screen, which --button ${mode.button} can't lead to: ${JSON.stringify(next.texts)}`,
+            attempt,
+            await shotIf(observer.stillAttributable() === null),
+          )
+        }
+        return { kind: 'stepped', ended: next, trace }
+      }
+      deadline = Date.now() + promptTimeoutMs
+    }
+    return await stop(`gave up after ${maxSteps} steps`, true)
+  } catch (error) {
+    return stop(
+      `could not read the ${model} screen: ${error instanceof Error ? error.message : String(error)}`,
+      tapsSent === 0 ? observer.mayInput(false) === null : observer.stillAttributable() === null,
+    )
+  }
+}
+
 /**
- * Presses one button, or taps one Flex control, on the prompt on screen. Waits briefly for a prompt when the device is
- * idle, refuses a button that model doesn't have or a tap that doesn't fit the screen, and fails when the screen it
- * lands on is one that press can't lead to.
+ * Drives the prompt on screen through `decision`, confirms from device evidence, then clears a Flex result screen or
+ * waits for a Nano result screen to leave.
+ */
+export async function drivePrompt(
+  api: SpeculosApi,
+  model: LedgerModel,
+  decision: Decision,
+  options: DriveOptions = {},
+): Promise<DriveOutcome> {
+  return runDrive(api, model, { kind: 'full', decision }, options)
+}
+
+/**
+ * Sends at most one button press or Flex tap. Deciding inputs return `decided` as soon as device evidence arrives
+ * (leaving any Flex result screen up); non-deciding inputs return `stepped` on a valid landing.
  */
 export async function pressOnce(
   api: SpeculosApi,
   model: LedgerModel,
   button: LedgerButton,
   options: DriveOptions = {},
-): Promise<DriveResult> {
-  const trace: string[] = []
-  return carefully(model, trace, async () => pressStep(api, model, button, trace, options))
-}
-
-async function pressStep(
-  api: SpeculosApi,
-  model: LedgerModel,
-  button: LedgerButton,
-  trace: string[],
-  { promptTimeoutMs = 5_000, stepTimeoutMs = 8_000 }: DriveOptions,
-): Promise<DriveResult> {
-  const stop = async (reason: string): Promise<DriveResult> => ({
-    ok: false,
-    trace,
-    reason,
-    screenshot: await api.screenshot().catch(() => null),
-  })
-  if (!MODEL_BUTTONS[model].includes(button)) {
-    return {
-      ok: false,
-      trace,
-      reason: `the ${model} takes --button ${MODEL_BUTTONS[model].join('|')}`,
-      screenshot: null,
-    }
-  }
-  const deadline = Date.now() + promptTimeoutMs
-  for (;;) {
-    const elements = await api.screen()
-    const screen = classifyScreen(model, elements)
-    if (screen.kind === 'unknown' && Date.now() > deadline) {
-      return stop(`the ${model} shows a screen the driver doesn't handle: ${JSON.stringify(screen.texts)}`)
-    }
-    if (screen.kind !== 'idle' && screen.kind !== 'unknown') {
-      const action = singleAction(model, button, screen, elements)
-      if (action === undefined) {
-        return stop(`--button ${button} doesn't fit the ${screen.kind} screen ${JSON.stringify(screen.texts)}`)
-      }
-      trace.push(`${JSON.stringify(screen.texts)} -> ${describeAction(action)}`)
-      await perform(api, action)
-      if ((await nextScreen(api, JSON.stringify(screen.texts), stepTimeoutMs)) === null) {
-        return stop(`the ${model} screen did not change after ${describeAction(action)}`)
-      }
-      const landed = await settledScreen(api, model, Date.now() + stepTimeoutMs)
-      if (landed.kind === 'unknown') {
-        return stop(
-          `after ${describeAction(action)} the ${model} shows a screen the driver doesn't handle: ${JSON.stringify(landed.texts)}`,
-        )
-      }
-      return BUTTON_LANDINGS[button].has(landed.kind)
-        ? { ok: true, trace, ended: landed }
-        : stop(
-            `after ${describeAction(action)} the ${model} shows a ${landed.kind} screen, which --button ${button} can't lead to: ${JSON.stringify(landed.texts)}`,
-          )
-    }
-    if (Date.now() > deadline) {
-      return stop(`no prompt appeared on the ${model} within ${promptTimeoutMs} ms`)
-    }
-    await sleep(POLL_MS)
-  }
+): Promise<DriveOutcome> {
+  return runDrive(api, model, { kind: 'single', button }, options)
 }

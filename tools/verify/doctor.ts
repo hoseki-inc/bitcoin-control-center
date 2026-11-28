@@ -229,12 +229,18 @@ async function probeHealth(emulator: EmulatorState): Promise<{ ok: boolean; deta
       return { ok: false, detail: 'Speculos /events did not answer a screen' }
     }
     const screen = classifyScreen(model, elements)
-    return screen.kind === 'idle'
-      ? { ok: true, detail: 'HTTP 200', summary: 'screen idle' }
-      : {
-          ok: false,
-          detail: `screen is ${screen.kind} ${JSON.stringify(screen.texts)}, not idle; finish it with ${HELPER} emulator press|reject --device ledger`,
-        }
+    if (screen.kind === 'idle') {
+      return { ok: true, detail: 'HTTP 200', summary: 'screen idle' }
+    }
+    const hint =
+      screen.kind === 'result' && model === 'flex'
+        ? `it returns to idle by itself in a few seconds; if it stays, dismiss it with ${HELPER} emulator press --device ledger --button dismiss`
+        : screen.kind === 'result'
+          ? 'it returns to idle by itself; run doctor again in a moment'
+          : screen.kind === 'unknown'
+            ? `inspect it with ${HELPER} emulator screenshot --device ledger, or restart with ${HELPER} emulator stop --device ledger`
+            : `finish it with ${HELPER} emulator press|reject --device ledger`
+    return { ok: false, detail: `screen is ${screen.kind} ${JSON.stringify(screen.texts)}, not idle; ${hint}` }
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : String(error) }
   }
@@ -257,11 +263,30 @@ async function probeBridge(bridge: NonNullable<EmulatorState['bridge']>): Promis
     problems.push(`${bridgeRecordFile(paths)} is missing or names another bridge`)
   } else {
     try {
-      const { inFlight } = await bridgeControl(record.value, 3_000).status()
-      // An APDU answers in well under a second unless it waits on a prompt nobody has decided.
-      if (inFlight !== null && inFlight.seconds >= STUCK_APDU_SECONDS) {
+      const { fault, attached, awaitingContinuation, quarantine, inFlight } = await bridgeControl(
+        record.value,
+        3_000,
+      ).status()
+      if (quarantine !== null) {
         problems.push(
-          `an APDU has waited ${inFlight.seconds} s on the device; finish its prompt with ${HELPER} emulator press|reject --device ledger`,
+          `the Ledger bridge is quarantined (${quarantine.reason}, generation ${quarantine.generation}); restart it with ${HELPER} emulator stop --device ledger, then ${HELPER} emulator start --device ledger --bridge, and open the new drive URL`,
+        )
+      } else if (!attached) {
+        problems.push(`the Ledger is detached; plug it back in with ${HELPER} emulator fault --device ledger --mode ok`)
+      }
+      if (fault !== 'ok' && quarantine === null) {
+        problems.push(
+          `the Ledger fault ${fault} is active; clear it with ${HELPER} emulator fault --device ledger --mode ok`,
+        )
+      }
+      if (awaitingContinuation !== null && awaitingContinuation.seconds >= STUCK_APDU_SECONDS) {
+        problems.push(
+          `a continuation has been owed for ${awaitingContinuation.seconds} s; restart the Ledger with ${HELPER} emulator stop --device ledger, then ${HELPER} emulator start --device ledger --bridge`,
+        )
+      }
+      if (inFlight !== null && inFlight.seconds >= STUCK_APDU_SECONDS && quarantine === null) {
+        problems.push(
+          `an APDU has waited ${inFlight.seconds} s on the device; inspect with ${HELPER} emulator status before pressing or rejecting`,
         )
       }
     } catch (error) {
