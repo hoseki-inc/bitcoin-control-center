@@ -38,6 +38,9 @@ updates:
       timezone: America/New_York
     cooldown:
       default-days: 7
+    ignore:
+      - dependency-name: electron
+        versions: ['>=45']
     groups:
       desktop-dependencies:
         applies-to: version-updates
