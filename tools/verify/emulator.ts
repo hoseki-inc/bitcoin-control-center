@@ -2,8 +2,15 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readArgs } from './args'
 import { emulatorApiUrl, withLedgerDriveLock } from './emulators/ledger'
-import { type BridgeControl, bridgeControl } from './emulators/ledger-bridge'
-import { type DriveResult, classifyScreen, drivePrompt, pressOnce, speculosApi } from './emulators/ledger-driver'
+import { type BridgeControl, BridgeControlError, bridgeControl } from './emulators/ledger-bridge'
+import {
+  type DriveOutcome,
+  classifyScreen,
+  drivePrompt,
+  observedFromEvidence,
+  pressOnce,
+  speculosApi,
+} from './emulators/ledger-driver'
 import { type LedgerLaunch, startLedger } from './emulators/ledger-launch'
 import { RecordSchema } from './evidence-record'
 import { EMULATOR_ACTIONS, nextShotName, parseEmulatorCommand, screenshotFolder } from './rules'
@@ -24,6 +31,7 @@ import {
   fail,
   inspectTracked,
   invalidMessage,
+  isOurProcess,
   isPathInside,
   ledgerElfCacheDir,
   liveStartProblem,
@@ -44,9 +52,7 @@ import {
   withRunLock,
 } from './run'
 
-// Controls a run's hardware wallet emulators. The Ledger runs as Speculos in Docker (tools/verify/emulators), with a
-// bridge when started with --bridge; Trezor and Coldcard runners, and Ledger disconnect and fault, come in later
-// changes and exit 1 until then.
+// Controls a run's hardware wallet emulators (Ledger via Speculos + bridge; Trezor/Coldcard exit 1 until implemented).
 // Usage: helpers/verify emulator start|stop|status|press|reject|screenshot|disconnect|fault [--run <id>]
 //          --device ledger|trezor|coldcard [--seed primary|secondary|empty] [--model flex|nanosp] [--bridge]
 //          [--auto-approve] [--button <button>] [--recipe <id>] [--step <name>] [--mode <mode>]
@@ -98,11 +104,14 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
       ...(journal.status === 'ok' ? journal.value : []).filter((recorded) => recorded.name === 'ledger-bridge'),
     )
   }
-  const running = await stopRecordedGroups(bridges)
-  if (running.length > 0) {
-    // Its page could still reach the device: keep its record, the start reservation and the containers.
+  const { gone, unresolved } = await stopRecordedGroups(bridges)
+  if (device === 'ledger' && gone.length > 0) {
+    tracking.forgetLedgerBridges(gone)
+  }
+  if (unresolved.length > 0) {
+    // Its page could still reach the device: keep its journal entry, control record, reservation and containers.
     return [
-      `${running.map((recorded) => `${recorded.name} (PID ${recorded.pid})`).join(', ')} did not stop; nothing else was removed. Stop it, then run emulator stop again.`,
+      `${unresolved.map(({ recorded, detail }) => `${recorded.name} (PID ${recorded.pid}): ${detail}`).join('; ')}; nothing else was removed. Stop it, then run emulator stop again.`,
     ]
   }
   if (device === 'ledger') {
@@ -123,12 +132,12 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
 }
 
 /** The run's Ledger emulator, once its container is running on the daemon its records name; otherwise a failure. */
-function recordedLedger(paths: RunPaths): EmulatorState & { model: LedgerModel } {
+function recordedLedger(paths: RunPaths, needsBridge = false): EmulatorState & { model: LedgerModel } {
   const state = requireJsonFile(readRunState(paths)) ?? fail(`Run ${paths.runId} has no run.json.`)
   const ledger = (state.emulators ?? []).find((emulator) => emulator.device === 'ledger')
   if (ledger === undefined) {
     fail(
-      `No Ledger emulator is running for run ${paths.runId}. Start one with ${HELPER} emulator start --device ledger.`,
+      `No Ledger emulator is running for run ${paths.runId}. Start one with ${HELPER} emulator start --device ledger${needsBridge ? ' --bridge' : ''}.`,
     )
   }
   const containers = requireJsonFile(readContainersFile(paths)) ?? []
@@ -153,39 +162,59 @@ function controlOf(paths: RunPaths, bridge: NonNullable<EmulatorState['bridge']>
   if (!portOwnedBy(bridge.controlPort, bridge.pid)) {
     throw new Error(`control port ${bridge.controlPort} is not held by the bridge (PID ${bridge.pid})`)
   }
+  if (!isOurProcess(bridge)) {
+    throw new Error(`the bridge (PID ${bridge.pid}) is not this run's process`)
+  }
   return bridgeControl(record.value)
 }
 
-/** A drive through the bridge, with a bridge that doesn't answer reported as a failed drive. */
-async function viaBridge(run: () => Promise<DriveResult>): Promise<DriveResult> {
+function saveDiagnosticShot(paths: RunPaths, what: string, screenshot: string | null): string {
+  if (screenshot === null) {
+    return ''
+  }
   try {
-    return await run()
+    mkdirSync(paths.logsDir, { recursive: true })
+    const file = join(paths.logsDir, `ledger-${what}-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
+    writeFileSync(file, Buffer.from(screenshot, 'base64'))
+    return ` Screen saved to ${file}`
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return { ok: false, trace: [], reason: `the bridge did not drive the device: ${detail}`, screenshot: null }
+    console.error(
+      `Warning: could not save diagnostic screenshot (${error instanceof Error ? error.message : String(error)}).`,
+    )
+    return ''
   }
 }
 
-/** Prints a drive's steps and the screen it left; on failure saves the screen to the run's logs and exits 1. */
-function report(paths: RunPaths, what: string, done: string, result: DriveResult): never {
-  for (const line of result.trace) {
+function report(paths: RunPaths, what: string, stepLabel: string, outcome: DriveOutcome): never {
+  for (const line of outcome.trace) {
     console.log(`  ${line}`)
   }
-  if (result.ok) {
-    const { kind, texts } = result.ended
-    console.log(
-      `Ledger: ${done}. It now shows ${kind === 'idle' ? 'its idle screen' : `a ${kind} screen ${JSON.stringify(texts)}`}.`,
-    )
+  const describe = (s: { kind: string; texts: string[] }): string =>
+    s.kind === 'idle' ? 'its idle screen' : `a ${s.kind} screen ${JSON.stringify(s.texts)}`
+  if (outcome.kind === 'decided') {
+    const verb = observedFromEvidence(outcome.evidence)
+    const suffix =
+      outcome.note !== undefined
+        ? ` (${outcome.note})`
+        : outcome.ended !== null
+          ? `. It now shows ${describe(outcome.ended)}`
+          : ''
+    console.log(`Ledger: ${verb} the prompt${suffix}.`)
     process.exit(0)
   }
-  let saved = ''
-  if (result.screenshot !== null) {
-    mkdirSync(paths.logsDir, { recursive: true })
-    const file = join(paths.logsDir, `ledger-${what}-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
-    writeFileSync(file, result.screenshot)
-    saved = ` Screen saved to ${file}`
+  if (outcome.kind === 'stepped') {
+    console.log(`Ledger: ${stepLabel}. It now shows ${describe(outcome.ended)}.`)
+    process.exit(0)
   }
-  fail(`Ledger ${what} stopped: ${result.reason}.${saved}`)
+  const saved = saveDiagnosticShot(paths, what, outcome.screenshot)
+  if (outcome.kind === 'uncertain') {
+    const ackPhrase = outcome.last.ack === 'acked' ? 'last input acknowledged' : 'last input delivery unknown'
+    console.error(
+      `Ledger ${what} uncertain (${outcome.tapsSent} step(s) sent; ${ackPhrase}): ${outcome.detail}. Inspect with ${HELPER} emulator status before retrying.${saved}`,
+    )
+    process.exit(3)
+  }
+  fail(`Ledger ${what} stopped: ${outcome.detail}.${saved}`)
 }
 
 const { values, positionals } = readArgs(
@@ -227,7 +256,7 @@ if (values.run !== undefined) {
 }
 
 const { command } = parsed
-const notYet = (device: EmulatorDevice, action: string): never =>
+const notYet: (device: EmulatorDevice, action: string) => never = (device, action) =>
   fail(`${DEVICE_LABELS[device]} emulator runner is not implemented yet; cannot run '${action}'.`)
 
 switch (command.action) {
@@ -302,13 +331,19 @@ switch (command.action) {
       let bridgePart = ''
       if (emulator.bridge !== undefined) {
         let mode: string
+        let extra = ''
         try {
           const status = await controlOf(paths, emulator.bridge).status()
           mode = `${status.mode}${status.inFlight === null ? '' : `, APDU waiting ${status.inFlight.seconds} s`}`
+          const q =
+            status.quarantine === null ? 'none' : `${status.quarantine.reason}(gen ${status.quarantine.generation})`
+          const awaiting =
+            status.awaitingContinuation === null ? '' : ` awaiting-continuation=${status.awaitingContinuation.seconds}s`
+          extra = ` fault=${status.fault} attached=${status.attached ? 'yes' : 'no'} generation=${status.generation} quarantine=${q}${awaiting}`
         } catch (error) {
           mode = `not answering: ${error instanceof Error ? error.message : String(error)}`
         }
-        bridgePart = ` bridge=${emulator.bridge.url} (PID ${emulator.bridge.pid}, ${mode})`
+        bridgePart = ` bridge=${emulator.bridge.url} (PID ${emulator.bridge.pid}, ${mode})${extra}`
       }
       console.log(
         `${emulator.device}:${modelPart} seed=${emulator.seed} container=${emulator.containerId} (${formatContainerState(inspected)}) health=${emulator.healthUrl}${screen}${bridgePart}`,
@@ -360,7 +395,7 @@ switch (command.action) {
     }
     const started = await startLedger(paths, launch)
     if (started.isErr()) {
-      fail(`Ledger emulator did not start: ${started.unwrapErr()}`)
+      fail(`Ledger emulator did not start: ${started.unwrapErr().message}`)
     }
     const emulator = started.unwrap()
     console.log(
@@ -382,16 +417,30 @@ switch (command.action) {
     const api = speculosApi(emulatorApiUrl(ledger))
     const button = command.action === 'press' ? command.button : undefined
     const { bridge } = ledger
-    // With a bridge, the bridge drives, so its auto-approve and other commands wait their turn; without one, a lock
-    // per device does the same for commands.
-    const drive = async (): Promise<DriveResult> => {
-      if (bridge !== undefined) {
-        return viaBridge(async () => {
-          const control = controlOf(paths, bridge)
-          return command.action === 'reject' ? control.reject() : control.press(button)
-        })
+    const what = command.action === 'reject' ? 'reject' : button === undefined ? 'approve' : `press-${button}`
+    const stepLabel = button === undefined ? what : `pressed ${button}`
+    let outcome: DriveOutcome
+    if (bridge !== undefined) {
+      let control: BridgeControl
+      try {
+        control = controlOf(paths, bridge)
+      } catch (error) {
+        fail(`Ledger ${what} stopped: ${error instanceof Error ? error.message : String(error)}.`)
       }
-      return withLedgerDriveLock(paths, async () =>
+      try {
+        outcome = await (command.action === 'reject' ? control.reject() : control.press(button))
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        if (error instanceof BridgeControlError && error.knownZeroInput) {
+          fail(`Ledger ${what} stopped: ${detail}.`)
+        }
+        console.error(
+          `Ledger ${what} uncertain: ${detail}; cannot tell whether an input was sent. Inspect with ${HELPER} emulator status before retrying.`,
+        )
+        process.exit(3)
+      }
+    } else {
+      outcome = await withLedgerDriveLock(paths, async () =>
         command.action === 'reject'
           ? drivePrompt(api, ledger.model, 'reject')
           : button === undefined
@@ -399,15 +448,7 @@ switch (command.action) {
             : pressOnce(api, ledger.model, button),
       )
     }
-    if (command.action === 'reject') {
-      report(paths, 'reject', 'rejected the prompt', await drive())
-    }
-    report(
-      paths,
-      button === undefined ? 'approve' : `press-${button}`,
-      button === undefined ? 'approved the prompt' : `pressed ${button}`,
-      await drive(),
-    )
+    report(paths, what, stepLabel, outcome)
   }
 
   case 'screenshot': {
@@ -442,8 +483,61 @@ switch (command.action) {
     process.exit(0)
   }
 
-  case 'disconnect':
+  case 'disconnect': {
+    if (command.device !== 'ledger') {
+      notYet(command.device, command.action)
+    }
+    const paths = runPaths(selectRunId(values.run))
+    const ledger = recordedLedger(paths, true)
+    if (ledger.bridge === undefined) {
+      fail(
+        `Ledger disconnect needs the bridge. Stop the Ledger and start it again with ${HELPER} emulator stop --device ledger && ${HELPER} emulator start --device ledger --bridge.`,
+      )
+    }
+    try {
+      const status = await controlOf(paths, ledger.bridge).disconnect()
+      if (status.quarantine !== null) {
+        console.log(
+          `Ledger disconnected and quarantined (${status.quarantine.reason}, generation ${status.quarantine.generation}). Restart it with ${HELPER} emulator stop --device ledger, then ${HELPER} emulator start --device ledger --bridge.`,
+        )
+      } else {
+        console.log(
+          `Ledger disconnected: fault=${status.fault}, attached=${status.attached ? 'yes' : 'no'}, generation=${status.generation}. Plug it back in with ${HELPER} emulator fault --device ledger --mode ok.`,
+        )
+      }
+      if (status.inFlight !== null) {
+        console.log(
+          `An APDU already on the device (${status.inFlight.seconds} s) was answered 409; any prompt on the device is rejected in the background.`,
+        )
+      }
+      process.exit(0)
+    } catch (error) {
+      fail(`Ledger disconnect failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   case 'fault': {
-    notYet(command.device, command.action)
+    if (command.device !== 'ledger') {
+      notYet(command.device, command.action)
+    }
+    const paths = runPaths(selectRunId(values.run))
+    const ledger = recordedLedger(paths, true)
+    if (ledger.bridge === undefined) {
+      fail(
+        `Ledger fault needs the bridge. Stop the Ledger and start it again with ${HELPER} emulator stop --device ledger && ${HELPER} emulator start --device ledger --bridge.`,
+      )
+    }
+    try {
+      const status = await controlOf(paths, ledger.bridge).fault(command.mode)
+      console.log(
+        `Ledger fault=${status.fault}, attached=${status.attached ? 'yes' : 'no'}, generation=${status.generation}.`,
+      )
+      if (status.inFlight !== null) {
+        console.log(`An APDU already on the device (${status.inFlight.seconds} s) is answered as before.`)
+      }
+      process.exit(0)
+    } catch (error) {
+      fail(`Ledger fault failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 }

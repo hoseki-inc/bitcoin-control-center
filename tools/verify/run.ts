@@ -539,6 +539,7 @@ export function liveStartProblem(paths: RunPaths): string | null {
  */
 export interface RunTracking {
   recordProcess: (recorded: RecordedProcess) => void
+  forgetLedgerBridges: (gone: readonly RecordedProcess[]) => void
   /** Refuses an ID that is not 64 lowercase hex characters, a record without its daemon, and a corrupt file. */
   recordContainer: (recorded: PinnedContainer) => void
   /** Drops these IDs from containers.json. Does nothing when it is missing; refuses a corrupt one. */
@@ -577,6 +578,26 @@ function trackingFor(paths: RunPaths): TrackingHandle {
   const tracking: RunTracking = {
     recordProcess: (recorded) => {
       write(paths.processesFile, [...readProcesses(paths), recorded])
+    },
+    forgetLedgerBridges: (gone) => {
+      const goneKeys = new Set(
+        gone.filter((entry) => entry.name === 'ledger-bridge').map((entry) => `${entry.pid}:${entry.startedAt}`),
+      )
+      if (goneKeys.size === 0) {
+        return
+      }
+      const existing = readProcessesFile(paths)
+      if (existing.status === 'invalid') {
+        throw new Error(`${invalidMessage(existing)}.`)
+      }
+      if (existing.status === 'ok') {
+        const kept = existing.value.filter(
+          (entry) => !(entry.name === 'ledger-bridge' && goneKeys.has(`${entry.pid}:${entry.startedAt}`)),
+        )
+        if (kept.length !== existing.value.length) {
+          write(paths.processesFile, kept)
+        }
+      }
     },
     recordContainer: (recorded) => {
       const parsed = parseUnknown(PinnedContainerSchema, recorded)
@@ -662,6 +683,12 @@ export async function withRunLock<T>(paths: RunPaths, fn: (tracking: RunTracking
 export async function recordProcess(paths: RunPaths, recorded: RecordedProcess): Promise<void> {
   await withRunLock(paths, (tracking) => {
     tracking.recordProcess(recorded)
+  })
+}
+
+export async function forgetLedgerBridges(paths: RunPaths, gone: readonly RecordedProcess[]): Promise<void> {
+  await withRunLock(paths, (tracking) => {
+    tracking.forgetLedgerBridges(gone)
   })
 }
 
@@ -763,29 +790,56 @@ export function processStartTime(pid: number): string | null {
 const NoSuchProcessSchema = z.object({ code: z.literal('ESRCH') })
 const NotPermittedSchema = z.object({ code: z.literal('EPERM') })
 
+export interface ProcessIdentityDeps {
+  probe?: (pid: number) => void
+  readStart?: (pid: number) => CommandResult
+}
+
 /**
- * What a PID is now, for deciding whether a lock's holder is gone. Only the kernel saying no such process gives
- * `exited`; a failed or empty `ps` for a PID that exists gives `unknown`, which never counts as gone.
+ * What a PID is now, for deciding whether a process or lock holder is gone. Only the kernel saying ESRCH gives
+ * `exited`; if `ps` returns no start time after a live probe, re-probing `kill(pid, 0)` distinguishes a process that
+ * exited in between (`exited`) from a live or zombie process or a failed `ps` (`unknown`), which never counts as gone.
  */
-export function processIdentity(pid: number): ProcessIdentity {
-  try {
-    process.kill(pid, 0)
-  } catch (error) {
-    if (parseUnknown(NoSuchProcessSchema, error).isOk()) {
-      return { state: 'exited' }
-    }
-    if (parseUnknown(NotPermittedSchema, error).isErr()) {
+export function processIdentity(pid: number, deps: ProcessIdentityDeps = {}): ProcessIdentity {
+  const probe =
+    deps.probe ??
+    ((target: number) => {
+      process.kill(target, 0)
+    })
+  const readStart =
+    deps.readStart ??
+    ((target: number) =>
+      runCommandResult('ps', ['-o', 'lstart=', '-p', String(target)], {
+        env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+      }))
+  const checkAlive = (): ProcessIdentity | null => {
+    try {
+      probe(pid)
+      return null
+    } catch (error) {
+      if (parseUnknown(NoSuchProcessSchema, error).isOk()) {
+        return { state: 'exited' }
+      }
+      if (parseUnknown(NotPermittedSchema, error).isOk()) {
+        return null
+      }
       return { state: 'unknown', detail: error instanceof Error ? error.message : String(error) }
     }
   }
-  const result = runCommandResult('ps', ['-o', 'lstart=', '-p', String(pid)], {
-    env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
-  })
+  const initial = checkAlive()
+  if (initial !== null) {
+    return initial
+  }
+  const result = readStart(pid)
   const started = result.stdout.trim()
   if (result.error === null && result.status === 0 && started !== '') {
     return { state: 'running', startedAt: started }
   }
-  return { state: 'unknown', detail: `ps -p ${pid} gave no start time: ${dockerFailureDetail(result)}` }
+  const recheck = checkAlive()
+  if (recheck?.state === 'exited') {
+    return recheck
+  }
+  return { state: 'unknown', detail: `ps -p ${pid} gave no start time: ${commandFailureDetail('ps', result)}` }
 }
 
 /** True only for the exact process this run started, never another that reused its PID. */
@@ -977,72 +1031,235 @@ function signalGroup(leader: number, signal: NodeJS.Signals): void {
   }
 }
 
-/** Members of the group still running: a zombie waiting for its parent to reap it runs nothing. */
-function liveGroupMembers(leader: number): number[] {
-  const pids = processGroupPids(leader)
-  if (pids.length === 0) {
-    return []
+export interface ProcessRow {
+  pid: number
+  pgid: number
+  stat: string
+}
+
+export type ProcessSnapshot = { ok: true; rows: ProcessRow[] } | { ok: false; detail: string }
+
+export function parseProcessSnapshot(result: CommandResult): ProcessSnapshot {
+  if (result.error !== null || result.status !== 0) {
+    return { ok: false, detail: `ps -axo pid=,pgid=,stat= failed: ${commandFailureDetail('ps', result)}` }
   }
-  const states = runCommandResult('ps', ['-o', 'pid=,stat=', '-p', pids.join(',')], { env: ChildEnv.with() })
-  return states.stdout
-    .split('\n')
-    .map((line) => line.trim().split(/\s+/))
-    .filter(([pid, stat]) => pid !== undefined && pid !== '' && stat !== undefined && !stat.startsWith('Z'))
-    .map(([pid]) => Number(pid))
+  const rawLines = result.stdout.split('\n').filter((line) => line.trim() !== '')
+  if (rawLines.length === 0) {
+    return { ok: false, detail: 'ps -axo pid=,pgid=,stat= returned no processes' }
+  }
+  const rows: ProcessRow[] = []
+  for (const line of rawLines) {
+    const parts = line.trim().split(/\s+/)
+    const [pidText, pgidText, stat] = parts
+    if (
+      parts.length !== 3 ||
+      pidText === undefined ||
+      pgidText === undefined ||
+      stat === undefined ||
+      !/^[1-9]\d*$/.test(pidText) ||
+      !/^\d+$/.test(pgidText) ||
+      stat === ''
+    ) {
+      return { ok: false, detail: `ps -axo pid=,pgid=,stat= returned unparseable row: ${JSON.stringify(line)}` }
+    }
+    rows.push({ pid: Number(pidText), pgid: Number(pgidText), stat })
+  }
+  return { ok: true, rows }
 }
 
-/** True while a recorded group still runs as the one recorded: its leader, or members left behind by its leader. */
-function recordedGroupRuns(recorded: RecordedProcess): boolean {
-  const leaderStart = processStartTime(recorded.pid)
-  const same = leaderStart === recorded.startedAt || leaderStart === null
-  return same && liveGroupMembers(recorded.pid).length > 0
+export function readProcessSnapshot(): ProcessSnapshot {
+  return parseProcessSnapshot(
+    runCommandResult('ps', ['-axo', 'pid=,pgid=,stat='], { env: ChildEnv.with({ LC_ALL: 'C' }) }),
+  )
 }
 
-/**
- * Stops each recorded process group once (a PID and start time recorded twice counts once; the same PID with another
- * start time is another process) and returns those still running a few seconds later, which the caller must not
- * forget.
- */
+export type GroupState =
+  | { state: 'ours'; leaderAlive: boolean }
+  | { state: 'gone' }
+  | { state: 'unknown'; detail: string }
+
+export interface GroupProbeDeps {
+  identify?: (pid: number) => ProcessIdentity
+  snapshot?: () => ProcessSnapshot
+}
+
+function sampleGroupState(
+  recorded: RecordedProcess,
+  identify: (pid: number) => ProcessIdentity,
+  snapshot: () => ProcessSnapshot,
+): GroupState | 'contradiction' {
+  const id = identify(recorded.pid)
+  if (id.state === 'unknown') {
+    return { state: 'unknown', detail: id.detail }
+  }
+  if (id.state === 'running' && id.startedAt !== recorded.startedAt) {
+    // A PID cannot be reused while any process still has it as its process group ID.
+    return { state: 'gone' }
+  }
+  const snap = snapshot()
+  if (!snap.ok) {
+    return { state: 'unknown', detail: snap.detail }
+  }
+  const leaderRow = snap.rows.find((row) => row.pid === recorded.pid)
+  const liveMembers = snap.rows.filter((row) => row.pgid === recorded.pid && !row.stat.startsWith('Z'))
+  if (id.state === 'running') {
+    if (leaderRow === undefined) {
+      return 'contradiction'
+    }
+    if (leaderRow.stat.startsWith('Z')) {
+      return liveMembers.length > 0 ? { state: 'ours', leaderAlive: false } : { state: 'gone' }
+    }
+    return { state: 'ours', leaderAlive: true }
+  }
+  if (leaderRow !== undefined && !leaderRow.stat.startsWith('Z')) {
+    return 'contradiction'
+  }
+  return liveMembers.length > 0 ? { state: 'ours', leaderAlive: false } : { state: 'gone' }
+}
+
+/** Never signal or prune on `unknown`. */
+export function groupState(recorded: RecordedProcess, deps: GroupProbeDeps = {}): GroupState {
+  const identify = deps.identify ?? processIdentity
+  const snapshot = deps.snapshot ?? readProcessSnapshot
+  const first = sampleGroupState(recorded, identify, snapshot)
+  if (first !== 'contradiction') {
+    return first
+  }
+  const second = sampleGroupState(recorded, identify, snapshot)
+  return second === 'contradiction'
+    ? { state: 'unknown', detail: `contradictory process observations for PID ${recorded.pid}` }
+    : second
+}
+
+export type StopOutcome =
+  | { state: 'stopped' }
+  | { state: 'not-running' }
+  | { state: 'still-running'; detail: string }
+  | { state: 'unknown'; detail: string }
+
+export interface StopProcessDeps extends GroupProbeDeps {
+  signalProcess?: (pid: number, signal: NodeJS.Signals) => void
+  signalGroup?: (leader: number, signal: NodeJS.Signals) => void
+  log?: (line: string) => void
+  wait?: (ms: number) => Promise<void>
+  electronGraceMs?: number
+  termGraceMs?: number
+  killConfirmMs?: number
+}
+
+export interface StopGroupsResult {
+  gone: RecordedProcess[]
+  unresolved: Array<{ recorded: RecordedProcess; detail: string }>
+}
+
+/** Unconfirmed or surviving groups stay in `unresolved` so callers never prune or drop their records. */
 export async function stopRecordedGroups(
   records: readonly RecordedProcess[],
-  stop: (recorded: RecordedProcess) => Promise<void> = stopProcess,
-): Promise<RecordedProcess[]> {
+  stop: (recorded: RecordedProcess) => Promise<StopOutcome> = stopProcess,
+  deps: GroupProbeDeps & { wait?: (ms: number) => Promise<void>; confirmMs?: number } = {},
+): Promise<StopGroupsResult> {
+  const sleep = deps.wait ?? wait
+  const confirmMs = deps.confirmMs ?? 3_000
   const unique = records.filter(
     (recorded, index) =>
       records.findIndex((other) => other.pid === recorded.pid && other.startedAt === recorded.startedAt) === index,
   )
+  const unresolved: Array<{ recorded: RecordedProcess; detail: string }> = []
+  const toConfirm: RecordedProcess[] = []
   for (const recorded of unique) {
-    await stop(recorded)
-  }
-  let running = unique.filter(recordedGroupRuns)
-  for (let waited = 0; waited < 3_000 && running.length > 0; waited += 200) {
-    await wait(200)
-    running = running.filter(recordedGroupRuns)
-  }
-  return running
-}
-
-/**
- * Stops a process group this very process started, by its leader's PID alone: SIGTERM, then SIGKILL after 10 s. Only
- * for a group whose start this call witnessed, since it can't tell a reused PID apart. True once the group has no
- * members left.
- */
-export async function stopOwnGroup(leader: number): Promise<boolean> {
-  const empty = (): boolean => processGroupPids(leader).length === 0
-  if (empty()) {
-    return true
-  }
-  signalGroup(leader, 'SIGTERM')
-  for (let waited = 0; waited < 10_000 && !empty(); waited += 200) {
-    await wait(200)
-  }
-  if (!empty()) {
-    signalGroup(leader, 'SIGKILL')
-    for (let waited = 0; waited < 2_000 && !empty(); waited += 100) {
-      await wait(100)
+    const outcome = await stop(recorded)
+    if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+      unresolved.push({ recorded, detail: outcome.detail })
+    } else {
+      toConfirm.push(recorded)
     }
   }
-  return empty()
+  const gone: RecordedProcess[] = []
+  let pending = toConfirm
+  for (let waited = 0; pending.length > 0; waited += 200) {
+    const nextPending: RecordedProcess[] = []
+    for (const recorded of pending) {
+      const current = groupState(recorded, deps)
+      if (current.state === 'gone') {
+        gone.push(recorded)
+      } else if (current.state === 'unknown') {
+        unresolved.push({ recorded, detail: current.detail })
+      } else if (waited >= confirmMs) {
+        unresolved.push({ recorded, detail: `${recorded.name} (PID ${recorded.pid}) is still running` })
+      } else {
+        nextPending.push(recorded)
+      }
+    }
+    pending = nextPending
+    if (pending.length > 0) {
+      await sleep(200)
+    }
+  }
+  return { gone, unresolved }
+}
+
+/** Only for a group whose start this call witnessed; never signals or confirms empty when the snapshot fails. */
+export async function stopOwnGroup(
+  leader: number,
+  deps: {
+    snapshot?: () => ProcessSnapshot
+    signalGroup?: (pgid: number, signal: NodeJS.Signals) => void
+    wait?: (ms: number) => Promise<void>
+    termGraceMs?: number
+    killConfirmMs?: number
+  } = {},
+): Promise<Result<void, string>> {
+  const snapshot = deps.snapshot ?? readProcessSnapshot
+  const sendGroup = deps.signalGroup ?? signalGroup
+  const sleep = deps.wait ?? wait
+  const termGraceMs = deps.termGraceMs ?? 10_000
+  const killConfirmMs = deps.killConfirmMs ?? 2_000
+  const checkLive = (): { state: 'empty' } | { state: 'live' } | { state: 'unknown'; detail: string } => {
+    const snap = snapshot()
+    if (!snap.ok) {
+      return { state: 'unknown', detail: snap.detail }
+    }
+    return snap.rows.some((row) => row.pgid === leader && !row.stat.startsWith('Z'))
+      ? { state: 'live' }
+      : { state: 'empty' }
+  }
+  let state = checkLive()
+  if (state.state === 'empty') {
+    return Ok(undefined)
+  }
+  if (state.state === 'unknown') {
+    return Err(state.detail)
+  }
+  sendGroup(leader, 'SIGTERM')
+  for (let waited = 0; waited < termGraceMs; waited += 200) {
+    await sleep(200)
+    state = checkLive()
+    if (state.state === 'empty') {
+      return Ok(undefined)
+    }
+    if (state.state === 'unknown') {
+      return Err(state.detail)
+    }
+  }
+  state = checkLive()
+  if (state.state === 'empty') {
+    return Ok(undefined)
+  }
+  if (state.state === 'unknown') {
+    return Err(state.detail)
+  }
+  sendGroup(leader, 'SIGKILL')
+  for (let waited = 0; waited < killConfirmMs; waited += 100) {
+    await sleep(100)
+    state = checkLive()
+    if (state.state === 'empty') {
+      return Ok(undefined)
+    }
+    if (state.state === 'unknown') {
+      return Err(state.detail)
+    }
+  }
+  return Err(`process group ${leader} still has live members after SIGKILL`)
 }
 
 export interface CleanQuitResult {
@@ -1071,34 +1288,67 @@ export async function quitProcessCleanly(recorded: RecordedProcess, timeoutMs = 
   return { wasRunning: true, exited: !isOurProcess(recorded) && survivors.length === 0, survivors }
 }
 
-/**
- * Stops a process group this run started, and nothing else. A group ID cannot be reused while any member lives, so
- * members left behind by a dead leader are still ours; a PID another process took over is left alone.
- */
-export async function stopProcess(recorded: RecordedProcess): Promise<void> {
-  const leaderStart = processStartTime(recorded.pid)
-  const ours = leaderStart === recorded.startedAt || (leaderStart === null && processGroupPids(recorded.pid).length > 0)
-  if (!ours) {
-    console.log(`${recorded.name}: not running (PID ${recorded.pid} has exited or belongs to another process)`)
-    return
+/** Never signals when identity or group membership is `unknown`. */
+export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDeps = {}): Promise<StopOutcome> {
+  const sendProcess = deps.signalProcess ?? signalProcess
+  const sendGroup = deps.signalGroup ?? signalGroup
+  const log = deps.log ?? console.log
+  const sleep = deps.wait ?? wait
+  const electronGraceMs = deps.electronGraceMs ?? 8_000
+  const termGraceMs = deps.termGraceMs ?? 10_000
+  const killConfirmMs = deps.killConfirmMs ?? 3_000
+
+  let current = groupState(recorded, deps)
+  if (current.state === 'unknown') {
+    log(`${recorded.name}: PID ${recorded.pid} not signalled: ${current.detail}`)
+    return { state: 'unknown', detail: current.detail }
   }
-  const groupAlive = (): boolean => processGroupPids(recorded.pid).length > 0
-  if (recorded.name === 'electron' && leaderStart === recorded.startedAt) {
-    signalProcess(recorded.pid, 'SIGTERM')
-    for (let waited = 0; waited < 8_000 && groupAlive(); waited += 200) {
-      await wait(200)
+  if (current.state === 'gone') {
+    log(`${recorded.name}: not running (PID ${recorded.pid} has exited or belongs to another process)`)
+    return { state: 'not-running' }
+  }
+  const waitUntilNotOurs = async (limitMs: number, stepMs: number): Promise<GroupState> => {
+    for (let waited = 0; waited < limitMs; waited += stepMs) {
+      await sleep(stepMs)
+      const next = groupState(recorded, deps)
+      if (next.state !== 'ours') {
+        return next
+      }
+    }
+    return groupState(recorded, deps)
+  }
+  if (recorded.name === 'electron' && current.leaderAlive) {
+    sendProcess(recorded.pid, 'SIGTERM')
+    current = await waitUntilNotOurs(electronGraceMs, 200)
+    if (current.state === 'gone') {
+      log(`${recorded.name}: stopped PID ${recorded.pid}`)
+      return { state: 'stopped' }
+    }
+    if (current.state === 'unknown') {
+      log(`${recorded.name}: PID ${recorded.pid} not signalled further: ${current.detail}`)
+      return { state: 'unknown', detail: current.detail }
     }
   }
-  if (groupAlive()) {
-    signalGroup(recorded.pid, 'SIGTERM')
-    for (let waited = 0; waited < 10_000 && groupAlive(); waited += 200) {
-      await wait(200)
-    }
+  sendGroup(recorded.pid, 'SIGTERM')
+  current = await waitUntilNotOurs(termGraceMs, 200)
+  if (current.state === 'gone') {
+    log(`${recorded.name}: stopped PID ${recorded.pid}`)
+    return { state: 'stopped' }
   }
-  if (groupAlive()) {
-    signalGroup(recorded.pid, 'SIGKILL')
+  if (current.state === 'unknown') {
+    log(`${recorded.name}: PID ${recorded.pid} not signalled further: ${current.detail}`)
+    return { state: 'unknown', detail: current.detail }
   }
-  console.log(`${recorded.name}: stopped PID ${recorded.pid}`)
+  sendGroup(recorded.pid, 'SIGKILL')
+  current = await waitUntilNotOurs(killConfirmMs, 100)
+  if (current.state === 'gone') {
+    log(`${recorded.name}: stopped PID ${recorded.pid}`)
+    return { state: 'stopped' }
+  }
+  if (current.state === 'unknown') {
+    return { state: 'unknown', detail: current.detail }
+  }
+  return { state: 'still-running', detail: `${recorded.name} (PID ${recorded.pid}) still runs after SIGKILL` }
 }
 
 /** Runs one Docker CLI command: against `target` when given, else with the caller's own Docker settings. */
@@ -1112,7 +1362,7 @@ export type ContainerInspectResult =
   | { state: 'stopped' }
   | { state: 'unavailable'; detail: string }
 
-function dockerFailureDetail(result: CommandResult): string {
+function commandFailureDetail(command: string, result: CommandResult): string {
   const stderr = result.stderr.trim()
   if (stderr !== '') {
     return stderr
@@ -1121,9 +1371,11 @@ function dockerFailureDetail(result: CommandResult): string {
     return result.error
   }
   return result.status === null
-    ? 'docker process terminated without an exit status'
-    : `docker exited with status ${result.status}`
+    ? `${command} process terminated without an exit status`
+    : `${command} exited with status ${result.status}`
 }
+
+const dockerFailureDetail = (result: CommandResult): string => commandFailureDetail('docker', result)
 
 const succeeded = (result: CommandResult): boolean => result.error === null && result.status === 0
 
@@ -1683,7 +1935,7 @@ export async function discardContainer(
 }
 
 export interface CleanupDeps {
-  stopProcess?: (recorded: RecordedProcess) => Promise<void>
+  stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
   removeContainer?: (containerId: string, daemon: DockerDaemon | undefined) => ContainerRemoveResult
   docker?: DockerCommandRunner
   evidenceRoot?: string
@@ -1766,16 +2018,33 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
       addProcess(emulator.bridge)
     }
   }
+  const confirmedStopped: RecordedProcess[] = []
+  const confirmedGoneBridges: RecordedProcess[] = []
+  let ledgerBridgeUnresolved = false
   for (const recorded of processes) {
-    await stop(recorded)
+    const outcome = await stop(recorded)
+    if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+      errors.push(`${recorded.name} (PID ${recorded.pid}): ${outcome.detail}; keeping ${paths.runDir}`)
+      if (recorded.name === 'ledger-bridge') {
+        ledgerBridgeUnresolved = true
+      }
+    } else {
+      confirmedStopped.push(recorded)
+      if (recorded.name === 'ledger-bridge') {
+        confirmedGoneBridges.push(recorded)
+      }
+    }
   }
-
   const removal = removeRunContainers(paths, tracking, {
+    select: (name) => !ledgerBridgeUnresolved || name !== 'emulator:ledger',
     remove: deps.removeContainer ?? removeContainer,
     docker: deps.docker ?? runDocker,
     log,
   })
   errors.push(...removal.errors)
+  if (processesFile.status === 'ok' && confirmedGoneBridges.length > 0) {
+    tracking.forgetLedgerBridges(confirmedGoneBridges)
+  }
 
   let keptLogsDir: string | null = null
   if (existsSync(paths.logsDir)) {
@@ -1784,7 +2053,7 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
     log(`Logs kept in ${keptLogsDir}`)
   }
 
-  const summary = { stoppedProcesses: processes, removedContainers: removal.results, keptLogsDir }
+  const summary = { stoppedProcesses: confirmedStopped, removedContainers: removal.results, keptLogsDir }
   if (errors.length > 0) {
     log(`Kept ${paths.runDir} because cleanup had errors`)
     return { ok: false, errors, ...summary, removedRunDir: false }

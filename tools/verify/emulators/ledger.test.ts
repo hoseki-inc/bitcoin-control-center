@@ -4,10 +4,10 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { Ok } from '@hoseki/packages/result'
+import { Err, Ok } from '@hoseki/packages/result'
 import { describe, it } from 'vitest'
 import { EMULATOR_PRIMARY } from '../emulator-seeds'
-import { ChildEnv, type CommandResult, runCommandResult, startGroup } from '../process'
+import { ChildEnv, type CommandResult, runAsync, runCommandResult, startGroup } from '../process'
 import {
   type DockerCommandRunner,
   type DockerDaemon,
@@ -15,13 +15,19 @@ import {
   HELPER,
   type LedgerModel,
   REPO_ROOT,
+  type RecordedProcess,
   type RunPaths,
   type RunState,
   boundPort,
+  bridgeRecordFile,
   processStartTime,
   readContainers,
   readIntentsFile,
+  readProcesses,
   readRunState,
+  recordProcess,
+  runPaths,
+  stopProcess,
   writeJson,
 } from '../run'
 import {
@@ -29,24 +35,29 @@ import {
   LEDGER_APP_BUILDER_IMAGE,
   PINNED_ELF_SHA256,
   SPECULOS_IMAGE,
+  launchBridge,
   startLedgerEmulator,
+  startLedgerEmulatorChecked,
 } from './ledger'
 import {
   type Decision,
+  type DeviceAction,
   type LedgerButton,
   type NanoButton,
   type ScreenElement,
+  type ScreenKind,
   type SpeculosApi,
   classifyScreen,
   drivePrompt,
   nextAction,
   pressOnce,
+  purposeOf,
 } from './ledger-driver'
 import { ELF_CACHE_KEY, dockerArch, elfCachePaths, ensureLedgerElf, sha256Hex } from './ledger-elf'
 
 const DAEMON: DockerDaemon = { daemonId: 'daemon-a', endpoint: 'unix:///fake/a.sock' }
 
-function tempPaths(root: string, runId = 'ledger-test'): RunPaths {
+function tempPaths(root: string, runId = `ledger-test-${Math.random().toString(36).slice(2, 10)}`): RunPaths {
   const runDir = join(root, runId)
   const dataDir = join(runDir, 'data')
   return {
@@ -84,15 +95,59 @@ function runState(runId: string): RunState {
   }
 }
 
+class TeardownPreservedError extends Error {
+  public constructor(message: string) {
+    super(message)
+    this.name = 'TeardownPreservedError'
+  }
+}
+
+async function teardownVerifiedBridgeDaemons(
+  children: ReadonlyArray<{ pid: number; startedAt: string | null }>,
+  realRunDir: string,
+  privateRoot?: string,
+  stopper: typeof stopProcess = stopProcess,
+): Promise<void> {
+  const kept = privateRoot === undefined ? realRunDir : `${realRunDir} and ${privateRoot}`
+  const failures: string[] = []
+  for (const child of children) {
+    if (child.startedAt === null) {
+      failures.push(
+        `could not establish start-time identity for ledger-bridge PID ${child.pid}; refusing to signal and keeping ${kept}`,
+      )
+      continue
+    }
+    const outcome = await stopper({ name: 'ledger-bridge', pid: child.pid, startedAt: child.startedAt })
+    if (outcome.state !== 'stopped' && outcome.state !== 'not-running') {
+      failures.push(
+        `ledger-bridge PID ${child.pid} stop was not confirmed (${outcome.state}: ${outcome.detail}); keeping ${kept}`,
+      )
+    }
+  }
+  if (failures.length > 0) {
+    throw new TeardownPreservedError(`Rollback test teardown failed:\n${failures.join('\n')}`)
+  }
+  rmSync(realRunDir, { recursive: true, force: true })
+  assert.equal(existsSync(realRunDir), false)
+}
+
 async function withRun(fn: (paths: RunPaths, root: string) => Promise<void>): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'verify-ledger-'))
+  let preserveRoot = false
   try {
     const paths = tempPaths(root)
     mkdirSync(paths.runDir, { recursive: true })
     writeJson(paths.stateFile, runState(paths.runId))
     await fn(paths, root)
+  } catch (error) {
+    if (error instanceof TeardownPreservedError) {
+      preserveRoot = true
+    }
+    throw error
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    if (!preserveRoot) {
+      rmSync(root, { recursive: true, force: true })
+    }
   }
 }
 
@@ -458,8 +513,15 @@ class FakeLedger implements SpeculosApi {
       this.glitchLeft -= 1
       return this.glitch.screen
     }
-    if (this.model === 'nanosp' && this.outcome !== null && this.prompt === null && ++this.resultReads > 2) {
-      this.screenNow = NANO_IDLE
+    if (this.outcome !== null && this.prompt === null) {
+      this.resultReads += 1
+      if (this.followUp !== null && this.resultReads > 1) {
+        const next = this.followUp
+        this.followUp = null
+        this.begin(next)
+      } else if (this.model === 'nanosp' && this.resultReads > 2) {
+        this.screenNow = NANO_IDLE
+      }
     }
     return this.screenNow
   }
@@ -531,10 +593,6 @@ class FakeLedger implements SpeculosApi {
     const text =
       prompt === 'pubkey' ? ['Public key', outcome] : [outcome === 'approved' ? 'Message signed' : 'Message rejected']
     this.screenNow = text.map((t, i) => at(t, 99, 304 + 40 * i, 281, 44))
-    if (this.followUp !== null) {
-      this.begin(this.followUp)
-      this.followUp = null
-    }
   }
 
   private render(): void {
@@ -579,15 +637,38 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
     }
   }
 
+  it('classifies attempt purpose across model, screen kind, and action', () => {
+    const btn = (button: NanoButton): DeviceAction => ({ type: 'button', button })
+    const tap = (label: string): DeviceAction => ({ type: 'tap', x: 1, y: 1, delay: 0.1, label })
+    const purposeCases: Array<[LedgerModel, ScreenKind, DeviceAction, 'navigate' | 'decide' | 'dismiss']> = [
+      ['nanosp', 'review', btn('right'), 'navigate'],
+      ['nanosp', 'review', btn('left'), 'navigate'],
+      ['nanosp', 'review', btn('both'), 'navigate'],
+      ['nanosp', 'approve', btn('right'), 'navigate'],
+      ['nanosp', 'approve', btn('both'), 'decide'],
+      ['nanosp', 'reject', btn('both'), 'decide'],
+      ['nanosp', 'result', btn('both'), 'navigate'],
+      ['flex', 'review', tap('next'), 'navigate'],
+      ['flex', 'review', tap('Reject'), 'navigate'],
+      ['flex', 'approve', tap('Reject'), 'navigate'],
+      ['flex', 'approve', tap('Approve'), 'decide'],
+      ['flex', 'approve', tap('Hold to sign'), 'decide'],
+      ['flex', 'confirm-reject', tap('Yes, reject'), 'decide'],
+      ['flex', 'result', tap('dismiss'), 'dismiss'],
+    ]
+    for (const [model, kind, action, expected] of purposeCases) {
+      assert.equal(purposeOf(model, kind, action), expected, `${model} ${kind} ${JSON.stringify(action)}`)
+    }
+  })
+
   it.each(cases)('drives a %s %s prompt to %s and back to idle', async (model, prompt, decision) => {
     const device = new FakeLedger(model)
     device.begin(prompt)
     const result = await drivePrompt(device, model, decision, FAST)
-    assert.equal(result.ok, true, result.ok ? '' : result.reason)
+    assert.equal(result.kind, 'decided')
     assert.equal(device.outcome, decision === 'approve' ? 'approved' : 'rejected')
     assert.equal(classifyScreen(model, await device.screen()).kind, 'idle')
     if (model === 'flex') {
-      // The result screen is dismissed with a tap on the middle of the screen.
       assert.equal(device.log.at(-1), 'finger 240,300 0.1')
     }
   })
@@ -595,7 +676,7 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
   it('taps the exact Flex Approve button, not the "Approve public key" title, and holds Hold to sign for 2.5 s', async () => {
     const pubkey = new FakeLedger('flex')
     pubkey.begin('pubkey')
-    assert.equal((await drivePrompt(pubkey, 'flex', 'approve', FAST)).ok, true)
+    assert.equal((await drivePrompt(pubkey, 'flex', 'approve', FAST)).kind, 'decided')
     assert.deepEqual(pubkey.log, [
       'finger 415,550 0.1',
       'finger 415,550 0.1',
@@ -605,7 +686,7 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
 
     const message = new FakeLedger('flex')
     message.begin('message')
-    assert.equal((await drivePrompt(message, 'flex', 'approve', FAST)).ok, true)
+    assert.equal((await drivePrompt(message, 'flex', 'approve', FAST)).kind, 'decided')
     assert.deepEqual(message.log, [
       'finger 415,550 0.1',
       'finger 415,550 0.1',
@@ -615,14 +696,14 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
 
     const rejected = new FakeLedger('flex')
     rejected.begin('message')
-    assert.equal((await drivePrompt(rejected, 'flex', 'reject', FAST)).ok, true)
+    assert.equal((await drivePrompt(rejected, 'flex', 'reject', FAST)).kind, 'decided')
     assert.deepEqual(rejected.log, ['finger 96,552 0.1', 'finger 375,460 0.1', 'finger 240,300 0.1'])
   })
 
   it('pages a Nano S Plus with right and confirms with both, past Sign message to Reject message to reject', async () => {
     const device = new FakeLedger('nanosp')
     device.begin('message')
-    assert.equal((await drivePrompt(device, 'nanosp', 'reject', FAST)).ok, true)
+    assert.equal((await drivePrompt(device, 'nanosp', 'reject', FAST)).kind, 'decided')
     assert.deepEqual(device.log, [...Array<string>(6).fill('button right'), 'button both'])
   })
 
@@ -630,9 +711,9 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
     const device = new FakeLedger('flex')
     device.show([at('Bitcoin is not ready', 10, 10, 100, 40)])
     const result = await drivePrompt(device, 'flex', 'approve', FAST)
-    assert.ok(!result.ok)
-    assert.match(result.reason, /screen the driver doesn't handle/)
-    assert.deepEqual(result.screenshot, Buffer.from('png'))
+    assert.equal(result.kind, 'not-acted')
+    assert.match(result.detail, /screen the driver doesn't handle/)
+    assert.equal(result.screenshot, Buffer.from('png').toString('base64'))
     assert.deepEqual(device.log, [])
   })
 
@@ -640,23 +721,26 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
     for (const model of ['flex', 'nanosp'] as const) {
       const device = new FakeLedger(model)
       const result = await drivePrompt(device, model, 'reject', QUICK)
-      assert.match(result.ok ? '' : result.reason, /no prompt appeared/)
+      assert.equal(result.kind, 'not-acted')
+      assert.match(result.detail, /no prompt appeared/)
       assert.deepEqual(device.log, [])
-      // A prompt that arrives afterwards is left alone.
       device.begin('message')
       assert.equal(classifyScreen(model, await device.screen()).kind, 'review')
       const single = await pressOnce(new FakeLedger(model), model, model === 'flex' ? 'next' : 'right', QUICK)
-      assert.match(single.ok ? '' : single.reason, /no prompt appeared/)
+      assert.equal(single.kind, 'not-acted')
+      assert.match(single.detail, /no prompt appeared/)
     }
   })
 
-  it('dismisses a leftover Flex result without counting it, and still fails when no prompt follows', async () => {
+  it('dismisses a leftover Flex result as one input and reports uncertain when no prompt follows', async () => {
     const device = new FakeLedger('flex')
     device.show([at('Message signed', 99, 324, 281, 44)])
     device.outcome = 'approved'
     const result = await drivePrompt(device, 'flex', 'approve', FAST)
-    assert.ok(!result.ok)
-    assert.match(result.reason, /no prompt appeared/)
+    assert.equal(result.kind, 'uncertain')
+    assert.equal(result.tapsSent, 1)
+    assert.deepEqual(result.last, { purpose: 'dismiss', ack: 'acked' })
+    assert.match(result.detail, /no prompt appeared/)
     assert.deepEqual(device.log, ['finger 240,300 0.1'])
   })
 
@@ -666,40 +750,40 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
       device.begin('pubkey')
       device.followUp = 'message'
       const result = await drivePrompt(device, model, 'approve', FAST)
-      assert.ok(result.ok)
+      assert.equal(result.kind, 'decided')
       assert.match(result.trace.at(-1) ?? '', /next prompt left alone: \["Review message"/)
       assert.equal(classifyScreen(model, await device.screen()).kind, 'review')
     }
   })
 
-  it('fails closed with one screenshot when an unknown screen follows the decision, on both models', async () => {
+  it('reports uncertain with one screenshot when only an unknown screen follows the deciding tap, on both models', async () => {
     for (const model of ['flex', 'nanosp'] as const) {
       const device = new FakeLedger(model)
       device.begin('message')
       device.glitch = { screen: [at('Unexpected device error', 10, 10, 100, 14)], reads: Number.POSITIVE_INFINITY }
       const result = await drivePrompt(device, model, 'approve', QUICK)
-      assert.ok(!result.ok, model)
-      assert.match(result.reason, /screen the driver doesn't handle after the decision: \["Unexpected device error"\]/)
-      assert.deepEqual(result.screenshot, Buffer.from('png'))
+      assert.equal(result.kind, 'uncertain', model)
+      assert.deepEqual(result.last, { purpose: 'decide', ack: 'acked' })
+      assert.match(result.detail, /decision not confirmed/)
+      assert.equal(result.screenshot, Buffer.from('png').toString('base64'))
       assert.equal(device.shots, 1)
     }
   })
 
-  it('fails with one screenshot when a Nano still shows its reject menu after the deciding press', async () => {
+  it('reports uncertain with one screenshot when a Nano still shows its reject menu after the deciding press', async () => {
     const device = new FakeLedger('nanosp')
     device.begin('message')
     device.glitch = { screen: [at('Reject message', 19, 34, 90, 14)], reads: Number.POSITIVE_INFINITY }
     const result = await drivePrompt(device, 'nanosp', 'approve', QUICK)
-    assert.ok(!result.ok)
-    assert.match(result.reason, /the nanosp still shows its reject menu after the decision: \["Reject message"\]/)
+    assert.equal(result.kind, 'uncertain')
+    assert.match(result.detail, /decision not confirmed/)
     assert.equal(device.shots, 1)
-    // Rejecting on purpose still passes through that same menu and finishes.
     const rejecting = new FakeLedger('nanosp')
     rejecting.begin('message')
     const rejected = await drivePrompt(rejecting, 'nanosp', 'reject', FAST)
-    assert.ok(rejected.ok)
+    assert.equal(rejected.kind, 'decided')
     assert.equal(rejecting.outcome, 'rejected')
-    assert.equal(rejected.ended.kind, 'idle')
+    assert.equal(rejected.ended?.kind, 'idle')
   })
 
   it('waits out a blank Flex frame after Approve, then still dismisses the result back to idle', async () => {
@@ -707,28 +791,28 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
     device.begin('pubkey')
     device.glitch = { screen: [], reads: 3 }
     const result = await drivePrompt(device, 'flex', 'approve', FAST)
-    assert.ok(result.ok)
-    assert.equal(result.ended.kind, 'idle')
+    assert.equal(result.kind, 'decided')
+    assert.equal(result.ended?.kind, 'idle')
     assert.equal(device.log.at(-1), 'finger 240,300 0.1')
     assert.equal(device.shots, 0)
   })
 
-  it('fails a single press that lands on an unknown screen, saving it', async () => {
+  it('reports uncertain on a single press that lands on an unknown screen, saving it', async () => {
     const device = new FakeLedger('flex')
     device.begin('pubkey')
-    assert.ok((await pressOnce(device, 'flex', 'next', FAST)).ok)
-    assert.ok((await pressOnce(device, 'flex', 'next', FAST)).ok)
+    assert.equal((await pressOnce(device, 'flex', 'next', FAST)).kind, 'stepped')
+    assert.equal((await pressOnce(device, 'flex', 'next', FAST)).kind, 'stepped')
     device.glitch = { screen: [at('Unexpected device error', 10, 10, 100, 14)], reads: Number.POSITIVE_INFINITY }
     const result = await pressOnce(device, 'flex', 'approve', QUICK)
-    assert.ok(!result.ok)
-    assert.match(result.reason, /after tap Approve at \(390, 436\) the flex shows a screen the driver doesn't handle/)
+    assert.equal(result.kind, 'uncertain')
+    assert.deepEqual(result.last, { purpose: 'decide', ack: 'acked' })
     assert.equal(device.shots, 1)
   })
 
   it('presses one button at a time and refuses a button the model lacks or the screen does not take', async () => {
     const nano = new FakeLedger('nanosp')
     nano.begin('pubkey')
-    assert.equal((await pressOnce(nano, 'nanosp', 'right', FAST)).ok, true)
+    assert.equal((await pressOnce(nano, 'nanosp', 'right', FAST)).kind, 'stepped')
     assert.deepEqual(
       (await nano.screen()).map((e) => e.text),
       ['Path', "48'/0'/0'/2'"],
@@ -738,14 +822,16 @@ describe('Ledger screen driver', { timeout: 15_000 }, () => {
     flex.begin('pubkey')
     const wrongModel: LedgerButton = 'both'
     const refused = await pressOnce(flex, 'flex', wrongModel, FAST)
-    assert.match(refused.ok ? '' : refused.reason, /the flex takes --button next\|approve\|dismiss/)
+    assert.equal(refused.kind, 'not-acted')
+    assert.match(refused.detail, /the flex takes --button next\|approve\|dismiss/)
     const early = await pressOnce(flex, 'flex', 'approve', FAST)
-    assert.match(early.ok ? '' : early.reason, /--button approve doesn't fit the review screen/)
-    assert.equal((await pressOnce(flex, 'flex', 'next', FAST)).ok, true)
-    assert.equal((await pressOnce(flex, 'flex', 'next', FAST)).ok, true)
-    assert.equal((await pressOnce(flex, 'flex', 'approve', FAST)).ok, true)
+    assert.equal(early.kind, 'not-acted')
+    assert.match(early.detail, /--button approve doesn't fit the review screen/)
+    assert.equal((await pressOnce(flex, 'flex', 'next', FAST)).kind, 'stepped')
+    assert.equal((await pressOnce(flex, 'flex', 'next', FAST)).kind, 'stepped')
+    assert.equal((await pressOnce(flex, 'flex', 'approve', FAST)).kind, 'decided')
     assert.equal(flex.outcome, 'approved')
-    assert.equal((await pressOnce(flex, 'flex', 'dismiss', FAST)).ok, true)
+    assert.equal((await pressOnce(flex, 'flex', 'dismiss', FAST)).kind, 'stepped')
     assert.equal(classifyScreen('flex', await flex.screen()).kind, 'idle')
   })
 })
@@ -771,10 +857,10 @@ describe('startLedgerEmulator', { timeout: 15_000 }, () => {
       assert.deepEqual(commands(docker), ['info', 'create', 'cp', 'start', 'port'])
       const create = docker.calls[1] ?? []
       assert.equal(create[1], '--cidfile')
-      assert.match(create[2] ?? '', /\/cids\/bcc-verify-ledger-test-ledger-[0-9a-f]{8}\.cid$/)
+      assert.match(create[2] ?? '', new RegExp(`/cids/bcc-verify-${paths.runId}-ledger-[0-9a-f]{8}\\.cid$`))
       assert.deepEqual(create.slice(3, 5), [
         '--name',
-        /bcc-verify-ledger-test-ledger-[0-9a-f]{8}/.exec(create[4] ?? '')?.[0],
+        new RegExp(`bcc-verify-${paths.runId}-ledger-[0-9a-f]{8}`).exec(create[4] ?? '')?.[0],
       ])
       assert.deepEqual(create.slice(5), [
         '--platform',
@@ -901,6 +987,7 @@ async function withCliRun(
     paths: RunPaths
     root: string
     cli: (args: string[]) => CommandResult
+    cliAsync: (args: string[]) => Promise<CommandResult>
     dockerCalls: () => string[]
   }) => Promise<void>,
 ): Promise<void> {
@@ -927,9 +1014,17 @@ async function withCliRun(
     })
     const cli = (args: string[]): CommandResult =>
       runCommandResult(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], { cwd: REPO_ROOT, env })
+    const cliAsync = async (args: string[]): Promise<CommandResult> => {
+      const result = await runAsync(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], {
+        cwd: REPO_ROOT,
+        env,
+        timeoutMs: 30_000,
+      })
+      return { status: result.code, stdout: result.stdout, stderr: result.stderr, error: null }
+    }
     const dockerCalls = (): string[] =>
       existsSync(calls) ? readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []
-    await fn({ paths, root, cli, dockerCalls })
+    await fn({ paths, root, cli, cliAsync, dockerCalls })
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1130,28 +1225,28 @@ describe('Ledger driver failures', { timeout: 15_000 }, () => {
     })
   })
 
-  it('fails a press whose landing contradicts the button, on both models, and passes one that fits', async () => {
+  it('reports uncertain on a press whose landing contradicts the button, on both models, and passes one that fits', async () => {
     const nano = new FakeLedger('nanosp')
     nano.begin('pubkey')
     const back = await pressOnce(landsOn(nano, NANO_IDLE), 'nanosp', 'left', QUICK)
-    assert.ok(!back.ok)
-    assert.match(back.reason, /the nanosp shows a idle screen, which --button left can't lead to/)
+    assert.equal(back.kind, 'uncertain')
+    assert.match(back.detail, /the nanosp shows a idle screen, which --button left can't lead to/)
     assert.equal(nano.shots, 1)
 
     const flex = new FakeLedger('flex')
     flex.begin('pubkey')
     const next = await pressOnce(landsOn(flex, FLEX_IDLE), 'flex', 'next', QUICK)
-    assert.ok(!next.ok)
-    assert.match(next.reason, /the flex shows a idle screen, which --button next can't lead to/)
+    assert.equal(next.kind, 'uncertain')
+    assert.match(next.detail, /the flex shows a idle screen, which --button next can't lead to/)
 
     const fits = new FakeLedger('flex')
     fits.begin('pubkey')
     const fine = await pressOnce(landsOn(fits, FLEX_PAGES.pubkey[1] ?? []), 'flex', 'next', QUICK)
-    assert.ok(fine.ok)
+    assert.equal(fine.kind, 'stepped')
     assert.equal(fine.ended.kind, 'review')
   })
 
-  it('turns a screen read that throws into a failed drive, for drivePrompt and pressOnce', async () => {
+  it('turns a screen read that throws into not-acted, for drivePrompt and pressOnce', async () => {
     const broken: SpeculosApi = {
       screen: async () => Promise.reject(new Error('fetch failed')),
       screenshot: async () => Promise.reject(new Error('fetch failed')),
@@ -1161,15 +1256,143 @@ describe('Ledger driver failures', { timeout: 15_000 }, () => {
     for (const model of ['flex', 'nanosp'] as const) {
       const driven = await drivePrompt(broken, model, 'approve', QUICK)
       assert.deepEqual(driven, {
-        ok: false,
+        kind: 'not-acted',
         trace: [],
-        reason: `could not read the ${model} screen: fetch failed`,
+        detail: `could not read the ${model} screen: fetch failed`,
         screenshot: null,
       })
       const pressed = await pressOnce(broken, model, model === 'flex' ? 'next' : 'right', QUICK)
-      assert.match(pressed.ok ? '' : pressed.reason, new RegExp(`could not read the ${model} screen: fetch failed`))
+      assert.equal(pressed.kind, 'not-acted')
+      assert.match(pressed.detail, new RegExp(`could not read the ${model} screen: fetch failed`))
     }
   })
+
+  it('preserves decided exit 0 after direct proof followed by unknown screen, exits 3 on ack with only disallowed landing, and keeps exit 1 on wrong screen', async () => {
+    const startFakeSpeculos = async (
+      screens: () => ScreenElement[],
+      onPress: () => void,
+    ): Promise<{ port: number; close: () => Promise<void> }> => {
+      const server = createServer((req, res) => {
+        if (req.url?.startsWith('/events') === true) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ events: screens() }))
+          return
+        }
+        if (req.url === '/screenshot') {
+          res.writeHead(200, { 'content-type': 'image/png' })
+          res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+          return
+        }
+        if (req.method === 'POST') {
+          req.resume()
+          req.on('end', () => {
+            onPress()
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{}')
+          })
+          return
+        }
+        res.writeHead(404).end()
+      })
+      await new Promise<void>((done) => {
+        server.listen(0, '127.0.0.1', done)
+      })
+      return {
+        port: boundPort(server.address()),
+        close: async () =>
+          new Promise<void>((done) => {
+            server.close(() => {
+              done()
+            })
+          }),
+      }
+    }
+
+    const setupDirect = (paths: RunPaths, model: LedgerModel, apiPort: number): void => {
+      const containerId = 'a'.repeat(64)
+      writeJson(paths.containersFile, [
+        { name: 'emulator:ledger', containerId, image: SPECULOS_IMAGE, startedAt: 't', daemon: DAEMON },
+      ])
+      writeJson(paths.stateFile, {
+        ...runState(paths.runId),
+        emulators: [
+          {
+            device: 'ledger',
+            model,
+            seed: 'primary',
+            containerId,
+            daemon: DAEMON,
+            apiPort,
+            healthUrl: `http://127.0.0.1:${apiPort}/events?currentscreenonly=true`,
+          },
+        ],
+      })
+    }
+
+    await withCliRun(async ({ paths, cliAsync }) => {
+      let step = 0
+      let presses = 0
+      const spec = await startFakeSpeculos(
+        () => {
+          if (presses === 0) {
+            return [at('Sign message', 0, 0, 100, 14)]
+          }
+          step += 1
+          return step === 1 ? [at('Message signed', 0, 0, 100, 14)] : [at('Unexpected after proof', 0, 0, 100, 14)]
+        },
+        () => {
+          presses += 1
+        },
+      )
+      try {
+        setupDirect(paths, 'nanosp', spec.port)
+        const res = await cliAsync(['emulator', 'press', '--device', 'ledger'])
+        assert.equal(res.status, 0, said(res))
+        assert.equal(presses, 1)
+        assert.match(said(res), /approved the prompt.*remained on unknown/)
+      } finally {
+        await spec.close()
+      }
+    })
+
+    await withCliRun(async ({ paths, cliAsync }) => {
+      let presses = 0
+      const spec = await startFakeSpeculos(
+        () => (presses === 0 ? [at('Sign message', 0, 0, 100, 14)] : [at('Unexpected only frame', 0, 0, 100, 14)]),
+        () => {
+          presses += 1
+        },
+      )
+      try {
+        setupDirect(paths, 'nanosp', spec.port)
+        const res = await cliAsync(['emulator', 'press', '--device', 'ledger', '--button', 'both'])
+        assert.equal(res.status, 3, said(res))
+        assert.equal(presses, 1)
+        assert.match(said(res), /1 step\(s\) sent; last input acknowledged.*Screen saved to .*\.png/)
+      } finally {
+        await spec.close()
+      }
+    })
+
+    await withCliRun(async ({ paths, cliAsync }) => {
+      let presses = 0
+      const spec = await startFakeSpeculos(
+        () => [at('Review message', 0, 0, 100, 20), at('Reject', 10, 500, 100, 40)],
+        () => {
+          presses += 1
+        },
+      )
+      try {
+        setupDirect(paths, 'flex', spec.port)
+        const res = await cliAsync(['emulator', 'press', '--device', 'ledger', '--button', 'approve'])
+        assert.equal(res.status, 1, said(res))
+        assert.equal(presses, 0)
+        assert.match(said(res), /--button approve doesn't fit the review screen.*Screen saved to .*\.png/)
+      } finally {
+        await spec.close()
+      }
+    })
+  }, 90_000)
 
   it('makes press, reject and screenshot exit 1 with a clear message when Speculos is gone, leaving no folder', async () => {
     await withCliRun(async ({ paths, cli }) => {
@@ -1277,7 +1500,7 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
   })
 
   it('never sends the bridge token to a control port the bridge does not hold, from doctor or press', async () => {
-    await withCliRun(async ({ paths, cli }) => {
+    await withCliRun(async ({ paths, cliAsync }) => {
       // A listener on the recorded control port that is not in the bridge's process group.
       const seen: Array<string | undefined> = []
       const impostor = createServer((req, res) => {
@@ -1292,17 +1515,136 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
         // The bridge recorded as this test worker. The impostor listens in this same worker, but the worker is not its
         // process group's leader, so the port's owner check fails and no token may be sent.
         bridgedRun(paths, { pid: process.pid, startedAt: processStartTime(process.pid) ?? '', port, controlPort: port })
-        const doctor = cli(['doctor'])
+        const doctor = await cliAsync(['doctor'])
         assert.match(said(doctor), new RegExp(`bridge control port ${port} is not the bridge's`))
-        const press = cli(['emulator', 'press', '--device', 'ledger'])
+        const press = await cliAsync(['emulator', 'press', '--device', 'ledger'])
         assert.equal(press.status, 1)
         assert.match(said(press), new RegExp(`control port ${port} is not held by the bridge`))
+        const fault = await cliAsync(['emulator', 'fault', '--device', 'ledger', '--mode', 'locked'])
+        assert.equal(fault.status, 1)
+        assert.match(said(fault), new RegExp(`control port ${port} is not held by the bridge`))
+        const disconnect = await cliAsync(['emulator', 'disconnect', '--device', 'ledger'])
+        assert.equal(disconnect.status, 1)
+        assert.match(said(disconnect), new RegExp(`control port ${port} is not held by the bridge`))
         assert.deepEqual(
           seen.filter((auth) => auth !== undefined),
           [],
         )
       } finally {
         impostor.close()
+      }
+    })
+  })
+
+  it('decodes typed 409 as exit 1, maps legacy plain-text 409 and malformed/lost control replies to exit 3, and preserves primary exit when screenshot write fails', async () => {
+    await withCliRun(async ({ paths, cliAsync }) => {
+      const portFile = join(paths.runDir, 'fake-control-port.txt')
+      const modeFile = join(paths.runDir, 'fake-control-mode.txt')
+      const script = [
+        "const http = require('node:http');",
+        "const fs = require('node:fs');",
+        `const portFile = ${JSON.stringify(portFile)};`,
+        `const modeFile = ${JSON.stringify(modeFile)};`,
+        'const png = Buffer.from([0x89,0x50,0x4e,0x47]).toString("base64");',
+        'const server = http.createServer((req, res) => {',
+        '  req.resume();',
+        '  req.on("end", () => {',
+        '    const mode = fs.readFileSync(modeFile, "utf8").trim();',
+        '    if (mode === "drop") { res.socket.destroy(); return; }',
+        '    if (mode === "postHeaderDrop") { res.writeHead(200, {"content-type":"application/json","transfer-encoding":"chunked"}); res.write("{\\"kind\\":"); setTimeout(() => res.socket.destroy(), 10); return; }',
+        '    if (mode === "json409") {',
+        '      res.writeHead(409, {"content-type":"application/json"});',
+        '      res.end(JSON.stringify({ kind:"not-acted", detail:"no prompt appeared", trace:[], screenshot: png }));',
+        '      return;',
+        '    }',
+        '    if (mode === "badBase64_409") {',
+        '      res.writeHead(409, {"content-type":"application/json"});',
+        '      res.end(JSON.stringify({ kind:"not-acted", detail:"device busy", trace:[], screenshot: "%%%" }));',
+        '      return;',
+        '    }',
+        '    if (mode === "truncated409") {',
+        '      res.writeHead(409, {"content-type":"application/json"});',
+        '      res.end("{\\"kind\\":\\"not-acted");',
+        '      return;',
+        '    }',
+        '    if (mode === "plain409") {',
+        '      res.writeHead(409, {"content-type":"text/plain"});',
+        '      res.end("the prompt is no longer owned by its page");',
+        '      return;',
+        '    }',
+        '    if (mode === "wrong409") {',
+        '      res.writeHead(409, {"content-type":"application/json"});',
+        '      res.end(JSON.stringify({ kind:"decided", evidence:{ kind:"apdu", sw:0x9000 }, ended:null, trace:[] }));',
+        '      return;',
+        '    }',
+        '    if (mode === "truncated200") {',
+        '      res.writeHead(200, {"content-type":"application/json"});',
+        '      res.end("{\\"kind\\":\\"decided");',
+        '      return;',
+        '    }',
+        '    if (mode === "uncertain200") {',
+        '      res.writeHead(200, {"content-type":"application/json"});',
+        '      res.end(JSON.stringify({ kind:"uncertain", tapsSent:1, last:{ purpose:"navigate", ack:"acked" }, lastScreen:null, detail:"unchanged frame", trace:[], screenshot: png }));',
+        '      return;',
+        '    }',
+        '    res.writeHead(500).end("boom");',
+        '  });',
+        '});',
+        'server.listen(0, "127.0.0.1", () => { fs.writeFileSync(portFile, String(server.address().port)); });',
+      ].join('\n')
+      writeFileSync(modeFile, 'json409')
+      const devNull = openSync('/dev/null', 'w')
+      const child = startGroup(process.execPath, ['-e', script], { cwd: REPO_ROOT, env: ChildEnv.with(), log: devNull })
+      closeSync(devNull)
+      const pid = child.pid ?? 0
+      assert.ok(pid > 0)
+      const startedAt = processStartTime(pid) ?? ''
+      assert.notEqual(startedAt, '')
+      try {
+        const deadline = Date.now() + 5_000
+        while (!existsSync(portFile) && Date.now() < deadline) {
+          await new Promise<void>((done) => {
+            setTimeout(done, 20)
+          })
+        }
+        const port = Number(readFileSync(portFile, 'utf8').trim())
+        assert.ok(port > 0)
+        bridgedRun(paths, { pid, startedAt, port, controlPort: port })
+
+        writeFileSync(modeFile, 'json409')
+        const j409 = await cliAsync(['emulator', 'press', '--device', 'ledger'])
+        assert.equal(j409.status, 1, said(j409))
+        assert.match(said(j409), /no prompt appeared.*Screen saved to .*\.png/)
+
+        for (const badMode of [
+          'plain409',
+          'wrong409',
+          'badBase64_409',
+          'truncated409',
+          'truncated200',
+          'drop',
+          'postHeaderDrop',
+        ]) {
+          writeFileSync(modeFile, badMode)
+          const bad = await cliAsync(['emulator', 'press', '--device', 'ledger'])
+          assert.equal(bad.status, 3, `${badMode}: ${said(bad)}`)
+          assert.doesNotMatch(said(bad), /step\(s\) sent/, badMode)
+          assert.doesNotMatch(said(bad), /approved the prompt/, badMode)
+          assert.doesNotMatch(said(bad), /Screen saved to/, badMode)
+        }
+
+        rmSync(paths.logsDir, { recursive: true, force: true })
+        writeFileSync(paths.logsDir, 'not-a-directory')
+        writeFileSync(modeFile, 'uncertain200')
+        const shotFail3 = await cliAsync(['emulator', 'press', '--device', 'ledger'])
+        assert.equal(shotFail3.status, 3, said(shotFail3))
+        assert.match(said(shotFail3), /Warning: could not save diagnostic screenshot/)
+        writeFileSync(modeFile, 'json409')
+        const shotFail1 = await cliAsync(['emulator', 'press', '--device', 'ledger'])
+        assert.equal(shotFail1.status, 1, said(shotFail1))
+        assert.match(said(shotFail1), /Warning: could not save diagnostic screenshot/)
+      } finally {
+        await stopProcess({ name: 'fake-control', pid, startedAt })
       }
     })
   })
@@ -1349,6 +1691,322 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
       assert.equal(docker.live.size, 0)
       assert.deepEqual(readContainers(paths), [])
       assert.equal(existsSync(join(paths.runDir, 'emulator-starting.json')), false)
+    })
+  })
+
+  it('keeps ledger-bridge.json and the container when rollback cannot confirm the bridge stopped, and prunes when it can', async () => {
+    await withRun(async (paths) => {
+      const docker = fakeDocker(Buffer.alloc(0))
+      const bridgeState = {
+        name: 'ledger-bridge',
+        pid: 424_242,
+        startedAt: 't-bridge',
+        port: 18080,
+        url: 'http://127.0.0.1:18080',
+        controlPort: 18081,
+        mode: 'manual' as const,
+      }
+      const result = await startLedgerEmulator(
+        paths,
+        {
+          model: 'flex',
+          seed: 'primary',
+          arch: 'arm64',
+          elfPath: '/cache/app.elf',
+          daemon: DAEMON,
+          bridge: { mode: 'manual', target: 'http://127.0.0.1:9' },
+          launchBridge: async () => {
+            await recordProcess(paths, {
+              name: 'ledger-bridge',
+              pid: bridgeState.pid,
+              startedAt: bridgeState.startedAt,
+            })
+            writeJson(bridgeRecordFile(paths), {
+              pid: bridgeState.pid,
+              drivePort: bridgeState.port,
+              controlPort: bridgeState.controlPort,
+              token: 'c'.repeat(64),
+            })
+            rmSync(paths.stateFile, { force: true })
+            return Ok(bridgeState)
+          },
+          stopBridge: async () => ({ state: 'unknown', detail: 'ps failed in test' }),
+        },
+        docker.runner,
+        () => new FakeLedger('flex'),
+      )
+      assert.match(result.unwrapErr() ?? '', /ps failed in test.*ledger-bridge\.json and container .* are kept/)
+      assert.equal(existsSync(bridgeRecordFile(paths)), true)
+      assert.equal(docker.live.size, 1)
+      assert.equal(readContainers(paths).length, 1)
+      assert.equal(readProcesses(paths).length, 1)
+    })
+
+    await withRun(async (paths, root) => {
+      const docker = fakeDocker(Buffer.alloc(0))
+      const realRunDir = runPaths(paths.runId).runDir
+      let spawnedPid: number | null = null
+      let capturedStart: string | null = null
+      try {
+        const checked = await startLedgerEmulatorChecked(
+          paths,
+          {
+            model: 'flex',
+            seed: 'primary',
+            arch: 'arm64',
+            elfPath: '/cache/app.elf',
+            daemon: DAEMON,
+            bridge: { mode: 'manual', target: 'http://127.0.0.1:9' },
+            launchBridgeDeps: {
+              readStartTime: (pid) => {
+                spawnedPid ??= pid
+                capturedStart ??= processStartTime(pid)
+                return null
+              },
+              stopGroup: async () => Err('ps failed during rollback'),
+            },
+          },
+          docker.runner,
+          () => new FakeLedger('flex'),
+        )
+        assert.equal(checked.isErr(), true)
+        const failure = checked.unwrapErr()
+        assert.ok(failure?.bridgeKept !== undefined)
+        spawnedPid ??= failure.bridgeKept.pid
+        assert.ok(failure.bridgeKept.pid > 0)
+        assert.match(failure.bridgeKept.detail, /ps failed during rollback/)
+        assert.equal(docker.live.size, 1)
+        assert.equal(readContainers(paths).length, 1)
+      } finally {
+        if (spawnedPid !== null) {
+          await teardownVerifiedBridgeDaemons([{ pid: spawnedPid, startedAt: capturedStart }], realRunDir, root)
+        }
+      }
+    })
+
+    {
+      let savedRoot = ''
+      let savedRealDir = ''
+      let savedDiag = ''
+      await assert.rejects(
+        withRun(async (paths, root) => {
+          savedRoot = root
+          savedRealDir = join(root, 'simulated-real-run')
+          mkdirSync(savedRealDir, { recursive: true })
+          savedDiag = join(paths.runDir, 'diagnostic.txt')
+          writeFileSync(savedDiag, 'unconfirmed stop evidence')
+          await teardownVerifiedBridgeDaemons(
+            [{ pid: 424242, startedAt: '2026-01-01' }],
+            savedRealDir,
+            root,
+            async () => ({ state: 'unknown', detail: 'simulated unconfirmed stop' }),
+          )
+        }),
+        /Rollback test teardown failed:.*simulated unconfirmed stop.*keeping/s,
+      )
+      assert.equal(existsSync(savedRealDir), true)
+      assert.equal(existsSync(savedRoot), true)
+      assert.equal(existsSync(savedDiag), true)
+      rmSync(savedRoot, { recursive: true, force: true })
+    }
+
+    await withRun(async (paths, root) => {
+      const realRunDir = runPaths(paths.runId).runDir
+      const spawned = new Map<number, string | null>()
+      const spyStartTime = (pid: number): string => {
+        if (!spawned.has(pid) || spawned.get(pid) === null) {
+          spawned.set(pid, processStartTime(pid))
+        }
+        return 't-original'
+      }
+      const captureSpawned = (rec: RecordedProcess): void => {
+        if (!spawned.has(rec.pid) || spawned.get(rec.pid) === null) {
+          spawned.set(rec.pid, processStartTime(rec.pid))
+        }
+      }
+      try {
+        let groupStops = 0
+        const signals: string[] = []
+        const resReused = await launchBridge(
+          paths,
+          { mode: 'manual', target: 'http://127.0.0.1:9', model: 'flex', speculosUrl: 'http://127.0.0.1:9' },
+          spyStartTime,
+          async () => {
+            groupStops += 1
+            return Ok(undefined)
+          },
+          {
+            record: async () => Promise.reject(new Error('processes.json corrupt')),
+            stopBridge: async (rec) => {
+              captureSpawned(rec)
+              return stopProcess(rec, {
+                identify: () => ({ state: 'running', startedAt: 't-reused' }),
+                snapshot: () => ({ ok: true, rows: [{ pid: rec.pid, pgid: rec.pid, stat: 'Ss' }] }),
+                signalGroup: (pgid, sig) => {
+                  signals.push(`g:${pgid}:${sig}`)
+                },
+                signalProcess: (pid, sig) => {
+                  signals.push(`p:${pid}:${sig}`)
+                },
+                log: () => {},
+              })
+            },
+          },
+        )
+        assert.equal(resReused.isErr(), true)
+        assert.equal(groupStops, 0)
+        assert.deepEqual(signals, [])
+
+        const unknownSignals: string[] = []
+        writeJson(bridgeRecordFile(paths), { pid: 1, drivePort: 1, controlPort: 2, token: 'a'.repeat(64) })
+        const resUnknown = await launchBridge(
+          paths,
+          { mode: 'manual', target: 'http://127.0.0.1:9', model: 'flex', speculosUrl: 'http://127.0.0.1:9' },
+          spyStartTime,
+          async () => {
+            groupStops += 1
+            return Ok(undefined)
+          },
+          {
+            record: async () => Promise.reject(new Error('processes.json corrupt')),
+            stopBridge: async (rec) => {
+              captureSpawned(rec)
+              return stopProcess(rec, {
+                identify: () => ({ state: 'unknown', detail: 'ps broken' }),
+                snapshot: () => ({ ok: false, detail: 'ps broken' }),
+                signalGroup: (pgid, sig) => {
+                  unknownSignals.push(`g:${pgid}:${sig}`)
+                },
+                log: () => {},
+              })
+            },
+          },
+        )
+        assert.equal(resUnknown.isErr(), true)
+        assert.match(resUnknown.unwrapErr() ?? '', /ps broken.*ledger-bridge\.json is kept/)
+        assert.equal(groupStops, 0)
+        assert.deepEqual(unknownSignals, [])
+        assert.equal(existsSync(bridgeRecordFile(paths)), true)
+
+        const matchSignals: string[] = []
+        const resMatch = await launchBridge(
+          paths,
+          { mode: 'manual', target: 'http://127.0.0.1:9', model: 'flex', speculosUrl: 'http://127.0.0.1:9' },
+          spyStartTime,
+          async () => {
+            groupStops += 1
+            return Ok(undefined)
+          },
+          {
+            record: async () => Promise.reject(new Error('processes.json corrupt')),
+            stopBridge: async (rec) => {
+              captureSpawned(rec)
+              let step = 0
+              return stopProcess(rec, {
+                identify: () => (++step === 1 ? { state: 'running', startedAt: 't-original' } : { state: 'exited' }),
+                snapshot: () => ({
+                  ok: true,
+                  rows: step === 1 ? [{ pid: rec.pid, pgid: rec.pid, stat: 'Ss' }] : [{ pid: 1, pgid: 1, stat: 'Ss' }],
+                }),
+                signalGroup: (pgid, sig) => {
+                  matchSignals.push(`g:${pgid}:${sig}`)
+                },
+                log: () => {},
+                wait: async () => {},
+              })
+            },
+          },
+        )
+        assert.equal(resMatch.isErr(), true)
+        assert.equal(groupStops, 0)
+        assert.equal(matchSignals.length, 1)
+        assert.match(matchSignals[0] ?? '', /:SIGTERM$/)
+        assert.equal(existsSync(bridgeRecordFile(paths)), false)
+      } finally {
+        await teardownVerifiedBridgeDaemons(
+          [...spawned.entries()].map(([pid, startedAt]) => ({ pid, startedAt })),
+          realRunDir,
+          root,
+        )
+      }
+    })
+
+    await withRun(async (paths) => {
+      const docker = fakeDocker(Buffer.alloc(0))
+      const bridgeState = {
+        name: 'ledger-bridge',
+        pid: 424_243,
+        startedAt: 't-bridge-2',
+        port: 18082,
+        url: 'http://127.0.0.1:18082',
+        controlPort: 18083,
+        mode: 'manual' as const,
+      }
+      const result = await startLedgerEmulator(
+        paths,
+        {
+          model: 'flex',
+          seed: 'primary',
+          arch: 'arm64',
+          elfPath: '/cache/app.elf',
+          daemon: DAEMON,
+          bridge: { mode: 'manual', target: 'http://127.0.0.1:9' },
+          launchBridge: async () => {
+            await recordProcess(paths, { name: 'sentinel', pid: 100, startedAt: 't-s' })
+            await recordProcess(paths, {
+              name: 'ledger-bridge',
+              pid: bridgeState.pid,
+              startedAt: bridgeState.startedAt,
+            })
+            writeJson(bridgeRecordFile(paths), {
+              pid: bridgeState.pid,
+              drivePort: bridgeState.port,
+              controlPort: bridgeState.controlPort,
+              token: 'd'.repeat(64),
+            })
+            rmSync(paths.stateFile, { force: true })
+            return Ok(bridgeState)
+          },
+          stopBridge: async () => ({ state: 'stopped' }),
+        },
+        docker.runner,
+        () => new FakeLedger('flex'),
+      )
+      assert.match(result.unwrapErr() ?? '', /removed container/)
+      assert.equal(existsSync(bridgeRecordFile(paths)), false)
+      assert.equal(docker.live.size, 0)
+      assert.deepEqual(readProcesses(paths), [{ name: 'sentinel', pid: 100, startedAt: 't-s' }])
+    })
+  }, 60_000)
+
+  it('refuses fault and disconnect on a Speculos-only Ledger without a bridge', async () => {
+    await withCliRun(async ({ paths, cli }) => {
+      const containerId = 'e'.repeat(64)
+      writeJson(paths.containersFile, [
+        { name: 'emulator:ledger', containerId, image: SPECULOS_IMAGE, startedAt: 't', daemon: DAEMON },
+      ])
+      writeJson(paths.stateFile, {
+        ...runState(paths.runId),
+        emulators: [
+          {
+            device: 'ledger',
+            model: 'flex',
+            seed: 'primary',
+            containerId,
+            daemon: DAEMON,
+            apiPort: 9,
+            healthUrl: 'http://127.0.0.1:9/events?currentscreenonly=true',
+          },
+        ],
+      })
+      for (const args of [
+        ['emulator', 'fault', '--device', 'ledger', '--mode', 'locked'],
+        ['emulator', 'disconnect', '--device', 'ledger'],
+      ]) {
+        const res = cli(args)
+        assert.equal(res.status, 1, said(res))
+        assert.match(said(res), /needs the bridge.*--bridge/)
+      }
     })
   })
 })

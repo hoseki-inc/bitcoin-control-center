@@ -36,6 +36,13 @@ export class ApduAssembler {
   private length = 0
   private received: number[] = []
 
+  public reset(): void {
+    this.channel = 0
+    this.seq = 0
+    this.length = 0
+    this.received = []
+  }
+
   public push(frame: Uint8Array): { channel: number; apdu: Uint8Array } | null {
     const channel = ((frame[0] ?? 0) << 8) | (frame[1] ?? 0)
     const seq = ((frame[3] ?? 0) << 8) | (frame[4] ?? 0)
@@ -77,6 +84,7 @@ export interface ShimScope {
 interface LedgerInfo {
   productId: number
   productName: string
+  generation: string | null
 }
 
 /** An HIDInputReportEvent: the device, report 0, and one 64-byte frame. */
@@ -110,37 +118,82 @@ export class ShimDevice extends EventTarget {
   public readonly collections = [{ usagePage: 0xffa0, usage: 0x01, inputReports: [], outputReports: [] }]
   public oninputreport: ((this: ShimDevice, event: ShimInputReport) => void) | null = null
   public opened = false
-  /** The bridge session this page holds, and the device generation it was opened on. */
   public session: string | null = null
   public generation: string | null = null
+  public readonly discoveredGeneration: string | null
+  private lost = false
+  private pendingAbort: AbortController | null = null
   private readonly scope: ShimScope
+  private readonly onForget: () => void
   private readonly assembler = new ApduAssembler()
 
-  public constructor(scope: ShimScope, info: LedgerInfo) {
+  public constructor(scope: ShimScope, info: LedgerInfo, onForget: () => void = () => {}) {
     super()
     this.scope = scope
     this.productId = info.productId
     this.productName = info.productName
+    this.discoveredGeneration = info.generation
+    this.generation = info.generation
+    this.onForget = onForget
+  }
+
+  public markLost(): void {
+    this.lost = true
+    this.opened = false
+    this.session = null
+    this.assembler.reset()
+    this.pendingAbort?.abort()
+    this.pendingAbort = null
+  }
+
+  public isLost(): boolean {
+    return this.lost
+  }
+
+  private isActive(session: string): boolean {
+    return this.opened && !this.lost && this.session === session
   }
 
   public async open(): Promise<void> {
-    const response = await this.scope.fetch(`${SHIM_ROUTE}/session`, { method: 'POST' })
-    if (!response.ok) {
+    if (this.isLost()) {
       throw new DOMException('Failed to open the device.', 'NetworkError')
     }
-    const answer = new URLSearchParams(await response.text())
+    const init: RequestInit =
+      this.discoveredGeneration === null
+        ? { method: 'POST' }
+        : { method: 'POST', body: new URLSearchParams({ generation: this.discoveredGeneration }) }
+    const response = await this.scope.fetch(`${SHIM_ROUTE}/session`, init).catch(() => null)
+    if (response === null || !response.ok || this.isLost()) {
+      this.markLost()
+      throw new DOMException('Failed to open the device.', 'NetworkError')
+    }
+    const text = await response.text().catch(() => null)
+    if (text === null || this.isLost()) {
+      this.markLost()
+      throw new DOMException('Failed to open the device.', 'NetworkError')
+    }
+    const answer = new URLSearchParams(text)
+    const answerGen = answer.get('generation')
+    if (this.discoveredGeneration !== null && answerGen !== null && answerGen !== this.discoveredGeneration) {
+      this.markLost()
+      throw new DOMException('Failed to open the device.', 'NetworkError')
+    }
     this.session = answer.get('session')
-    this.generation = answer.get('generation')
+    this.generation = answerGen ?? this.discoveredGeneration
     this.opened = true
   }
 
   public async close(): Promise<void> {
     this.opened = false
     this.session = null
+    this.assembler.reset()
+    this.pendingAbort?.abort()
+    this.pendingAbort = null
   }
 
   public async forget(): Promise<void> {
-    await this.close()
+    this.markLost()
+    this.onForget()
     try {
       this.scope.localStorage?.removeItem(GRANT_KEY)
     } catch {
@@ -149,7 +202,7 @@ export class ShimDevice extends EventTarget {
   }
 
   public async sendReport(_reportId: number, data: BufferSource): Promise<void> {
-    if (!this.opened || this.session === null) {
+    if (!this.opened || this.session === null || this.lost) {
       throw new DOMException(
         "Failed to execute 'sendReport' on 'HIDDevice': The device must be opened first.",
         'InvalidStateError',
@@ -162,21 +215,35 @@ export class ShimDevice extends EventTarget {
     if (written === null) {
       return
     }
+    const activeSession = this.session
     const body = new URLSearchParams({
-      session: this.session,
+      session: activeSession,
       channel: String(written.channel),
       apdu: toHex(written.apdu),
     })
-    // The bridge answers once Speculos has, which for a prompt is after the decision on the device.
-    // A stale session, the device gone, or the bridge unreachable: TransportWebHID reads "write" as a disconnect.
-    const response = await this.scope.fetch(`${SHIM_ROUTE}/apdu`, { method: 'POST', body }).catch(() => null)
-    if (response === null || !response.ok) {
-      throw new DOMException('Failed to write the report.', 'NetworkError')
-    }
-    for (const frame of responseFrames(written.channel, fromHex(await response.text()))) {
-      const event = new ShimInputReport(this, new DataView(frame.buffer))
-      this.dispatchEvent(event)
-      this.oninputreport?.call(this, event)
+    const abort = new AbortController()
+    this.pendingAbort = abort
+    try {
+      // TransportWebHID matches lowercase "write" on NetworkError to recognize a disconnect.
+      const response = await this.scope
+        .fetch(`${SHIM_ROUTE}/apdu`, { method: 'POST', body, signal: abort.signal })
+        .catch(() => null)
+      if (response === null || !response.ok || !this.isActive(activeSession)) {
+        throw new DOMException('Failed to write the report.', 'NetworkError')
+      }
+      const text = await response.text().catch(() => null)
+      if (text === null || !this.isActive(activeSession)) {
+        throw new DOMException('Failed to write the report.', 'NetworkError')
+      }
+      for (const frame of responseFrames(written.channel, fromHex(text))) {
+        const event = new ShimInputReport(this, new DataView(frame.buffer))
+        this.dispatchEvent(event)
+        this.oninputreport?.call(this, event)
+      }
+    } finally {
+      if (this.pendingAbort === abort) {
+        this.pendingAbort = null
+      }
     }
   }
 
@@ -195,22 +262,31 @@ export class ShimHid extends EventTarget {
   public ondisconnect: ((this: ShimHid, event: ShimConnectionEvent) => void) | null = null
   private readonly scope: ShimScope
   private device: ShimDevice | null = null
+  private granted = false
+  private highestGeneration = 0
 
   public constructor(scope: ShimScope) {
     super()
     this.scope = scope
   }
 
-  /** The Ledger, once permission was granted on this origin, as Chrome keeps it across reloads. */
-  public async getDevices(): Promise<ShimDevice[]> {
-    let granted = false
-    try {
-      granted = this.scope.localStorage?.getItem(GRANT_KEY) === '1'
-    } catch {
-      // Storage is blocked: nothing was granted before this page.
+  private hasGrant(): boolean {
+    if (this.granted) {
+      return true
     }
-    const device = granted || this.device !== null ? await this.ledger() : null
-    return device === null ? [] : [device]
+    try {
+      return this.scope.localStorage?.getItem(GRANT_KEY) === '1'
+    } catch {
+      return false
+    }
+  }
+
+  public async getDevices(): Promise<ShimDevice[]> {
+    if (!this.hasGrant()) {
+      return []
+    }
+    const device = await this.ledger()
+    return device === null || !this.hasGrant() ? [] : [device]
   }
 
   /**
@@ -227,6 +303,7 @@ export class ShimHid extends EventTarget {
     }
     const device = await this.ledger()
     if (device !== null) {
+      this.granted = true
       try {
         this.scope.localStorage?.setItem(GRANT_KEY, '1')
       } catch {
@@ -236,17 +313,34 @@ export class ShimHid extends EventTarget {
     return device === null ? [] : [device]
   }
 
-  /** Tells the page its Ledger went away, as unplugging it would. */
   public lose(): void {
     const { device } = this
-    if (device === null || !device.opened) {
+    if (device === null) {
       return
     }
-    device.opened = false
-    device.session = null
+    this.device = null
+    device.markLost()
     const event = new ShimConnectionEvent('disconnect', device)
     this.dispatchEvent(event)
     this.ondisconnect?.call(this, event)
+  }
+
+  public handleState(attached: string | null, generation: string | null): void {
+    const genNum = generation === null ? null : Number(generation)
+    if (genNum !== null && Number.isInteger(genNum) && genNum > 0) {
+      if (genNum < this.highestGeneration) {
+        return
+      }
+      this.highestGeneration = genNum
+    }
+    const { device } = this
+    if (device === null) {
+      return
+    }
+    const deviceGen = device.generation ?? device.discoveredGeneration
+    if (attached !== '1' || (generation !== null && deviceGen !== null && generation !== deviceGen)) {
+      this.lose()
+    }
   }
 
   public currentDevice(): ShimDevice | null {
@@ -254,19 +348,52 @@ export class ShimHid extends EventTarget {
   }
 
   private async ledger(): Promise<ShimDevice | null> {
-    if (this.device !== null) {
-      return this.device
-    }
-    const response = await this.scope.fetch(`${SHIM_ROUTE}/session`)
-    const info = new URLSearchParams(response.ok ? await response.text() : '')
-    if (info.get('attached') !== '1') {
+    const response = await this.scope.fetch(`${SHIM_ROUTE}/session`).catch(() => null)
+    const text = response?.ok === true ? await response.text().catch(() => null) : null
+    if (text === null) {
+      this.lose()
       return null
     }
-    this.device = new ShimDevice(this.scope, {
-      productId: Number(info.get('productId')),
-      productName: info.get('productName') ?? 'Ledger',
-    })
-    return this.device
+    const info = new URLSearchParams(text)
+    const generation = info.get('generation')
+    const genNum = generation === null ? null : Number(generation)
+    if (genNum !== null && Number.isInteger(genNum) && genNum > 0) {
+      if (genNum < this.highestGeneration) {
+        return this.device?.isLost() === true ? null : this.device
+      }
+      this.highestGeneration = genNum
+    }
+    if (info.get('attached') !== '1') {
+      this.lose()
+      return null
+    }
+    if (this.device !== null) {
+      if (this.device.isLost()) {
+        this.device = null
+      } else {
+        const currentGen = this.device.generation ?? this.device.discoveredGeneration
+        if (generation === null || currentGen === null || generation === currentGen) {
+          return this.device
+        }
+        this.lose()
+      }
+    }
+    const created = new ShimDevice(
+      this.scope,
+      {
+        productId: Number(info.get('productId')),
+        productName: info.get('productName') ?? 'Ledger',
+        generation,
+      },
+      () => {
+        this.granted = false
+        if (this.device === created) {
+          this.device = null
+        }
+      },
+    )
+    this.device = created
+    return created
   }
 }
 
@@ -289,10 +416,7 @@ export function installWebHidShim(scope: ShimScope): ShimHid | null {
   const events = new scope.EventSource(`${SHIM_ROUTE}/events`)
   events.addEventListener('state', (event) => {
     const state = new URLSearchParams(event instanceof MessageEvent ? String(event.data) : '')
-    const device = hid.currentDevice()
-    if (device?.opened === true && (state.get('attached') !== '1' || state.get('generation') !== device.generation)) {
-      hid.lose()
-    }
+    hid.handleState(state.get('attached'), state.get('generation'))
   })
   return hid
 }

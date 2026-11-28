@@ -8,8 +8,8 @@
     "desktop-web": "Needs helpers/verify launch --desktop: the desktop web app and Sentinel's --desktop options, driven in a browser.",
     "electron": "Needs helpers/verify launch --electron: the packaged macOS Electron app with its own scratch data folder, driven over CDP (or helpers/verify smoke).",
     "packaged": "Needs helpers/verify launch --electron: a packaged macOS desktop build (use --release-tag <tag> for release-notice flows).",
-    "ledger-emulator": "Needs helpers/verify launch --emulator ledger: a Speculos Ledger and its bridge, driven from the bridge's drive URL.",
-    "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Trezor, Coldcard, or a Ledger fault or disconnect.",
+    "ledger-emulator": "Needs helpers/verify launch --emulator ledger: a Speculos Ledger and its bridge (with emulator fault and disconnect for failures), driven from the bridge's drive URL.",
+    "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Trezor, Coldcard, multisig signing, or a Ledger in the packaged app.",
     "camera": "Needs QR camera input.",
     "exchange-fake": "Needs a local fake of the exchange APIs; Sentinel calls the real hosts today.",
     "outside": "Reaches a real outside service. Check the link or request, never load it.",
@@ -136,7 +136,8 @@
             {
               "id": "ledger-error",
               "kind": "failure",
-              "does": "Prints an error when the Ledger cannot be read"
+              "does": "Prints an error when the Ledger cannot be read",
+              "needs": "ledger-emulator"
             },
             {
               "id": "trezor-details",
@@ -149,7 +150,7 @@
               "does": "Prints an error when the Trezor cannot be read"
             }
           ],
-          "recipes": [{ "file": "hardware-test-page.md", "proves": ["ledger-details"] }]
+          "recipes": [{ "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] }]
         }
       ]
     },
@@ -1135,13 +1136,41 @@
               "does": "Rejecting on the device shows the rejection, keeps the claim pending, and signing again works"
             },
             {
+              "id": "locked",
+              "kind": "failure",
+              "does": "A locked Ledger shows Locked device; Retry scans again once unlocked"
+            },
+            {
+              "id": "wrong-app",
+              "kind": "failure",
+              "does": "Another app open on the Ledger shows Wrong app open"
+            },
+            {
               "id": "disconnect",
               "kind": "failure",
-              "does": "Unplugging shows a toast; Retry resets the device",
-              "needs": "emulator"
+              "does": "Unplugging shows a toast; Retry resets the device"
+            },
+            {
+              "id": "bad-signature",
+              "kind": "failure",
+              "does": "A signature that fails verification shows Invalid signature, keeps the claim pending, and signing again works"
             }
           ],
-          "recipes": [{ "file": "add-ledger.md", "proves": ["connect", "no-wallets", "sign", "user-reject"] }]
+          "recipes": [
+            {
+              "file": "add-ledger.md",
+              "proves": [
+                "connect",
+                "no-wallets",
+                "sign",
+                "user-reject",
+                "locked",
+                "wrong-app",
+                "disconnect",
+                "bad-signature"
+              ]
+            }
+          ]
         },
         {
           "id": "add-keystone",

@@ -904,6 +904,18 @@ describe('parseEmulatorCommand', () => {
       ok: true,
       command: { action: 'fault', device: 'ledger', mode: 'locked' },
     })
+    for (const mode of ['ok', 'locked', 'wrong-app', 'bad-sig']) {
+      assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'ledger', mode }).ok, true, mode)
+    }
+    for (const badMode of ['bogus', 'disconnect']) {
+      const bad = parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'ledger', mode: badMode })
+      assert.equal(bad.ok, false, badMode)
+      assert.match(bad.error, /Unknown Ledger --mode/)
+    }
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'anything' }), {
+      ok: true,
+      command: { action: 'fault', device: 'trezor', mode: 'anything' },
+    })
   })
 
   it('parses screenshot with its recipe and step, and only the Ledger buttons press knows', () => {
