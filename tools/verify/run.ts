@@ -3,11 +3,13 @@ import {
   closeSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -27,6 +29,7 @@ import {
   callerDockerSelection,
   dockerChildEnv,
   dockerChildEnvFor,
+  runAsync,
   runCommand,
   runCommandResult,
   verifyCacheDirOverride,
@@ -351,6 +354,50 @@ export function ledgerElfCacheDir(override = verifyCacheDirOverride()): string {
   return join(resolve(trimmed), 'ledger-elfs')
 }
 
+export function webBuildCacheDir(override = verifyCacheDirOverride()): string {
+  const trimmed = override?.trim()
+  if (trimmed === undefined || trimmed === '') {
+    return join(homedir(), '.cache', 'bitcoin-control-center', 'web-builds')
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`BCC_VERIFY_CACHE_DIR must be an absolute path (got: ${trimmed})`)
+  }
+  return join(resolve(trimmed), 'web-builds')
+}
+
+export function sentinelBuildCacheDir(override = verifyCacheDirOverride()): string {
+  const trimmed = override?.trim()
+  if (trimmed === undefined || trimmed === '') {
+    return join(homedir(), '.cache', 'bitcoin-control-center', 'sentinel-builds')
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`BCC_VERIFY_CACHE_DIR must be an absolute path (got: ${trimmed})`)
+  }
+  return join(resolve(trimmed), 'sentinel-builds')
+}
+
+export function portLeaseDir(override = verifyCacheDirOverride()): string {
+  const trimmed = override?.trim()
+  if (trimmed === undefined || trimmed === '') {
+    return join(homedir(), '.cache', 'bitcoin-control-center', 'port-leases')
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`BCC_VERIFY_CACHE_DIR must be an absolute path (got: ${trimmed})`)
+  }
+  return join(resolve(trimmed), 'port-leases')
+}
+
+export function roundLocksDir(override = verifyCacheDirOverride()): string {
+  const trimmed = override?.trim()
+  if (trimmed === undefined || trimmed === '') {
+    return join(homedir(), '.cache', 'bitcoin-control-center', 'round-locks')
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`BCC_VERIFY_CACHE_DIR must be an absolute path (got: ${trimmed})`)
+  }
+  return join(resolve(trimmed), 'round-locks')
+}
+
 export function newRunId(): string {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   return `${stamp}-${randomBytes(2).toString('hex')}`
@@ -403,6 +450,13 @@ export function readJsonFile<S extends z.ZodType>(schema: S, file: string): Json
 export function requireJsonFile<T>(result: JsonFile<T>): T | null {
   if (result.status === 'invalid') {
     fail(`${invalidMessage(result)}. Clean up this run and launch a new one.`)
+  }
+  return result.status === 'ok' ? result.value : null
+}
+
+export function readJsonOrThrow<T>(result: JsonFile<T>): T | null {
+  if (result.status === 'invalid') {
+    throw new Error(`${invalidMessage(result)}. Clean up this run and launch a new one.`)
   }
   return result.status === 'ok' ? result.value : null
 }
@@ -774,6 +828,82 @@ export function buildStamp(root = REPO_ROOT): RunState['build'] {
   return { commit, tree: hash.digest('hex').slice(0, 16), dirty: diff !== '' || untracked.length > 0 }
 }
 
+async function gitAsync(root: string, args: string[]): Promise<string> {
+  const result = await runAsync('git', args, { cwd: root, env: ChildEnv.with(), detached: false })
+  if (result.code !== 0 || result.signal !== null) {
+    throw new Error(
+      result.stderr.trim() || `git ${args[0] ?? ''} exited ${String(result.code ?? result.signal ?? 'unknown')}`,
+    )
+  }
+  return result.stdout
+}
+
+export async function buildStampAsync(root = REPO_ROOT): Promise<RunState['build']> {
+  const commit = (await gitAsync(root, ['rev-parse', 'HEAD'])).trim()
+  const diff = await gitAsync(root, ['diff', 'HEAD', '--binary', ...CODE_ONLY])
+  const untracked = (await gitAsync(root, ['ls-files', '--others', '--exclude-standard', '-z', ...CODE_ONLY]))
+    .split('\0')
+    .filter(Boolean)
+    .sort()
+  const hash = createHash('sha256').update(diff)
+  for (const file of untracked) {
+    hash.update(file).update(readFileSync(join(root, file)))
+  }
+  return { commit, tree: hash.digest('hex').slice(0, 16), dirty: diff !== '' || untracked.length > 0 }
+}
+
+export interface RoundTreeStamp {
+  commit: string
+  tree: string
+  dirty: boolean
+  status: string
+}
+
+export function roundTreeStamp(root = REPO_ROOT): RoundTreeStamp {
+  const commitRes = runCommandResult('git', ['rev-parse', 'HEAD'], { cwd: root, env: ChildEnv.with() })
+  if (commitRes.error !== null || commitRes.status !== 0) {
+    throw new Error(`git rev-parse HEAD failed: ${commitRes.error ?? commitRes.stderr.trim()}`)
+  }
+  const diffRes = runCommandResult('git', ['diff', 'HEAD', '--binary'], { cwd: root, env: ChildEnv.with() })
+  if (diffRes.error !== null || diffRes.status !== 0) {
+    throw new Error(`git diff HEAD --binary failed: ${diffRes.error ?? diffRes.stderr.trim()}`)
+  }
+  const untrackedRes = runCommandResult('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
+    cwd: root,
+    env: ChildEnv.with(),
+  })
+  if (untrackedRes.error !== null || untrackedRes.status !== 0) {
+    throw new Error(`git ls-files --others failed: ${untrackedRes.error ?? untrackedRes.stderr.trim()}`)
+  }
+  const statusRes = runCommandResult('git', ['status', '--porcelain=v1', '-uall'], {
+    cwd: root,
+    env: ChildEnv.with(),
+  })
+  if (statusRes.error !== null || statusRes.status !== 0) {
+    throw new Error(`git status failed: ${statusRes.error ?? statusRes.stderr.trim()}`)
+  }
+  const commit = commitRes.stdout.trim()
+  const diff = diffRes.stdout
+  const untracked = untrackedRes.stdout.split('\0').filter(Boolean).sort()
+  const hash = createHash('sha256').update(commit).update('\0').update(diff).update('\0')
+  for (const file of untracked) {
+    const full = join(root, file)
+    const stat = lstatSync(full)
+    hash.update(file).update('\0').update(String(stat.mode)).update('\0')
+    if (stat.isSymbolicLink()) {
+      hash.update('link:').update(readlinkSync(full)).update('\0')
+    } else if (stat.isFile()) {
+      hash.update('file:').update(readFileSync(full)).update('\0')
+    }
+  }
+  return {
+    commit,
+    tree: hash.digest('hex').slice(0, 16),
+    dirty: diff !== '' || untracked.length > 0 || statusRes.stdout.trim() !== '',
+    status: statusRes.stdout,
+  }
+}
+
 /** When the process started, as `ps` reports it; null once it has exited. Guards against a reused PID. */
 export function processStartTime(pid: number): string | null {
   try {
@@ -858,6 +988,89 @@ function lines(command: string, args: string[]): number[] {
 /** PIDs listening on a TCP port. */
 export function listeners(port: number): number[] {
   return lines('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
+}
+
+function parseLsofListeners(stdout: string): Map<number, number[]> {
+  const byPort = new Map<number, number[]>()
+  let currentPid: number | null = null
+  for (const rawLine of stdout.split('\n')) {
+    if (rawLine.startsWith('p')) {
+      const parsed = Number(rawLine.slice(1))
+      currentPid = Number.isInteger(parsed) && parsed > 0 ? parsed : null
+    } else if (rawLine.startsWith('n') && currentPid !== null) {
+      const match = /:(\d+)$/.exec(rawLine)
+      if (match?.[1] !== undefined) {
+        const port = Number(match[1])
+        if (Number.isInteger(port) && port > 0) {
+          const existing = byPort.get(port)
+          if (existing === undefined) {
+            byPort.set(port, [currentPid])
+          } else if (!existing.includes(currentPid)) {
+            existing.push(currentPid)
+          }
+        }
+      }
+    }
+  }
+  return byPort
+}
+
+export function strictListeningPidsByPort(): Result<Map<number, number[]>, string> {
+  const result = runCommandResult('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], { env: ChildEnv.with() })
+  if (result.error !== null) {
+    return Err(`lsof failed: ${result.error}`)
+  }
+  if (result.status === 0) {
+    return Ok(parseLsofListeners(result.stdout))
+  }
+  if (result.status === 1 && result.stdout.trim() === '' && result.stderr.trim() === '') {
+    return Ok(new Map())
+  }
+  return Err(`lsof exited ${String(result.status)}: ${result.stderr.trim() || 'unknown error'}`)
+}
+
+export function listeningPidsByPort(): Map<number, number[]> {
+  const res = strictListeningPidsByPort()
+  return res.isOk() ? res.unwrap() : new Map<number, number[]>()
+}
+
+export function processGroups(pids: readonly number[]): Map<number, number> {
+  const unique = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))]
+  const groups = new Map<number, number>()
+  if (unique.length === 0) {
+    return groups
+  }
+  const result = runCommandResult('ps', ['-o', 'pid=,pgid=', '-p', unique.join(',')], { env: ChildEnv.with() })
+  if (result.error !== null || result.stdout === '') {
+    return groups
+  }
+  for (const line of result.stdout.split('\n')) {
+    const parts = line.trim().split(/\s+/)
+    if (parts.length === 2) {
+      const pid = Number(parts[0])
+      const pgid = Number(parts[1])
+      if (Number.isInteger(pid) && Number.isInteger(pgid) && pid > 0 && pgid > 0) {
+        groups.set(pid, pgid)
+      }
+    }
+  }
+  return groups
+}
+
+export interface PortOwnership {
+  owned: boolean
+  holders: number[]
+}
+
+export function portOwnershipFromSnapshot(
+  port: number,
+  leader: number,
+  listenersByPort: ReadonlyMap<number, readonly number[]>,
+  groupsByPid: ReadonlyMap<number, number>,
+): PortOwnership {
+  const holders = [...(listenersByPort.get(port) ?? [])]
+  const owned = holders.length > 0 && holders.every((pid) => groupsByPid.get(pid) === leader)
+  return { owned, holders }
 }
 
 /** The process group a process runs in, or null once it has exited. */
@@ -1176,7 +1389,9 @@ export async function stopRecordedGroups(
   }
   const gone: RecordedProcess[] = []
   let pending = toConfirm
-  for (let waited = 0; pending.length > 0; waited += 200) {
+  const confirmDeadline = Date.now() + confirmMs
+  for (let attempt = 0; pending.length > 0; attempt += 1) {
+    const timedOut = attempt > 0 && Date.now() >= confirmDeadline
     const nextPending: RecordedProcess[] = []
     for (const recorded of pending) {
       const current = groupState(recorded, deps)
@@ -1184,7 +1399,7 @@ export async function stopRecordedGroups(
         gone.push(recorded)
       } else if (current.state === 'unknown') {
         unresolved.push({ recorded, detail: current.detail })
-      } else if (waited >= confirmMs) {
+      } else if (timedOut) {
         unresolved.push({ recorded, detail: `${recorded.name} (PID ${recorded.pid}) is still running` })
       } else {
         nextPending.push(recorded)
@@ -1192,7 +1407,7 @@ export async function stopRecordedGroups(
     }
     pending = nextPending
     if (pending.length > 0) {
-      await sleep(200)
+      await sleep(50)
     }
   }
   return { gone, unresolved }
@@ -1231,8 +1446,9 @@ export async function stopOwnGroup(
     return Err(state.detail)
   }
   sendGroup(leader, 'SIGTERM')
-  for (let waited = 0; waited < termGraceMs; waited += 200) {
-    await sleep(200)
+  const termDeadline = Date.now() + termGraceMs
+  for (let waited = 0; waited < termGraceMs && Date.now() < termDeadline; waited += 50) {
+    await sleep(50)
     state = checkLive()
     if (state.state === 'empty') {
       return Ok(undefined)
@@ -1249,8 +1465,9 @@ export async function stopOwnGroup(
     return Err(state.detail)
   }
   sendGroup(leader, 'SIGKILL')
-  for (let waited = 0; waited < killConfirmMs; waited += 100) {
-    await sleep(100)
+  const killDeadline = Date.now() + killConfirmMs
+  for (let waited = 0; waited < killConfirmMs && Date.now() < killDeadline; waited += 50) {
+    await sleep(50)
     state = checkLive()
     if (state.state === 'empty') {
       return Ok(undefined)
@@ -1278,11 +1495,11 @@ export async function quitProcessCleanly(recorded: RecordedProcess, timeoutMs = 
     return { wasRunning: false, exited: false, survivors }
   }
   signalProcess(recorded.pid, 'SIGTERM')
-  for (let waited = 0; waited < timeoutMs; waited += 200) {
+  for (let waited = 0; waited < timeoutMs; waited += 150) {
     if (!isOurProcess(recorded) && processGroupPids(recorded.pid).length === 0) {
       return { wasRunning: true, exited: true, survivors: [] }
     }
-    await wait(200)
+    await wait(150)
   }
   const survivors = processGroupPids(recorded.pid)
   return { wasRunning: true, exited: !isOurProcess(recorded) && survivors.length === 0, survivors }
@@ -1319,7 +1536,7 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
   }
   if (recorded.name === 'electron' && current.leaderAlive) {
     sendProcess(recorded.pid, 'SIGTERM')
-    current = await waitUntilNotOurs(electronGraceMs, 200)
+    current = await waitUntilNotOurs(electronGraceMs, 50)
     if (current.state === 'gone') {
       log(`${recorded.name}: stopped PID ${recorded.pid}`)
       return { state: 'stopped' }
@@ -1330,7 +1547,7 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
     }
   }
   sendGroup(recorded.pid, 'SIGTERM')
-  current = await waitUntilNotOurs(termGraceMs, 200)
+  current = await waitUntilNotOurs(termGraceMs, 50)
   if (current.state === 'gone') {
     log(`${recorded.name}: stopped PID ${recorded.pid}`)
     return { state: 'stopped' }
@@ -2071,6 +2288,26 @@ export function ownsSentinel(state: RunState): boolean {
 /** True when Sentinel at `url` serves the built web app, not just its API. */
 export async function servesWebApp(url: string): Promise<boolean> {
   return (await (await fetch(url)).text()).includes('<div id="root"')
+}
+
+export function isMacScreenLocked(): boolean {
+  if (process.platform !== 'darwin') {
+    return false
+  }
+  const jxa =
+    'ObjC.import("CoreGraphics"); const d = $.CGSessionCopyCurrentDictionary(); d ? Boolean(ObjC.deepUnwrap(ObjC.castRefToObject(d)).CGSSessionScreenIsLocked) : false'
+  const res = runCommandResult('osascript', ['-l', 'JavaScript', '-e', jxa], { env: ChildEnv.with() })
+  if (res.error === null && res.status === 0) {
+    const out = res.stdout.trim()
+    if (out === 'true') {
+      return true
+    }
+    if (out === 'false') {
+      return false
+    }
+  }
+  const ioreg = runCommandResult('ioreg', ['-n', 'Root', '-d1'], { env: ChildEnv.with() })
+  return ioreg.error === null && ioreg.status === 0 && /"CGSSessionScreenIsLocked"\s*=\s*Yes\b/.test(ioreg.stdout)
 }
 
 export function fail(message: string): never {

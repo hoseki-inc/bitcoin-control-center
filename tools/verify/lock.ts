@@ -218,3 +218,56 @@ export async function withLock<T>(lockDir: string, options: LockOptions, fn: () 
     release(lockDir, owner)
   }
 }
+
+export type TryAcquireLockResult =
+  | { acquired: true; owner: LockOwner; release: () => void }
+  | { acquired: false; holder: LockOwner }
+
+export function tryAcquireLock(lockDir: string, options: Pick<LockOptions, 'identify'>): TryAcquireLockResult {
+  const owner: LockOwner = {
+    pid: process.pid,
+    startedAt: ownStartTime(options.identify),
+    hostname: hostname(),
+    token: randomBytes(8).toString('hex'),
+  }
+  mkdirSync(dirname(lockDir), { recursive: true })
+  const deadline = Date.now() + 5_000
+  for (let attemptIndex = 0; attemptIndex < 2; attemptIndex += 1) {
+    const attempt = underMutex(lockDir, deadline, () => tryTake(lockDir, owner))
+    if (attempt.kind === 'acquired') {
+      let released = false
+      return {
+        acquired: true,
+        owner,
+        release: () => {
+          if (released) {
+            return
+          }
+          released = true
+          release(lockDir, owner)
+        },
+      }
+    }
+    const holder = attempt.owner
+    if (attemptIndex === 0 && holderIsGone(holder, options.identify) && reclaim(lockDir, holder, deadline)) {
+      continue
+    }
+    return { acquired: false, holder }
+  }
+  const finalAttempt = underMutex(lockDir, deadline, () => tryTake(lockDir, owner))
+  if (finalAttempt.kind === 'acquired') {
+    let released = false
+    return {
+      acquired: true,
+      owner,
+      release: () => {
+        if (released) {
+          return
+        }
+        released = true
+        release(lockDir, owner)
+      },
+    }
+  }
+  return { acquired: false, holder: finalAttempt.owner }
+}

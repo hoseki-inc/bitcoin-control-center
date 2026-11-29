@@ -1,0 +1,723 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { parseUnknown } from '@hoseki/packages/result/lib/parse'
+import { z } from 'zod'
+import { VERIFY_PIN } from '../client'
+import { extractPdfText } from '../pdf-text'
+import { ChildEnv, runAsync, runCommandResult } from '../process'
+import { REPO_ROOT, isMacScreenLocked } from '../run'
+import type { RecipeDriverApi, RecipeDriverFn } from './context'
+
+const CdpTargetSchema = z.array(z.object({ type: z.string() }))
+const TorElectrumStatusSchema = z.object({
+  result: z
+    .object({
+      data: z
+        .object({
+          json: z
+            .object({
+              tor: z.object({ state: z.string(), socksReady: z.boolean() }).optional(),
+            })
+            .optional(),
+          tor: z.object({ state: z.string(), socksReady: z.boolean() }).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+})
+
+async function desktopIntro(a: RecipeDriverApi): Promise<void> {
+  if (a.state.electron) {
+    if (await a.T('Set up your PIN').first().isVisible()) {
+      await a.reload()
+    }
+    await Promise.race([a.I('PIN, 6 digits').waitFor(), a.T('Step 1 of 6').waitFor()])
+    if (await a.I('PIN, 6 digits').isVisible()) {
+      await a.I('PIN, 6 digits').pressSequentially(VERIFY_PIN, { delay: 25 })
+    }
+  } else {
+    await a.nav('/')
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    await a.ck(`Read desktop onboarding step ${i}`, `Step ${i} of 6`)
+    if (i < 5) {
+      await a.c('Continue')
+    }
+  }
+  await a.seen('Choose your Electrum server')
+}
+
+async function fillDraftConnection(a: RecipeDriverApi, name: string, port: number, host = '127.0.0.1'): Promise<void> {
+  await a.c('New connection')
+  await a.I('Name').fill(name)
+  await a.I('Host').fill(host)
+  await a.R('combobox', 'Protocol').selectOption('tcp')
+  await a.R('spinbutton', 'Port').fill(String(port))
+}
+
+async function unlockElectronIfNeeded(a: RecipeDriverApi): Promise<boolean> {
+  if (
+    await a
+      .T('Set up your PIN')
+      .first()
+      .isVisible()
+      .catch(() => false)
+  ) {
+    await a.reload()
+  }
+  const pinInput = a.page.locator('input[aria-label="PIN, 6 digits"]')
+  const homeLink = a.page.getByRole('link', { name: 'Home', exact: true })
+  await Promise.race([
+    homeLink.waitFor({ state: 'visible', timeout: 30_000 }),
+    pinInput.waitFor({ state: 'visible', timeout: 30_000 }),
+  ])
+  const enter = a.page.getByText('Enter your PIN', { exact: true })
+  if (await enter.isVisible().catch(() => false)) {
+    await pinInput.click()
+    await pinInput.pressSequentially(VERIFY_PIN, { delay: 25 })
+    await enter.waitFor({ state: 'hidden', timeout: 15_000 })
+    return true
+  }
+  return false
+}
+
+function countOnScreenWindows(pid: number): number {
+  const script = `ObjC.import("CoreGraphics"); ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0))).filter(w => w.kCGWindowOwnerPID === ${pid} && w.kCGWindowLayer === 0).length`
+  const result = runCommandResult('osascript', ['-l', 'JavaScript', '-e', script], { env: ChildEnv.with() })
+  const trimmed = result.stdout.trim()
+  if (result.error !== null || result.status !== 0 || !/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Failed to query macOS on-screen windows for PID ${pid}: status=${String(result.status)} error=${String(result.error)} stdout=${JSON.stringify(trimmed)} stderr=${JSON.stringify(result.stderr.trim())}`,
+    )
+  }
+  return Number(trimmed)
+}
+
+function lockHintSuffix(): string {
+  return isMacScreenLocked()
+    ? ' (macOS screen is locked — CGSSessionScreenIsLocked=true; unlock the GUI session to verify desktop-shell window hide/restore)'
+    : ''
+}
+
+async function pollOnScreenWindows(
+  pid: number,
+  predicate: (count: number) => boolean,
+  sleep: (ms: number) => Promise<void>,
+  timeoutMs = 5_000,
+): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let count = countOnScreenWindows(pid)
+  while (!predicate(count) && Date.now() < deadline) {
+    await sleep(150)
+    count = countOnScreenWindows(pid)
+  }
+  return count
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function countCdpPages(cdpPort: number): Promise<number> {
+  const response = await fetch(`http://127.0.0.1:${cdpPort}/json/list`)
+  const parsed = parseUnknown(CdpTargetSchema, await response.json())
+  if (parsed.isErr()) {
+    return -1
+  }
+  return parsed.unwrap().filter((target) => target.type === 'page').length
+}
+
+export const DESKTOP_RECIPES = {
+  'onboarding-server-public': async (a) => {
+    await desktopIntro(a)
+    let pub = a.R('radio', /Blockstream|public/i)
+    let own = a.R('radio', /My own node|own/i)
+    if ((await pub.count()) === 0) {
+      pub = a.page.locator('input[value="public"]')
+    }
+    if ((await own.count()) === 0) {
+      own = a.page.locator('input[value="own"]')
+    }
+    await a.checked(pub, true)
+    await a.checked(own, false)
+    await a.seen(/Hides your IP address from Blockstream/)
+    await a.t('My own node')
+    await a.ck('Choose own node', /Only your node sees your wallets/)
+    await a.t(/Blockstream.s public server/)
+    await a.ck('Restore public choice', /Hides your IP address from Blockstream/)
+    await a.c('Continue')
+    await a.ck('Public choice advances', 'Step 6 of 6', 'Start with one account')
+    const settings = await a.q()
+    assert.equal(
+      settings.some((row) => row['key'] === 'electrum_host' || row['key'] === 'statement_tx_source'),
+      false,
+    )
+    const profiles = await a.q(1, 'profiles')
+    assert.equal(profiles[0]?.['nickname'], 'Current connection')
+    await a.c('Not Now')
+    await a.ck('Dismiss to empty Home', '0 tracked', a.L('Connect your node'))
+  },
+
+  'onboarding-server-own-node': async (a) => {
+    await desktopIntro(a)
+    await a.t('My own node')
+    await a.c('Continue')
+    await a.ck('Open own-node form', a.I('Address'), a.B('Back'), a.B('Skip'))
+    const host = a.I('Address')
+    const port = a.R('spinbutton', 'Port')
+    const proto = a.R('combobox', 'Protocol')
+    await a.val(port, '50002')
+    await a.val(proto, 'ssl')
+    await a.c('Connect')
+    await a.ck('Connect without address', /Enter your node.s address/)
+    const badInputs: ReadonlyArray<readonly [string, string, RegExp]> = [
+      ['127.0.0.1', '70000', /Enter a port from 1 to 65535/],
+      ['verifyexampleaddress.onion', '50001', /Onion addresses need Tor/],
+      ['127.0.0.1', '1', /connect ECONNREFUSED 127\.0\.0\.1:1/],
+    ]
+    for (const [h, p, expected] of badInputs) {
+      await host.fill(h)
+      await port.fill(p)
+      if (p === '1') {
+        await proto.selectOption('tcp')
+      }
+      await a.c('Connect')
+      await a.ck(`Reject node details on port ${p}`, expected)
+      if (h.includes('.onion')) {
+        await a.seen(a.R('dialog', /Turn on Tor to connect/))
+        await a.c('OK')
+      }
+    }
+    const failedSettings = await a.q(0, 'failed settings')
+    assert.equal(
+      failedSettings.some((row) => row['key'] === 'electrum_host'),
+      false,
+    )
+    assert.equal((await a.q(1, 'failed profiles')).length, 1)
+    await port.fill(String(a.state.fakes.electrumPort))
+    await a.c('Connect')
+    await a.ck('Connect to run fake', 'Step 6 of 6', 'Start with one account')
+    const connectedSettings = await a.q(0, 'connected settings')
+    assert.equal(
+      connectedSettings.some((row) => row['key'] === 'statement_tx_source' && row['value'] === 'electrum'),
+      true,
+    )
+    const connectedProfiles = await a.q(1, 'connected profiles')
+    assert.equal(
+      connectedProfiles.some((row) => row['nickname'] === 'My node' && row['port'] === a.state.fakes.electrumPort),
+      true,
+    )
+    await a.c('Not Now')
+    await a.nav('/settings')
+    await a.ck('Settings shows selected node', '2 of 5', a.B(/My node Connected/))
+    await a.checked(a.R('radio', /Configured Electrum server/), true)
+  },
+
+  'notices-dismiss': async (a) => {
+    await a.nav('/home')
+    await a.ck('Read public server strip', /Want more privacy/, a.L('Connect your node'))
+    await a.c('Dismiss')
+    await a.L('Connect your node').waitFor({ state: 'hidden' })
+    await a.snap('Dismiss strip')
+    assert.deepEqual(await a.q(), [{ key: 'electrum_notice_v1', value: 'dismissed' }])
+    await a.nav('/settings')
+    await a.seen('Personal information')
+    assert.equal(await a.L('Connect your node').count(), 0)
+    await a.snap('Reload Settings without strip')
+  },
+
+  'notices-public-server': async (a) => {
+    await a.nav('/home')
+    await a.ck('Read public server strip', /Want more privacy/, a.B('Dismiss'), a.L('Connect your node'))
+    assert.equal((await a.q(0, 'before')).length, 0)
+    await a.l('Connect your node')
+    await a.url('/settings#electrum-server')
+    await a.ck('Follow notice link', '1 of 5', a.B('Current connection Connected'))
+    await fillDraftConnection(a, 'Verify Fake', a.state.fakes.electrumPort)
+    await a.snap('Enter loopback fake connection')
+    await a.c('Save & Connect')
+    await a.ck('Connect and hide notice', '2 of 5', a.B('Verify Fake Connected'))
+    const rows = await a.q(0, 'after')
+    assert.equal(
+      rows.some((row) => row['value'] === '127.0.0.1'),
+      true,
+    )
+    assert.equal(
+      rows.some((row) => row['value'] === String(a.state.fakes.electrumPort)),
+      true,
+    )
+    await a.nav('/home')
+    await a.seen('3 tracked')
+    assert.equal(await a.L('Connect your node').count(), 0)
+    await a.snap('Reload Home without strip')
+  },
+
+  'settings-statement-source': async (a) => {
+    await a.nav('/settings')
+    const electrumRadio = a.R('radio', /Configured Electrum/)
+    const mempoolRadio = a.R('radio', /mempool\.space/)
+    await a.seen('Statement data')
+    await a.checked(mempoolRadio, true)
+    await a.ck('Read default source', /Fastest\. Your IP address/)
+    await a.t('Configured Electrum server')
+    await a.ck('Choose Electrum', /Slower\. Your IP address/)
+    assert.equal((await a.q(0, 'electrum'))[0]?.['value'], 'electrum')
+    await a.reload()
+    await a.seen('Statement data')
+    await a.checked(electrumRadio, true)
+    await a.snap('Reload retains Electrum')
+    await a.R('radiogroup').getByText('mempool.space', { exact: true }).click()
+    await a.ck('Return to mempool', /Fastest\. Your IP address/)
+    assert.equal((await a.q(0, 'mempool'))[0]?.['value'], 'mempool')
+  },
+
+  'settings-electrum': async (a) => {
+    await a.nav('/settings#electrum-server')
+    await a.ck('Inspect saved connections', '2 of 5', a.B('Verify Fake Connected'))
+    await a.c('Test Connection')
+    await a.ck('Test fake server', /Connection successful/i)
+    await fillDraftConnection(a, 'Verify Down', 70_000, 'bad host!')
+    for (const button of ['Save', 'Save & Connect', 'Test Connection']) {
+      await a.disabled(a.B(button))
+    }
+    await a.snap('Validate out-of-range port')
+    const port = a.R('spinbutton', 'Port')
+    await port.fill('1')
+    await a.c('Save')
+    await a.ck('Reject invalid host', /Invalid Electrum host/)
+    await a.I('Host').fill('127.0.0.1')
+    await a.c('Test Connection')
+    await a.ck('Test closed port', /connect ECONNREFUSED 127\.0\.0\.1:1/)
+    await a.c('Save')
+    await a.ck('Save disconnected server', '3 of 5', /Not connected/, a.B('Connect'))
+    await port.fill('2')
+    await a.c('Verify Fake Connected')
+    await a.ck('Guard unsaved edits', /You have unsaved changes/, a.B('Keep editing'))
+    await a.c('Discard changes')
+    await a.c('Delete Verify Fake')
+    await a.ck('Protect active connection', /You’re connected to this server/)
+    await a.disabled(a.B('Delete connection'))
+    await a.c('Cancel')
+    await a.c(/^Verify Down/)
+    await a.c('Rename Verify Down')
+    await a.I('Connection name').fill('Verify Closed Port')
+    await a.c('Save connection name')
+    await a.ck('Rename saved profile', /Connection renamed/)
+    await a.val(port, '1')
+    for (const i of [1, 2]) {
+      await fillDraftConnection(a, `Verify Extra ${i}`, i + 1)
+      await a.c('Save')
+      await a.ck(`Save extra profile ${i}`, `${3 + i} of 5`)
+    }
+    await a.disabled(a.B(/^New connection Limit reached/))
+    assert.equal((await a.q(0, 'at limit')).length, 5)
+    await a.c('Delete Verify Extra 2')
+    await a.ck('Confirm profile deletion', /This removes the saved connection/)
+    await a.c('Delete connection')
+    await a.ck('Delete profile', '4 of 5')
+    await fillDraftConnection(a, 'Verify Fake 2', a.state.fakes.electrumPort)
+    await a.c('Save & Connect')
+    await a.ck('Connect new profile', '5 of 5', a.B('Verify Fake 2 Connected'))
+    await a.q(0, 'after')
+    const active = await a.q(
+      0,
+      'active',
+      "SELECT nickname FROM desktop_connection_profiles WHERE id = (SELECT value FROM settings WHERE key='desktop_active_connection')",
+    )
+    assert.equal(active[0]?.['nickname'], 'Verify Fake 2')
+  },
+
+  'onboarding-server-tor': async (a) => {
+    await desktopIntro(a)
+    await a.t('My own node')
+    await a.c('Continue')
+    await a.I('Address').fill('example.onion')
+    await a.ck('Read onion guard', /Onion addresses need Tor/)
+    await a.disabled(a.B('Connect'), false)
+    await a.c('Connect')
+    await a.seen(a.R('dialog', /Turn on Tor to connect/))
+    await a.c('OK')
+    await a.val(a.I('Address'), 'example.onion')
+    const logFile = join(a.paths.logsDir, 'electron.log')
+    assert.equal(readFileSync(logFile, 'utf8').includes('portalProve.settings.startTor'), false)
+    await a.page.locator('label[for="node-tor"]').click()
+    await a.ck('Start bundled Tor', /Hidden by Tor/)
+    const pollTorReadiness = async (): Promise<{ state: string; socksReady: boolean } | null> => {
+      let current: { state: string; socksReady: boolean } | null = null
+      for (let i = 0; i < 160; i += 1) {
+        const rawJson: string = await a.page.evaluate(`(async () => {
+          const headers = {}
+          const tab = sessionStorage.getItem('bcc:tab')
+          if (tab !== null) headers['x-bcc-tab'] = tab
+          const response = await fetch('/trpc/portalProve.settings.electrumStatus', { headers })
+          return await response.text()
+        })()`)
+        const parsed = parseUnknown(TorElectrumStatusSchema, JSON.parse(rawJson))
+        if (parsed.isOk()) {
+          const data = parsed.unwrap().result?.data
+          const tor = data?.json?.tor ?? data?.tor
+          if (tor !== undefined) {
+            current = { state: tor.state, socksReady: tor.socksReady }
+          }
+        }
+        if (current?.socksReady === true && current.state === 'ready') {
+          break
+        }
+        if (current?.state === 'failed' || current?.state === 'unavailable') {
+          break
+        }
+        await a.sleep(500)
+      }
+      return current
+    }
+    const firstAttempt = await pollTorReadiness()
+    let readiness = firstAttempt
+    if (firstAttempt?.state === 'failed' && firstAttempt.socksReady) {
+      const retryNote = `External Tor bootstrap failed after SOCKS ready (state=${firstAttempt.state}, socksReady=true); retrying once`
+      a.trace(retryNote)
+      a.recordRetry(retryNote)
+      await a.page.locator('label[for="node-tor"]').click()
+      await a.sleep(500)
+      await a.page.locator('label[for="node-tor"]').click()
+      readiness = await pollTorReadiness()
+      a.trace(`Tor retry outcome: state=${String(readiness?.state)} socksReady=${String(readiness?.socksReady)}`)
+      a.store('Tor attempts', {
+        firstState: firstAttempt.state,
+        firstSocksReady: firstAttempt.socksReady,
+        retried: true,
+        finalState: readiness?.state ?? 'null',
+        finalSocksReady: readiness?.socksReady ?? false,
+      })
+    }
+    assert.ok(readiness !== null)
+    a.store('Tor status', readiness)
+    assert.equal(readiness.state, 'ready')
+    assert.equal(readiness.socksReady, true)
+    assert.ok(a.state.userDataDir !== undefined)
+    assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
+    assert.equal(readFileSync(logFile, 'utf8').includes('portalProve.settings.startTor'), true)
+    await a.t('Connect via Tor')
+    await a.I('Address').fill('127.0.0.1')
+    await a.R('combobox', 'Protocol').selectOption('tcp')
+    await a.R('spinbutton', 'Port').fill(String(a.state.fakes.electrumPort))
+    await a.c('Connect')
+    await a.ck('Connect local fake', 'Step 6 of 6')
+  },
+
+  'notices-release': async (a) => {
+    await a.snap('initial-window')
+    const asked = await unlockElectronIfNeeded(a)
+    a.trace(`Unlock: asked=${String(asked)}; url ${a.page.url()}`)
+    const notice = a.page.getByText('Bitcoin Control Center 99.0.0 is available.')
+    await notice.waitFor({ timeout: 30_000 })
+    const region = a.page.getByRole('status').filter({ hasText: '99.0.0 is available' })
+    const dl = region.getByRole('link', { name: 'Download' })
+    const dismiss = region.getByRole('button', { name: 'Dismiss' })
+    const privacy = await a.page.getByText('Want more privacy?').isVisible()
+    const dlVisible = await dl.isVisible()
+    const dismissVisible = await dismiss.isVisible()
+    assert.equal(dlVisible, true)
+    assert.equal(dismissVisible, true)
+    a.trace(
+      `See the notice on ${new URL(a.page.url()).pathname}: "Bitcoin Control Center 99.0.0 is available."; link Download visible=${String(dlVisible)}; button Dismiss visible=${String(dismissVisible)}; public-server notice "Want more privacy?" also visible=${String(privacy)}`,
+    )
+    await a.snap('notice')
+    await a.att(dl, 'href', 'https://www.bitcoincontrolcenter.com/#downloads')
+    await dismiss.click()
+    await notice.waitFor({ state: 'hidden', timeout: 10_000 })
+    a.trace(`Clicked Dismiss: notice visible=${String(await notice.isVisible())}`)
+    await a.snap('dismissed')
+    await a.page.locator('a[aria-label="Settings"]').click()
+    await a.page.getByRole('heading', { name: 'Settings' }).waitFor({ timeout: 15_000 })
+    assert.equal(await notice.isVisible(), false)
+    a.trace(`Link Settings: notice visible=${String(await notice.isVisible())}`)
+    await a.page.getByRole('link', { name: 'Home' }).first().click()
+    await a.url('/home')
+    assert.equal(await notice.isVisible(), false)
+    a.trace(`Link Home (${new URL(a.page.url()).pathname}): notice visible=${String(await notice.isVisible())}`)
+    await a.snap('still-dismissed')
+    await a.page.reload()
+    const reloadAsked = await unlockElectronIfNeeded(a)
+    a.trace(`Reload: unlock asked=${String(reloadAsked)}`)
+    await notice.waitFor({ timeout: 30_000 })
+    assert.equal(await notice.isVisible(), true)
+    a.trace(`After reload: notice visible=${String(await notice.isVisible())}`)
+    await a.snap('back-after-reload')
+    const reqLog = readFileSync(a.paths.requestLog, 'utf8')
+    const latestLines = reqLog.split('\n').filter((line) => line.includes('latest.json'))
+    const badLines = reqLog.split('\n').filter((line) => /UNHANDLED|ERROR/.test(line))
+    assert.equal(latestLines.length > 0, true)
+    assert.equal(badLines.length, 0)
+    a.store('release requests', {
+      latestJsonRequests: latestLines.slice(0, 5),
+      latestJsonCount: latestLines.length,
+      unhandledOrErrorLines: badLines.length,
+    })
+  },
+
+  'settings-electrum-tor': async (a) => {
+    await a.page.reload()
+    await unlockElectronIfNeeded(a)
+    await a.page.locator('a[aria-label="Settings"]').click()
+    await a.page.getByRole('button', { name: 'New connection' }).click()
+    const cb = a.page.locator('#connection-tor')
+    const sw = a.page.locator('label.chakra-switch[data-tor]')
+    await cb.waitFor({ state: 'attached' })
+    assert.ok(a.state.userDataDir !== undefined)
+    a.trace(
+      `Open the form: /settings, New connection; switch checked=${String(await cb.isChecked())} data-tor=${String(await sw.getAttribute('data-tor'))}; tor-data exists=${String(existsSync(join(a.state.userDataDir, 'tor-data')))}`,
+    )
+    await a.snap('new-connection')
+    await a.page.locator('label[for="connection-tor"]').click()
+    const startMs = Date.now()
+    let sawStarting = false
+    let readyMs: number | null = null
+    let sawReadyText = false
+    while (Date.now() - startMs < 150_000) {
+      const torState = await sw.getAttribute('data-tor')
+      const out = (await a.page.locator('output').allInnerTexts()).join(' | ')
+      if (!sawStarting && /Starting Tor… \d+%/.test(out)) {
+        sawStarting = true
+        await a.page.locator('label[for="connection-tor"]').scrollIntoViewIfNeeded()
+        await a.snap('starting-tor')
+      }
+      if (out.includes('Tor ready')) {
+        sawReadyText = true
+      }
+      if (torState === 'ready' && out.includes('Tor ready')) {
+        readyMs = Date.now() - startMs
+        await a.page.getByText('Tor ready').scrollIntoViewIfNeeded()
+        await a.snap('tor-ready')
+        break
+      }
+      await a.sleep(100)
+    }
+    assert.ok(readyMs !== null, 'Tor did not reach ready state')
+    assert.equal(sawStarting, true, 'Expected Starting Tor… progress text before ready')
+    assert.equal(sawReadyText, true)
+    assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
+    a.trace(`Tor ready after ${readyMs} ms`)
+    await a.page.locator('#connection-host').fill('example.onion')
+    await a.page.locator('label[for="connection-tor"]').click()
+    await a.page.getByText('This connection needs Tor').waitFor({ timeout: 10_000 })
+    await a.snap('onion-needs-tor')
+    await a.page.getByRole('button', { name: 'Keep Tor on' }).click()
+    await a.page.getByText('This connection needs Tor').waitFor({ state: 'hidden', timeout: 10_000 })
+    await a.checked(cb, true)
+    await a.page.locator('#connection-host').fill('127.0.0.1')
+    await a.page.locator('#connection-port').fill(String(a.state.fakes.electrumPort))
+    await a.page.locator('#connection-protocol').selectOption('tcp')
+    await a.page.locator('label[for="connection-tor"]').click()
+    await a.page.getByRole('button', { name: 'Test Connection' }).click()
+    await a.page.getByText('Connect without Tor?').waitFor({ timeout: 10_000 })
+    assert.equal(await a.page.getByText('The server will be able to see your IP address.').isVisible(), true)
+    await a.snap('connect-without-tor')
+    await a.page.getByRole('button', { name: 'Cancel' }).click()
+    await a.page.getByText('Connect without Tor?').waitFor({ state: 'hidden', timeout: 10_000 })
+    await a.snap('cancelled')
+    const profiles = await a.q(
+      0,
+      'profiles',
+      'SELECT id, nickname, host, port, protocol, tor_enabled FROM desktop_connection_profiles',
+    )
+    const active = await a.q(0, 'active', "SELECT key, value FROM settings WHERE key = 'desktop_active_connection'")
+    const fakeRow = profiles.find((row) => row['host'] === '127.0.0.1' && row['port'] === a.state.fakes.electrumPort)
+    assert.ok(fakeRow !== undefined)
+    assert.equal(active[0]?.['value'], fakeRow['id'])
+    assert.equal(
+      profiles.every((row) => Number(row['tor_enabled'] ?? 0) === 0),
+      true,
+      `Expected no saved Tor-enabled profile, got ${JSON.stringify(profiles)}`,
+    )
+  },
+
+  'statement-pdf-download': async (a) => {
+    const electronLog = join(a.paths.logsDir, 'electron.log')
+    const downloadsDir = a.state.downloadsDir
+    assert.ok(downloadsDir !== undefined)
+    const download = async (fileName: string, id: string): Promise<string> => {
+      const offset = readFileSync(electronLog, 'utf8').length
+      await a.page.getByRole('button', { name: 'Download', exact: true }).click()
+      let foundLine: string | null = null
+      for (let i = 0; i < 60 && foundLine === null; i += 1) {
+        await a.sleep(500)
+        foundLine =
+          readFileSync(electronLog, 'utf8')
+            .slice(offset)
+            .split('\n')
+            .find((line) => line.includes('verify-download:')) ?? null
+      }
+      const downloadedPath = join(downloadsDir, `statement-${id}.pdf`)
+      assert.ok(
+        foundLine !== null &&
+          foundLine.trim().endsWith(`verify-download:completed:statement-${id}.pdf`) &&
+          existsSync(downloadedPath),
+        `Download failed for ${id}: ${String(foundLine)}`,
+      )
+      const dest = join(a.folder, fileName)
+      renameSync(downloadedPath, dest)
+      a.trace(`Download -> ${foundLine.trim()}; moved to ${fileName}`)
+      return dest
+    }
+    await unlockElectronIfNeeded(a)
+    await a.page.locator('a[href="/statements"]').first().click()
+    const viewButtons = a.page.getByRole('button', { name: /^View statement created / })
+    await viewButtons.first().waitFor({ timeout: 30_000 })
+    const periods = await a.page.getByText(/^Period: /).allInnerTexts()
+    const janIdx = periods.findIndex((text) => /Jan 1 - 31, 2026|Dec 31, 2025 - Jan 31, 2026/.test(text))
+    assert.equal(janIdx >= 0, true)
+    await a.snap('statements')
+    await viewButtons.nth(janIdx).click()
+    await a.page.getByText('Completed').first().waitFor({ timeout: 30_000 })
+    const id1 = new URL(a.page.url()).pathname.split('/').pop() ?? ''
+    assert.notEqual(id1, '')
+    assert.equal(await a.page.getByText('Verify Seed', { exact: true }).first().isVisible(), true)
+    await a.page.locator('iframe[src^="blob:"]').waitFor({ timeout: 30_000 })
+    await a.snap('seed-preview')
+    const pdf1 = await download('seed-full-period.pdf', id1)
+    await a.page.locator('a[href="/statements"]').first().click()
+    await a.page
+      .getByRole('link', { name: 'Generate Statement' })
+      .or(a.page.getByRole('button', { name: 'Generate Statement' }))
+      .first()
+      .click()
+    await a.page.locator('#opening-date').waitFor({ timeout: 15_000 })
+    await a.page.locator('#opening-date').fill('2026-02-01')
+    await a.page.locator('#closing-date').fill('2026-03-31')
+    await a.snap('create-form')
+    await a.page.getByRole('button', { name: 'Generate Statement' }).click()
+    await a.page.getByText('Period: Feb 1 - Mar 31, 2026').waitFor({ timeout: 120_000 })
+    await a.page.getByText('Completed').first().waitFor({ timeout: 120_000 })
+    const id2 = new URL(a.page.url()).pathname.split('/').pop() ?? ''
+    assert.notEqual(id2, '')
+    const previewIframe = a.page.locator('iframe[src^="blob:"]')
+    await previewIframe.waitFor({ timeout: 30_000 })
+    const fullBlobSrc = await previewIframe.getAttribute('src')
+    await a.snap('two-month-full')
+    const pdf2 = await download('full-period.pdf', id2)
+    await a.page.getByRole('button', { name: 'Monthly' }).click()
+    await a.page.waitForFunction(() => {
+      const btn = [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === 'Monthly')
+      return btn?.getAttribute('aria-pressed') === 'true'
+    })
+    await a.page.waitForFunction(
+      (prevSrc) => {
+        const el = document.querySelector('iframe[src^="blob:"]')
+        const current = el?.getAttribute('src') ?? null
+        return current !== null && current !== prevSrc
+      },
+      fullBlobSrc,
+      { timeout: 30_000 },
+    )
+    await a.snap('two-month-monthly')
+    const pdf3 = await download('monthly.pdf', id2)
+    for (const [file, requiredTokens] of [
+      [pdf1, ['Verify Savings', 'Verify Seed']],
+      [pdf2, ['Verify Savings', 'SUMMARY: FEB 1 - MARCH 31, 2026']],
+      [pdf3, ['Verify Savings', 'SUMMARY: FEB 1 - 28, 2026', 'SUMMARY: MAR 1 - 31, 2026']],
+    ] as const) {
+      const bytes = readFileSync(file)
+      assert.equal(bytes.length > 1_000, true, `${file} too small (${bytes.length} bytes)`)
+      assert.equal(bytes.subarray(0, 5).toString('utf8'), '%PDF-', `${file} missing %PDF- header`)
+      const text = extractPdfText(bytes).text.replace(/\s+/g, ' ')
+      for (const token of requiredTokens) {
+        assert.equal(text.includes(token), true, `${file} missing ${token}`)
+      }
+    }
+    const rows = await a.q(
+      0,
+      'statements',
+      'SELECT id, status, user_name, opening_date, closing_date FROM statements ORDER BY created_at',
+    )
+    assert.equal(rows.length >= 2, true)
+    const row1 = rows.find((row) => String(row['id']) === id1)
+    const row2 = rows.find((row) => String(row['id']) === id2)
+    assert.equal(row1?.['status'], 'completed', `Statement ${id1} not completed`)
+    assert.equal(row2?.['status'], 'completed', `Statement ${id2} not completed`)
+  },
+
+  'desktop-shell': async (a) => {
+    const pid = a.state.sentinel.pid
+    const cdpPort = a.state.cdpPort
+    const appBundle = a.state.appBundle
+    const userDataDir = a.state.userDataDir
+    assert.ok(cdpPort !== undefined && appBundle !== undefined && userDataDir !== undefined)
+    const platform: unknown = await a.page.evaluate('window.desktop?.platform ?? null')
+    assert.equal(platform, 'darwin')
+    assert.equal(await countCdpPages(cdpPort), 1)
+    await a.page.getByText('Set up your PIN', { exact: true }).waitFor({ timeout: 30_000 })
+    await a.snap('set-up-pin')
+    const typePin = async (label: string): Promise<void> => {
+      const input = a.page.locator(`input[aria-label="${label}"]`)
+      await input.waitFor()
+      await input.click()
+      await input.pressSequentially(VERIFY_PIN, { delay: 25 })
+    }
+    await typePin('New PIN, 6 digits')
+    await a.page.getByText('Confirm your PIN', { exact: true }).waitFor({ timeout: 15_000 })
+    await typePin('Confirm your PIN')
+    await a.page.getByText('Your PIN is set', { exact: true }).waitFor({ timeout: 15_000 })
+    await a.snap('pin-set')
+    const seedOut = await a.v('seed')
+    const docOut = await a.v('doctor')
+    writeFileSync(join(a.folder, 'seed.txt'), seedOut)
+    writeFileSync(join(a.folder, 'doctor-at-pause.txt'), docOut)
+    await a.page.getByRole('button', { name: 'Continue' }).click()
+    await a.page.getByText('1.79999000 BTC').first().waitFor({ timeout: 60_000 })
+    await a.snap('home')
+    const windowsBefore = await pollOnScreenWindows(pid, (count) => count >= 1, a.sleep, 5_000)
+    assert.equal(
+      windowsBefore >= 1,
+      true,
+      `Expected >= 1 on-screen window before SIGUSR2, got ${windowsBefore}${lockHintSuffix()}`,
+    )
+    process.kill(pid, 'SIGUSR2')
+    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ timeout: 15_000 })
+    const windowsAfter = await pollOnScreenWindows(pid, (count) => count === 0, a.sleep, 5_000)
+    assert.equal(isPidAlive(pid), true)
+    assert.equal(
+      windowsAfter,
+      0,
+      `Expected 0 on-screen windows after SIGUSR2 hide, got ${windowsAfter}${lockHintSuffix()}`,
+    )
+    a.trace(`Close to hide: windowsBefore=${windowsBefore}, windowsAfter=${windowsAfter}`)
+    await a.snap('hidden-locked')
+    const bin = join(appBundle, 'Contents/MacOS/Bitcoin Control Center')
+    const second = await runAsync(bin, [`--user-data-dir=${userDataDir}`], {
+      cwd: REPO_ROOT,
+      env: ChildEnv.with({ BCC_VERIFY_CONFIG: join(a.paths.runDir, 'verify-config.json') }),
+      timeoutMs: 10_000,
+      onSpawn: a.onSpawn,
+    })
+    assert.equal(second.timedOut, false)
+    assert.equal(second.code, 0)
+    assert.equal(isPidAlive(pid), true)
+    assert.equal(await countCdpPages(cdpPort), 1)
+    const windowsAfterSecond = await pollOnScreenWindows(pid, (count) => count >= 1, a.sleep, 5_000)
+    assert.equal(
+      windowsAfterSecond >= 1,
+      true,
+      `Expected >= 1 on-screen window after second-instance restore, got ${windowsAfterSecond}${lockHintSuffix()}`,
+    )
+    a.trace(`Second instance restore: windowsAfterSecond=${windowsAfterSecond}`)
+    await a.snap('after-second-instance')
+    await typePin('PIN, 6 digits')
+    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ state: 'hidden', timeout: 15_000 })
+    await a.page.getByText('1.79999000 BTC').first().waitFor({ timeout: 30_000 })
+    await a.snap('unlocked')
+    await a.page.locator('a[aria-label="Settings"]').click()
+    await a.page.getByText('Your PIN locks Control Center when you close it.').waitFor({ timeout: 15_000 })
+    await a.page.getByText('Your PIN locks Control Center when you close it.').scrollIntoViewIfNeeded()
+    assert.equal(await a.page.getByRole('button', { name: 'Change PIN' }).isVisible(), true)
+    await a.snap('settings-security')
+    const rows = await a.q(0, 'profiles', 'SELECT length(pin_hash) AS pin_hash_len, failed_attempts FROM profiles')
+    assert.equal(Number(rows[0]?.['pin_hash_len'] ?? 0) > 0, true)
+    assert.equal(rows[0]?.['failed_attempts'], 0)
+  },
+} satisfies Readonly<Record<string, RecipeDriverFn>>

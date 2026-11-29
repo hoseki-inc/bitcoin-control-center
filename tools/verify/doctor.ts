@@ -25,8 +25,10 @@ import {
   isLoopbackUrlForPort,
   isOurProcess,
   isPathInside,
-  listeners,
+  listeningPidsByPort,
   portOwnedBy,
+  portOwnershipFromSnapshot,
+  processGroups,
   readAppliedFaults,
   readContainersFile,
   readIntentsFile,
@@ -65,7 +67,11 @@ const attempt = async (name: string, run: () => Promise<[boolean, string]>): Pro
 }
 
 /** Process, port, isolation and build checks. True when the run's processes own their ports, so its URL is safe to call. */
-function checkProcesses(state: RunState): boolean {
+function checkProcesses(
+  state: RunState,
+  listenersByPort: ReadonlyMap<number, readonly number[]>,
+  groupsByPid: ReadonlyMap<number, number>,
+): boolean {
   const { sentinel, fakes } = state
   const alive = (ok: boolean, pid: number): string => (ok ? `PID ${pid}` : `PID ${pid} is not this run's process`)
   const sentinelOurs = isOurProcess(sentinel)
@@ -73,8 +79,8 @@ function checkProcesses(state: RunState): boolean {
   check(state.electron ? 'electron process' : 'sentinel process', sentinelOurs, alive(sentinelOurs, sentinel.pid))
   check('fakes process', fakesOurs, alive(fakesOurs, fakes.pid))
   const port = (name: string, number: number, leader: number): [boolean, string] => {
-    const holders = listeners(number)
-    return portOwnedBy(number, leader)
+    const { owned, holders } = portOwnershipFromSnapshot(number, leader, listenersByPort, groupsByPid)
+    return owned
       ? [true, `${name} ${number}`]
       : [
           false,
@@ -249,11 +255,14 @@ async function probeHealth(emulator: EmulatorState): Promise<{ ok: boolean; deta
 const STUCK_APDU_SECONDS = 10
 
 /** A live bridge's control port, token record, shim and queue: what else must hold for a browser to drive the Ledger. */
-async function probeBridge(bridge: NonNullable<EmulatorState['bridge']>): Promise<string[]> {
+async function probeBridge(
+  bridge: NonNullable<EmulatorState['bridge']>,
+  listenersByPort: ReadonlyMap<number, readonly number[]>,
+  groupsByPid: ReadonlyMap<number, number>,
+): Promise<string[]> {
   const problems: string[] = []
   const record = readJsonFile(BridgeRecordSchema, bridgeRecordFile(paths))
-  if (!portOwnedBy(bridge.controlPort, bridge.pid)) {
-    // The token goes only to the bridge's own port.
+  if (!portOwnershipFromSnapshot(bridge.controlPort, bridge.pid, listenersByPort, groupsByPid).owned) {
     problems.push(`bridge control port ${bridge.controlPort} is not the bridge's`)
   } else if (
     record.status !== 'ok' ||
@@ -261,6 +270,8 @@ async function probeBridge(bridge: NonNullable<EmulatorState['bridge']>): Promis
     record.value.controlPort !== bridge.controlPort
   ) {
     problems.push(`${bridgeRecordFile(paths)} is missing or names another bridge`)
+  } else if (!portOwnedBy(bridge.controlPort, bridge.pid)) {
+    problems.push(`bridge control port ${bridge.controlPort} is no longer the bridge's`)
   } else {
     try {
       const { fault, attached, awaitingContinuation, quarantine, inFlight } = await bridgeControl(
@@ -304,7 +315,11 @@ async function probeBridge(bridge: NonNullable<EmulatorState['bridge']>): Promis
   return problems
 }
 
-async function checkEmulators(state: RunState | null): Promise<void> {
+async function checkEmulators(
+  state: RunState | null,
+  listenersByPort: ReadonlyMap<number, readonly number[]>,
+  groupsByPid: ReadonlyMap<number, number>,
+): Promise<void> {
   const containersFile = readContainersFile(paths)
   const intentsFile = readIntentsFile(paths)
   if (containersFile.status === 'invalid' || intentsFile.status === 'invalid') {
@@ -330,9 +345,10 @@ async function checkEmulators(state: RunState | null): Promise<void> {
         : { ok: false, detail: 'skipped (container is not running)' }
 
     const bridgeAlive = emulator.bridge !== undefined ? isOurProcess(emulator.bridge) : null
-    const bridgePortHolders = emulator.bridge !== undefined ? listeners(emulator.bridge.port) : []
-    const bridgePortOwned =
-      emulator.bridge !== undefined ? portOwnedBy(emulator.bridge.port, emulator.bridge.pid) : null
+    const bridgePortCheck =
+      emulator.bridge !== undefined
+        ? portOwnershipFromSnapshot(emulator.bridge.port, emulator.bridge.pid, listenersByPort, groupsByPid)
+        : null
 
     probes.push({
       emulator,
@@ -341,9 +357,12 @@ async function checkEmulators(state: RunState | null): Promise<void> {
       healthDetail: health.detail,
       healthSummary: health.summary,
       bridgeAlive,
-      bridgePortOwned,
-      bridgePortHolders,
-      bridgeProblems: emulator.bridge !== undefined && bridgeAlive === true ? await probeBridge(emulator.bridge) : [],
+      bridgePortOwned: bridgePortCheck?.owned ?? null,
+      bridgePortHolders: bridgePortCheck?.holders ?? [],
+      bridgeProblems:
+        emulator.bridge !== undefined && bridgeAlive === true
+          ? await probeBridge(emulator.bridge, listenersByPort, groupsByPid)
+          : [],
     })
   }
 
@@ -361,6 +380,27 @@ async function checkEmulators(state: RunState | null): Promise<void> {
 }
 
 const state = readRunState(paths)
+const listenersByPort = state.status === 'ok' ? listeningPidsByPort() : new Map<number, number[]>()
+const allHolderPids: number[] = []
+if (state.status === 'ok') {
+  const checkedPorts = [state.value.sentinel.port, state.value.fakes.electrumPort, state.value.fakes.mempoolPort]
+  if (state.value.cdpPort !== undefined) {
+    checkedPorts.push(state.value.cdpPort)
+  }
+  for (const emulator of state.value.emulators ?? []) {
+    if (emulator.bridge !== undefined) {
+      checkedPorts.push(emulator.bridge.port, emulator.bridge.controlPort)
+    }
+  }
+  for (const port of checkedPorts) {
+    const holders = listenersByPort.get(port)
+    if (holders !== undefined) {
+      allHolderPids.push(...holders)
+    }
+  }
+}
+const groupsByPid = processGroups(allHolderPids)
+
 if (state.status === 'missing') {
   check('run', false, `No run state at ${paths.stateFile}. Run ${HELPER} launch.`)
 } else if (state.status === 'invalid') {
@@ -371,14 +411,14 @@ if (state.status === 'missing') {
     true,
     `${state.value.runId} launched ${state.value.launchedAt}${state.value.fresh ? ' (fresh)' : ''}${state.value.electron ? ' (electron)' : ''}${state.value.desktop ? ' (desktop)' : ''}${state.value.pin ? ' (PIN)' : ''}`,
   )
-  if (checkProcesses(state.value)) {
+  if (checkProcesses(state.value, listenersByPort, groupsByPid)) {
     await checkApp(state.value)
   } else {
     check('app', false, "skipped: this run doesn't own its processes and ports, so its URL may be another server")
   }
 }
 
-await checkEmulators(state.status === 'ok' ? state.value : null)
+await checkEmulators(state.status === 'ok' ? state.value : null, listenersByPort, groupsByPid)
 
 const applied = readAppliedFaults(paths)
 const faults = applied.status === 'ok' ? activeFaults(applied.value) : null

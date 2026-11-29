@@ -457,6 +457,9 @@ export function webBuildEnv(desktop = false): ChildEnv {
     VITE_BACKEND_API_URL: '/trpc',
     VITE_BACKEND_BASE_URL: '',
     VITE_PLATFORM: desktop ? 'desktop' : '',
+    VITE_DEBUG_MODE: '',
+    VITE_RELEASE_VERSION: '',
+    VITE_HOSEKI_ENV: '',
   })
 }
 

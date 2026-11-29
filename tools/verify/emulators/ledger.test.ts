@@ -1203,7 +1203,7 @@ function landsOn(device: FakeLedger, landing: ScreenElement[]): SpeculosApi {
   }
 }
 
-describe('Ledger driver failures', { timeout: 15_000 }, () => {
+describe.concurrent('Ledger driver failures', { timeout: 15_000 }, () => {
   it("pages past the Flex's own Message content page that a long message gets", () => {
     // As Speculos showed Control Center's ownership challenge, page 3 of 4.
     const page = [
@@ -1329,73 +1329,73 @@ describe('Ledger driver failures', { timeout: 15_000 }, () => {
       })
     }
 
-    await withCliRun(async ({ paths, cliAsync }) => {
-      let step = 0
-      let presses = 0
-      const spec = await startFakeSpeculos(
-        () => {
-          if (presses === 0) {
-            return [at('Sign message', 0, 0, 100, 14)]
-          }
-          step += 1
-          return step === 1 ? [at('Message signed', 0, 0, 100, 14)] : [at('Unexpected after proof', 0, 0, 100, 14)]
-        },
-        () => {
-          presses += 1
-        },
-      )
-      try {
-        setupDirect(paths, 'nanosp', spec.port)
-        const res = await cliAsync(['emulator', 'press', '--device', 'ledger'])
-        assert.equal(res.status, 0, said(res))
-        assert.equal(presses, 1)
-        assert.match(said(res), /approved the prompt.*remained on unknown/)
-      } finally {
-        await spec.close()
-      }
-    })
-
-    await withCliRun(async ({ paths, cliAsync }) => {
-      let presses = 0
-      const spec = await startFakeSpeculos(
-        () => (presses === 0 ? [at('Sign message', 0, 0, 100, 14)] : [at('Unexpected only frame', 0, 0, 100, 14)]),
-        () => {
-          presses += 1
-        },
-      )
-      try {
-        setupDirect(paths, 'nanosp', spec.port)
-        const res = await cliAsync(['emulator', 'press', '--device', 'ledger', '--button', 'both'])
-        assert.equal(res.status, 3, said(res))
-        assert.equal(presses, 1)
-        assert.match(said(res), /1 step\(s\) sent; last input acknowledged.*Screen saved to .*\.png/)
-      } finally {
-        await spec.close()
-      }
-    })
-
-    await withCliRun(async ({ paths, cliAsync }) => {
-      let presses = 0
-      const spec = await startFakeSpeculos(
-        () => [at('Review message', 0, 0, 100, 20), at('Reject', 10, 500, 100, 40)],
-        () => {
-          presses += 1
-        },
-      )
-      try {
-        setupDirect(paths, 'flex', spec.port)
-        const res = await cliAsync(['emulator', 'press', '--device', 'ledger', '--button', 'approve'])
-        assert.equal(res.status, 1, said(res))
-        assert.equal(presses, 0)
-        assert.match(said(res), /--button approve doesn't fit the review screen.*Screen saved to .*\.png/)
-      } finally {
-        await spec.close()
-      }
-    })
+    await Promise.all([
+      withCliRun(async ({ paths, cliAsync }) => {
+        let step = 0
+        let presses = 0
+        const spec = await startFakeSpeculos(
+          () => {
+            if (presses === 0) {
+              return [at('Sign message', 0, 0, 100, 14)]
+            }
+            step += 1
+            return step === 1 ? [at('Message signed', 0, 0, 100, 14)] : [at('Unexpected after proof', 0, 0, 100, 14)]
+          },
+          () => {
+            presses += 1
+          },
+        )
+        try {
+          setupDirect(paths, 'nanosp', spec.port)
+          const res = await cliAsync(['emulator', 'press', '--device', 'ledger'])
+          assert.equal(res.status, 0, said(res))
+          assert.equal(presses, 1)
+          assert.match(said(res), /approved the prompt.*remained on unknown/)
+        } finally {
+          await spec.close()
+        }
+      }),
+      withCliRun(async ({ paths, cliAsync }) => {
+        let presses = 0
+        const spec = await startFakeSpeculos(
+          () => (presses === 0 ? [at('Sign message', 0, 0, 100, 14)] : [at('Unexpected only frame', 0, 0, 100, 14)]),
+          () => {
+            presses += 1
+          },
+        )
+        try {
+          setupDirect(paths, 'nanosp', spec.port)
+          const res = await cliAsync(['emulator', 'press', '--device', 'ledger', '--button', 'both'])
+          assert.equal(res.status, 3, said(res))
+          assert.equal(presses, 1)
+          assert.match(said(res), /1 step\(s\) sent; last input acknowledged.*Screen saved to .*\.png/)
+        } finally {
+          await spec.close()
+        }
+      }),
+      withCliRun(async ({ paths, cliAsync }) => {
+        let presses = 0
+        const spec = await startFakeSpeculos(
+          () => [at('Review message', 0, 0, 100, 20), at('Reject', 10, 500, 100, 40)],
+          () => {
+            presses += 1
+          },
+        )
+        try {
+          setupDirect(paths, 'flex', spec.port)
+          const res = await cliAsync(['emulator', 'press', '--device', 'ledger', '--button', 'approve'])
+          assert.equal(res.status, 1, said(res))
+          assert.equal(presses, 0)
+          assert.match(said(res), /--button approve doesn't fit the review screen.*Screen saved to .*\.png/)
+        } finally {
+          await spec.close()
+        }
+      }),
+    ])
   }, 90_000)
 
   it('makes press, reject and screenshot exit 1 with a clear message when Speculos is gone, leaving no folder', async () => {
-    await withCliRun(async ({ paths, cli }) => {
+    await withCliRun(async ({ paths, cliAsync }) => {
       // A port nothing listens on: Speculos is gone.
       const closed = createServer()
       await new Promise<void>((done) => {
@@ -1424,12 +1424,12 @@ describe('Ledger driver failures', { timeout: 15_000 }, () => {
         ],
       })
       for (const args of [['press'], ['reject']]) {
-        const result = cli(['emulator', ...args, '--device', 'ledger'])
+        const result = await cliAsync(['emulator', ...args, '--device', 'ledger'])
         assert.equal(result.status, 1, said(result))
         assert.match(said(result), /could not read the flex screen/)
         assert.doesNotMatch(said(result), /\n\s+at |Unhandled/)
       }
-      const shot = cli(['emulator', 'screenshot', '--device', 'ledger'])
+      const shot = await cliAsync(['emulator', 'screenshot', '--device', 'ledger'])
       assert.equal(shot.status, 1, said(shot))
       assert.match(said(shot), /Could not read the Ledger screen/)
       assert.equal(existsSync(join(EVIDENCE_ROOT, paths.runId)), false)
@@ -1445,7 +1445,7 @@ describe('Ledger driver failures', { timeout: 15_000 }, () => {
   })
 })
 
-describe('bridge records in the CLI', { timeout: 60_000 }, () => {
+describe.concurrent('bridge records in the CLI', { timeout: 60_000 }, () => {
   /** run.json with a Ledger and a bridge record, as a finished bridged start leaves them. */
   function bridgedRun(
     paths: RunPaths,
@@ -1487,9 +1487,9 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
   }
 
   it('still shows the container and screen in status when the bridge died, saying it does not answer', async () => {
-    await withCliRun(async ({ paths, cli }) => {
+    await withCliRun(async ({ paths, cliAsync }) => {
       bridgedRun(paths, { pid: 999_999, startedAt: 'never', port: 9, controlPort: 9 })
-      const status = cli(['emulator', 'status', '--device', 'ledger'])
+      const status = await cliAsync(['emulator', 'status', '--device', 'ledger'])
       assert.equal(status.status, 0, said(status))
       assert.match(status.stdout, /ledger: model=flex seed=primary container=a{64} \(running\)/)
       assert.match(
@@ -1650,21 +1650,20 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
   })
 
   it('keeps a reservation whose owner can not be told apart from a reused PID, through start and stop', async () => {
-    await withCliRun(async ({ paths, cli, dockerCalls }) => {
-      // An old record with no start time, whose PID is alive: it may still be the owner, so it is not stale.
+    await withCliRun(async ({ paths, cliAsync, dockerCalls }) => {
       writeJson(join(paths.runDir, 'emulator-starting.json'), {
         name: 'emulator:ledger',
         pid: process.pid,
         startedAt: 'unknown',
         reservedAt: 'earlier',
       })
-      const start = cli(['emulator', 'start', '--device', 'ledger'])
+      const start = await cliAsync(['emulator', 'start', '--device', 'ledger'])
       assert.notEqual(start.status, 0)
       assert.match(said(start), /already has a Ledger start in progress/)
-      const stop = cli(['emulator', 'stop', '--device', 'ledger'])
+      const stop = await cliAsync(['emulator', 'stop', '--device', 'ledger'])
       assert.notEqual(stop.status, 0)
       assert.match(said(stop), /start in progress/)
-      assert.match(cli(['emulator', 'status']).stdout, /start in progress/)
+      assert.match((await cliAsync(['emulator', 'status'])).stdout, /start in progress/)
       assert.equal(existsSync(join(paths.runDir, 'emulator-starting.json')), true)
       assert.deepEqual(dockerCalls(), [])
     })
@@ -1980,7 +1979,7 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
   }, 60_000)
 
   it('refuses fault and disconnect on a Speculos-only Ledger without a bridge', async () => {
-    await withCliRun(async ({ paths, cli }) => {
+    await withCliRun(async ({ paths, cliAsync }) => {
       const containerId = 'e'.repeat(64)
       writeJson(paths.containersFile, [
         { name: 'emulator:ledger', containerId, image: SPECULOS_IMAGE, startedAt: 't', daemon: DAEMON },
@@ -2003,7 +2002,7 @@ describe('bridge records in the CLI', { timeout: 60_000 }, () => {
         ['emulator', 'fault', '--device', 'ledger', '--mode', 'locked'],
         ['emulator', 'disconnect', '--device', 'ledger'],
       ]) {
-        const res = cli(args)
+        const res = await cliAsync(args)
         assert.equal(res.status, 1, said(res))
         assert.match(said(res), /needs the bridge.*--bridge/)
       }
