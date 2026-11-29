@@ -1,0 +1,7 @@
+paths:
+  .github/workflows/release-2-build-candidates.yml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+  .github/workflows/release-3-create-draft-release.yml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
