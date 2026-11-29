@@ -211,6 +211,24 @@ function mempoolTransaction(txid: string): MempoolTx | null {
   }
 }
 
+const TAGGED_RELEASE_UA =
+  /^BitcoinControlCenter\/(\d{1,6}\.\d{1,6}\.\d{1,6}(?:_\d{1,6})?) \((mac|windows|start9|umbrel)\)$/
+
+function releaseCheckLogDetail(request: IncomingMessage, url: URL): string {
+  const header = request.headers['user-agent']
+  const ua = Array.isArray(header) ? '' : (header ?? '')
+  let marker = 'ua=invalid'
+  if (ua === 'BitcoinControlCenter') {
+    marker = 'ua=plain'
+  } else {
+    const match = TAGGED_RELEASE_UA.exec(ua)
+    if (match?.[1] !== undefined && match[2] !== undefined) {
+      marker = `ua=tagged:${match[1]}:${match[2]}`
+    }
+  }
+  return url.search === '' ? marker : `${marker} query=unexpected`
+}
+
 async function mempool(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const url = new URL(request.url ?? '/', 'http://fake.invalid')
   const mode = faults.mempool
@@ -225,8 +243,10 @@ async function mempool(request: IncomingMessage, response: ServerResponse): Prom
   const send = (
     status: number,
     body: MempoolTx | PricePoint | PriceHistory | { tag: string } | { error: string },
+    detail?: string,
   ): void => {
-    log(`mempool ${request.method ?? 'GET'} ${url.pathname} ${status}${status >= 400 ? ' ERROR' : ''}`)
+    const suffix = detail === undefined ? '' : ` ${detail}`
+    log(`mempool ${request.method ?? 'GET'} ${url.pathname} ${status}${status >= 400 ? ' ERROR' : ''}${suffix}`)
     response.writeHead(status, { 'content-type': 'application/json' })
     response.end(JSON.stringify(body))
   }
@@ -236,7 +256,7 @@ async function mempool(request: IncomingMessage, response: ServerResponse): Prom
   } else if (url.pathname === '/api/v1/historical-price') {
     send(200, priceHistory())
   } else if (url.pathname === '/latest.json') {
-    send(200, { tag: releaseTag })
+    send(200, { tag: releaseTag }, releaseCheckLogDetail(request, url))
   } else if (transaction?.[1] !== undefined) {
     const body = mempoolTransaction(transaction[1])
     send(body === null ? 404 : 200, body ?? { error: 'Transaction not found' })

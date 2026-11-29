@@ -2,7 +2,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { BrowserWindow, type Tray, type WebContents, app, dialog, ipcMain, shell } from 'electron'
-import { APP_DISPLAY_NAME, readReleaseVersion, userDataPath } from './app-identity'
+import { APP_DISPLAY_NAME, readReleaseVersion, releasePlatformForDesktop, userDataPath } from './app-identity'
 import { confirmComputerAdmin, runProgram } from './computer-admin'
 import { showDeviceChooser } from './device-chooser'
 import { setupLedgerHidAccess } from './ledger-hid'
@@ -103,12 +103,13 @@ async function start(): Promise<void> {
   const packagedVersion = app.isPackaged
     ? (readReleaseVersion(path.join(app.getAppPath(), 'package.json')) ?? '')
     : undefined
-  const releaseVersion =
+  const releaseCheckEnabled =
     verifyConfig !== null
-      ? verifyConfig.disableReleaseCheck || verifyConfig.releaseCheckUrl === undefined
-        ? undefined
-        : packagedVersion
-      : packagedVersion
+      ? !verifyConfig.disableReleaseCheck && verifyConfig.releaseCheckUrl !== undefined
+      : app.isPackaged
+  const releaseVersion = releaseCheckEnabled ? packagedVersion : undefined
+  const releasePlatform =
+    releaseCheckEnabled && app.isPackaged ? releasePlatformForDesktop(process.platform) : undefined
   // Keep the development ports free; reuse this app's own port across launches.
   server = await startOnPreferredPort(path.join(app.getPath('userData'), 'port'), async (listenPort) =>
     startServer(serverModule, {
@@ -119,8 +120,8 @@ async function start(): Promise<void> {
       statementSourceSetting: true,
       // The PIN is set in the app; a computer administrator can reset a forgotten one, keeping the data.
       pin: 'desktop',
-      // A packaged build without a valid version passes an empty one, so Sentinel logs that checks are off.
       releaseVersion,
+      releasePlatform,
       releaseCheckUrl: verifyConfig?.releaseCheckUrl,
       registerSignalHandlers: false,
     }),

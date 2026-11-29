@@ -1,6 +1,6 @@
 # Release update notice
 
-In the packaged macOS Electron app, when the release check finds a version newer than the app, a notice at the bottom of the window names it with a `Download` link and a `Dismiss` button. Dismissing it hides it until the app's page loads again. This recipe changes no data.
+In the packaged macOS Electron app, when the release check finds a version newer than the app, a notice at the bottom of the window names it with a `Download` link and a `Dismiss` button. Dismissing it hides it until the app's page loads again. Dismissing changes no data; the launch check records today's UTC date in `settings`.
 
 ## Sub-features
 
@@ -18,7 +18,7 @@ Preconditions: a seeded macOS run launched with `helpers/verify launch --electro
 - **Download link**: read link `Download`'s `href` without opening it: `https://www.bitcoincontrolcenter.com/#downloads`.
 - **Dismiss**: click button `Dismiss` inside that `status` element. The notice is gone. Click link `Settings`, then link `Home`: it stays gone.
 - **Back after a reload**: reload the page (`page.reload()` over CDP) and unlock with `246813` if asked. The notice shows again: the dismissal lasts only while the page stays loaded, as after a relaunch.
-- **Stored proof**: the dismissal is kept in the page's memory, so there is no database row. Instead, `logs/fake-requests.log` in the run's scratch folder holds a `GET /latest.json` line answered `200`. Copy that line into `stored.json`. `helpers/verify doctor` passes.
+- **Stored proof**: the dismissal is kept in the page's memory, so there is no dismissal row. Instead, `logs/fake-requests.log` in the run's scratch folder holds a `GET /latest.json 200 ua=tagged:<version>:mac` line with no query string, and `settings` holds `release_check_last_tagged_date` set to today's UTC date (`YYYY-MM-DD`). Save both into `stored.json`. `helpers/verify doctor` passes.
 
 ## Gotchas
 

@@ -42,6 +42,8 @@ function queueContext(
   options?: {
     recordAllSnapshots?: () => Promise<Result<void, Error>>
     onLogger?: (logger: Logger) => void
+    onReleaseCheckStop?: () => Promise<void>
+    onDbClose?: () => void
   },
 ): FakeContext {
   let closes = 0
@@ -57,8 +59,9 @@ function queueContext(
       start: (): void => {
         releaseCheckStarts += 1
       },
-      stop: (): void => {
+      stop: async (): Promise<void> => {
         releaseCheckStops += 1
+        await options?.onReleaseCheckStop?.()
       },
     },
     stopElectrum: (): void => {
@@ -68,6 +71,7 @@ function queueContext(
       $client: {
         close: (): void => {
           closes += 1
+          options?.onDbClose?.()
         },
       },
     },
@@ -307,6 +311,35 @@ describe('Sentinel routes', () => {
     } finally {
       releaseRequest()
     }
+  })
+
+  it('drains releaseCheckService.stop() before closing SQLite', async () => {
+    setup()
+    const events: string[] = []
+    let releaseDrain!: () => void
+    const draining = new Promise<void>((resolve) => {
+      releaseDrain = resolve
+    })
+    queueContext(0, {
+      onReleaseCheckStop: async () => {
+        events.push('release-stop-start')
+        await draining
+        events.push('release-stop-done')
+      },
+      onDbClose: () => {
+        events.push('db-close')
+      },
+    })
+
+    const server = await start({ listenPort: 0, registerSignalHandlers: false })
+    const shuttingDown = server.shutdown()
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25)
+    })
+    expect(events).toEqual(['release-stop-start'])
+    releaseDrain()
+    await shuttingDown
+    expect(events).toEqual(['release-stop-start', 'release-stop-done', 'db-close'])
   })
 })
 

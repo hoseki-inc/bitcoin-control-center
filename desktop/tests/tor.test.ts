@@ -167,4 +167,18 @@ describe('bundled Tor lifecycle', () => {
     await startup
     expect(kill.mock.calls.map(([signal]) => signal)).toEqual(['SIGTERM', 'SIGKILL'])
   })
+
+  it('waitUntilSettled waits read-only on an in-flight start and never launches Tor when stopped or failed', async () => {
+    const { tor, stdout, spawnProcess } = setup()
+    await expect(tor.waitUntilSettled()).resolves.toMatchObject({ state: 'stopped' })
+    expect(spawnProcess).not.toHaveBeenCalled()
+
+    const { pending } = await launch(tor)
+    const waiting = tor.waitUntilSettled()
+    expect(spawnProcess).toHaveBeenCalledTimes(1)
+    stdout.write(`${LISTENER}Bootstrapped 100% (done): Done\n`)
+    await expect(waiting).resolves.toMatchObject({ state: 'ready' })
+    await expect(pending).resolves.toMatchObject({ state: 'ready' })
+    expect(spawnProcess).toHaveBeenCalledTimes(1)
+  })
 })

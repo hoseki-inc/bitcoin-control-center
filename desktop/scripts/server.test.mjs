@@ -64,8 +64,11 @@ test('forwards desktop offline and managed Tor options to the bundled server', a
     export async function main(options) {
       if (options.waitForElectrum !== false) throw new Error('Offline startup flag missing')
       if (options.registerSignalHandlers !== false) throw new Error('registerSignalHandlers flag missing')
+      if (options.releaseVersion !== '1.4.5:0') throw new Error('releaseVersion missing')
+      if (options.releasePlatform !== 'mac') throw new Error('releasePlatform missing')
       if (options.releaseCheckUrl !== 'http://127.0.0.1:41234/latest.json') throw new Error('releaseCheckUrl missing')
       if (options.tor.getStatus().state !== 'ready') throw new Error('Tor manager missing')
+      if ((await options.tor.waitUntilSettled()).state !== 'ready') throw new Error('Tor waitUntilSettled missing')
       await options.tor.start()
       return { port: options.listenPort, async shutdown() {} }
     }
@@ -74,13 +77,17 @@ test('forwards desktop offline and managed Tor options to the bundled server', a
       waitForElectrum: false,
       listenPort: 51235,
       registerSignalHandlers: false,
+      releaseVersion: '1.4.5:0',
+      releasePlatform: 'mac',
       releaseCheckUrl: 'http://127.0.0.1:41234/latest.json',
       tor: {
         start: async () => {
           starts += 1
           return { state: 'ready' }
         },
+        waitUntilSettled: async () => ({ state: 'ready' }),
         getStatus: () => ({ state: 'ready' }),
+        getSocksProxy: () => null,
       },
     },
   )

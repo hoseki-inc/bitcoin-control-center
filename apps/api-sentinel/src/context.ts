@@ -21,7 +21,10 @@ import {
   type ConnectionDetails,
   ConnectionProfileStore,
   type ProfileReference,
+  type ReleaseCheckRoute,
   ReleaseCheckService,
+  type ReleaseHttpTlsOptions,
+  createReleaseCheckDateStore,
 } from './features/settings'
 import { StatementService } from './features/statements'
 import { initEncryption, loadCredentialEncryptionKey } from './lib/encrypted'
@@ -134,15 +137,17 @@ export interface AppContextOptions {
   waitForElectrum?: boolean
   /** Enabled only by desktop launchers: Settings can choose Electrum for statement lookups. */
   statementSourceSetting?: boolean
-  /** The running desktop release, such as `0.6.0:0`. Desktop release builds pass it to check for newer releases. */
   releaseVersion?: string
-  /** Overrides the release check URL (used only by desktop local verify against a loopback fake). */
+  releasePlatform?: string
   releaseCheckUrl?: string
+  releaseCheckTls?: ReleaseHttpTlsOptions
+  releaseCheckTorWaitTimeoutMs?: number
   /** Set only by `src/dev.ts`; never by a distribution. */
   electrumLatency?: ElectrumLatency
   /** Distribution-owned Tor process; Sentinel owns connection policy. */
   tor?: {
     start: () => Promise<{ state: string; message?: string }>
+    waitUntilSettled?: () => Promise<{ state: string; message?: string }>
     getStatus: () => {
       state: 'stopped' | 'starting' | 'ready' | 'failed'
       message?: string
@@ -179,29 +184,39 @@ export const createAppContext = asyncFn(
     }
 
     const storedProtocol = await getSetting('electrum_protocol')
+    const rawTorEnabled = await getSetting('tor_enabled')
+    const parsedTorEnabled =
+      rawTorEnabled === undefined || rawTorEnabled === 'false' ? false : rawTorEnabled === 'true' ? true : null
     let saved: ConnectionDetails = {
       host: (await getSetting('electrum_host')) ?? env.ELECTRUM_HOST,
       port: Number((await getSetting('electrum_port')) ?? env.ELECTRUM_PORT),
       protocol: storedProtocol === 'tcp' || storedProtocol === 'ssl' ? storedProtocol : env.ELECTRUM_PROTOCOL,
-      torEnabled: (await getSetting('tor_enabled')) === 'true',
+      torEnabled: parsedTorEnabled === true,
     }
     // Desktop starts with its active saved connection. The first launch saves the
     // current connection as that profile, keeping its server and Tor setting.
     const connectionProfiles = options.connectionProfiles === true ? new ConnectionProfileStore(database) : undefined
+    let torPolicy: 'direct' | 'tor' | 'unknown' =
+      parsedTorEnabled === null ? 'unknown' : parsedTorEnabled ? 'tor' : 'direct'
     if (connectionProfiles) {
-      const initialized = await connectionProfiles.initialize(saved)
+      const initialized = await connectionProfiles.initialize(parsedTorEnabled === null ? undefined : saved)
       const active = initialized.unwrapOr(undefined)
       if (active) {
         saved = active
+        torPolicy = active.torEnabled ? 'tor' : 'direct'
       } else {
-        // Never refuse to start over saved connections: use the last saved server,
-        // and connecting to a saved connection sets a new active one.
-        logger.error(
-          { reason: initialized.isErr() ? initialized.unwrapErr().message : 'The active saved connection is missing' },
-          'Saved connections are unavailable; using the last saved server',
-        )
+        torPolicy = 'unknown'
+        if (initialized.isErr() || parsedTorEnabled !== null) {
+          logger.error(
+            {
+              reason: initialized.isErr() ? initialized.unwrapErr().message : 'The active saved connection is missing',
+            },
+            'Saved connections are unavailable; using the last saved server',
+          )
+        }
       }
     }
+    let pendingTorSwitch = false
     const { host: electrumHost, port: electrumPort, protocol: electrumProtocol, torEnabled } = saved
     const tor = options.tor
 
@@ -318,10 +333,55 @@ export const createAppContext = asyncFn(
       logger,
       sourceSelectable: options.statementSourceSetting === true,
     })
+    const resolveReleaseCheckRoute = (): ReleaseCheckRoute => {
+      if (torPolicy === 'unknown') {
+        return { kind: 'skip', reason: 'Tor policy is unavailable' }
+      }
+      if (pendingTorSwitch) {
+        return { kind: 'skip', reason: 'Switching Electrum connection to Tor' }
+      }
+      if (torPolicy === 'direct') {
+        return { kind: 'direct' }
+      }
+      if (tor) {
+        const status = tor.getStatus()
+        if (status.state === 'starting') {
+          return {
+            kind: 'wait-tor',
+            wait:
+              tor.waitUntilSettled !== undefined
+                ? async (): Promise<void> => {
+                    await tor.waitUntilSettled?.()
+                  }
+                : null,
+          }
+        }
+        if (status.state === 'ready') {
+          const proxy = tor.getSocksProxy()
+          if (proxy === null) {
+            return { kind: 'skip', reason: 'Tor proxy is unavailable' }
+          }
+          return { kind: 'proxy', proxy: { host: proxy.host, port: proxy.port, isolate: true } }
+        }
+        return { kind: 'skip', reason: 'Tor is not ready' }
+      }
+      if (env.SOCKS_PROXY_HOST != null && env.SOCKS_PROXY_HOST !== '' && env.SOCKS_PROXY_PORT !== undefined) {
+        return {
+          kind: 'proxy',
+          proxy: { host: env.SOCKS_PROXY_HOST, port: env.SOCKS_PROXY_PORT, isolate: false },
+        }
+      }
+      return { kind: 'skip', reason: 'Tor proxy is not configured' }
+    }
     const releaseCheckService = new ReleaseCheckService({
       logger,
       installedVersion: options.releaseVersion,
+      platform: options.releasePlatform,
       url: options.releaseCheckUrl,
+      dateStore: createReleaseCheckDateStore(database),
+      resolveRoute: resolveReleaseCheckRoute,
+      torWaitTimeoutMs: options.releaseCheckTorWaitTimeoutMs,
+      tls: options.releaseCheckTls,
     })
 
     const interrupted = await statementService.failInterrupted()
@@ -346,15 +406,16 @@ export const createAppContext = asyncFn(
         return Err(new Error('An Electrum connection change is already in progress'))
       }
 
+      const configUsesTor = config.proxy !== undefined || config.resolveProxy !== undefined
       // Never log the server: a home node's address or onion address identifies the user.
-      logger.info(
-        { protocol: config.protocol, tor: config.proxy !== undefined || config.resolveProxy !== undefined },
-        'Reconnecting to Electrum server',
-      )
+      logger.info({ protocol: config.protocol, tor: configUsesTor }, 'Reconnecting to Electrum server')
       const newClient = new ElectrumClient(
         withSimulatedLatency({ requestTimeout: 10_000, ...config }, options.electrumLatency),
       )
       pendingClient = newClient
+      if (configUsesTor) {
+        pendingTorSwitch = true
+      }
       try {
         const result = await newClient.connect()
         if (isStopped()) {
@@ -374,6 +435,7 @@ export const createAppContext = asyncFn(
         const previousClient = ctx.electrumClient
         ctx.electrumClient = newClient
         ctx.electrumConfig = { host: config.host, port: config.port, protocol: config.protocol }
+        torPolicy = configUsesTor ? 'tor' : 'direct'
         onchainProvider.deps.electrum = newClient
         // Balances from the previous server may not hold on this one.
         walletBalanceService.invalidateAll()
@@ -385,6 +447,9 @@ export const createAppContext = asyncFn(
           newClient.disconnect()
         }
         pendingClient = null
+        if (configUsesTor) {
+          pendingTorSwitch = false
+        }
       }
     }
 

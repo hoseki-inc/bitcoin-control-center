@@ -4,6 +4,7 @@ import { pinFile } from './fileModels/pinFile'
 import { resolveMempoolUrl } from './mempool'
 import { sdk } from './sdk'
 import { uiPort } from './utils'
+import { versionGraph } from './versions'
 
 export const main = sdk.setupMain(async ({ effects }) => {
   // The SDK resolves only enabled addresses. Watching the resulting hostnames
@@ -42,6 +43,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
         ELECTRUM_PORT: electrs.port,
         // Every route needs the PIN, set from the Set PIN action and accepted over HTTPS only.
         SENTINEL_PIN: 'startos',
+        SENTINEL_RELEASE_VERSION: versionGraph.current.options.version,
+        SENTINEL_RELEASE_PLATFORM: 'start9',
       },
     },
     ready: {

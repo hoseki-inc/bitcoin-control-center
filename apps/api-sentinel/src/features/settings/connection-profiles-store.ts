@@ -76,9 +76,13 @@ export class ConnectionProfileStore {
    * existing one is never adopted here; with no room left, nothing becomes active. Returns the
    * active profile, if there is one.
    */
-  public async initialize(initial: ConnectionDetails): Promise<Result<ConnectionProfile | undefined, Error>> {
+  public async initialize(initial?: ConnectionDetails): Promise<Result<ConnectionProfile | undefined, Error>> {
     return this.write(async (tx) => {
-      if ((await this.getActiveId(tx)) === undefined && (await this.list(tx)).length < MAX_CONNECTION_PROFILES) {
+      if (
+        initial !== undefined &&
+        (await this.getActiveId(tx)) === undefined &&
+        (await this.list(tx)).length < MAX_CONNECTION_PROFILES
+      ) {
         const profile = await this.insert(tx, { ...initial, nickname: 'Current connection' })
         await this.saveSetting(tx, ACTIVE_KEY, profile.id)
       }

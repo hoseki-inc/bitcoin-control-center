@@ -6,11 +6,10 @@ interface ServerOptions {
   waitForElectrum?: boolean
   /** Lets Settings choose Electrum for statement lookups, which only the desktop app offers. */
   statementSourceSetting?: boolean
-  /** The running release, such as `0.6.0:0`, so Sentinel can check for newer ones. */
   releaseVersion?: string
-  /** Loopback release-check URL override used only by desktop local verify. */
+  releasePlatform?: string
   releaseCheckUrl?: string
-  tor?: Pick<TorManager, 'start' | 'getStatus' | 'getSocksProxy'>
+  tor?: Pick<TorManager, 'start' | 'getStatus' | 'getSocksProxy' | 'waitUntilSettled'>
   /** Port to bind; zero lets the operating system choose a free port. */
   listenPort?: number
   /** Turns on Sentinel's PIN, with the desktop app's rules. */

@@ -1,4 +1,9 @@
-// The only entry point for code outside the settings feature.
 export { type ConnectionDetails, ConnectionProfileStore, type ProfileReference } from './connection-profiles-store'
-export { ReleaseCheckService } from './release-check'
+export {
+  type ReleaseCheckDateStore,
+  type ReleaseCheckRoute,
+  ReleaseCheckService,
+  createReleaseCheckDateStore,
+} from './release-check'
+export type { ReleaseHttpGet, ReleaseHttpTlsOptions } from './release-check-http'
 export { settingsRouter } from './router'

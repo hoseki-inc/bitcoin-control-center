@@ -8,6 +8,7 @@ import {
   DATA_FOLDER_NAME,
   DEVELOPMENT_DATA_FOLDER_NAME,
   readReleaseVersion,
+  releasePlatformForDesktop,
   userDataPath,
 } from '../src/app-identity'
 
@@ -40,4 +41,10 @@ it('reads the release a packaged build was made from, and nothing from a run fro
   expect(read()).toBeUndefined()
   expect(read('0.6.0')).toBeUndefined()
   expect(readReleaseVersion(join(directory, 'missing.json'))).toBeUndefined()
+})
+
+it('maps desktop OS platforms to mac, windows, or empty string', () => {
+  expect(releasePlatformForDesktop('darwin')).toBe('mac')
+  expect(releasePlatformForDesktop('win32')).toBe('windows')
+  expect(releasePlatformForDesktop('linux')).toBe('')
 })

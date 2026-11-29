@@ -2,10 +2,14 @@
 # Sentinel and the web app first, then builds this image from the repository root.
 FROM node:22.23.4-bookworm-slim@sha256:5991875dfb80938dd8a6ba3fe3e96fd04929e70792762b3319d8caadbbe229bc
 
+ARG SENTINEL_RELEASE_VERSION
+RUN test -n "$SENTINEL_RELEASE_VERSION" && printf '%s\n' "$SENTINEL_RELEASE_VERSION" | grep -Eq '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}:[0-9]{1,6}$'
+
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3400 \
-    DATA_DIR=/data
+    DATA_DIR=/data \
+    SENTINEL_RELEASE_VERSION=${SENTINEL_RELEASE_VERSION}
 
 WORKDIR /app
 

@@ -57,9 +57,15 @@ export class TorManager {
     return status
   }
 
-  /** The SOCKS proxy of a ready Tor process, or null while Tor is not ready. */
   public getSocksProxy(): { host: string; port: number } | null {
     return this.status.state === 'ready' && this.socksPort !== null ? { host: '127.0.0.1', port: this.socksPort } : null
+  }
+
+  public async waitUntilSettled(): Promise<TorStatus> {
+    if (this.starting) {
+      return this.starting
+    }
+    return this.getStatus()
   }
 
   public async start(): Promise<TorStatus> {
