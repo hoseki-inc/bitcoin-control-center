@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
@@ -8,6 +8,7 @@ import { VERIFY_PIN, sentinelClient, signIn } from './client'
 import { type KeptBridge, bridgeModeNow } from './emulators/ledger'
 import { startLedger } from './emulators/ledger-launch'
 import { describeBundle } from './evidence-record'
+import { withLock } from './lock'
 import { ChildEnv, runToLog, startGroup } from './process'
 import { type LiveLedger, launchDecision, webBuildEnv } from './rules'
 import {
@@ -21,13 +22,15 @@ import {
   type RecordedProcess,
   type RunState,
   boundPort,
-  buildStamp,
+  buildStampAsync,
   canonicalizePath,
   fail,
   invalidMessage,
   isOurProcess,
   newRunId,
+  portLeaseDir,
   portOwnedBy,
+  processIdentity,
   processStartTime,
   readBundleProvenance,
   readJsonFile,
@@ -44,6 +47,7 @@ import {
   withRunLock,
   writeRunState,
 } from './run'
+import { prepareSentinelBuild, prepareWebBuild, sentinelEsbuildArgs } from './web-build-cache'
 
 // Starts Control Center for verification: the web app built into the run folder, served by Sentinel from source
 // on a free port, against the local fakes on an empty data folder. Never touches `pnpm dev` or its data.
@@ -54,6 +58,7 @@ import {
 
 const TSX = join(REPO_ROOT, 'node_modules/.bin/tsx')
 const VITE = join(REPO_ROOT, 'node_modules/.bin/vite')
+const ESBUILD = join(REPO_ROOT, 'node_modules/.bin/esbuild')
 const READY_TIMEOUT_MS = 90_000
 const DEFAULT_MAC_APP = join(REPO_ROOT, 'desktop/release/mac-arm64/Bitcoin Control Center.app')
 const CdpTargetListSchema = z.array(z.object({ type: z.string(), url: z.string() }))
@@ -269,7 +274,10 @@ async function startProcess(
   return recorded
 }
 
-async function freePort(): Promise<number> {
+const PortLeaseMapSchema = z.record(z.string(), z.number())
+const PORT_LEASE_TTL_MS = 15_000
+
+async function pickEphemeralPort(): Promise<number> {
   const server = createServer()
   await new Promise<void>((done) => {
     server.listen(0, '127.0.0.1', done)
@@ -283,8 +291,49 @@ async function freePort(): Promise<number> {
   return port
 }
 
+async function freePort(): Promise<number> {
+  const dir = portLeaseDir()
+  mkdirSync(dir, { recursive: true })
+  const leaseFile = join(dir, 'leases.json')
+  const lockDir = join(dir, 'leases.lock')
+  let chosen = 0
+  await withLock(lockDir, { identify: processIdentity }, async () => {
+    const now = Date.now()
+    const active: Record<string, number> = {}
+    if (existsSync(leaseFile)) {
+      try {
+        const parsed = parseUnknown(PortLeaseMapSchema, JSON.parse(readFileSync(leaseFile, 'utf8')))
+        if (parsed.isOk()) {
+          for (const [key, expiresAt] of Object.entries(parsed.unwrap())) {
+            if (expiresAt > now) {
+              active[key] = expiresAt
+            }
+          }
+        }
+      } catch {
+        void leaseFile
+      }
+    }
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const candidate = await pickEphemeralPort()
+      if (active[String(candidate)] === undefined) {
+        active[String(candidate)] = now + PORT_LEASE_TTL_MS
+        chosen = candidate
+        break
+      }
+    }
+    if (chosen === 0) {
+      chosen = await pickEphemeralPort()
+      active[String(chosen)] = now + PORT_LEASE_TTL_MS
+    }
+    writeFileSync(leaseFile, `${JSON.stringify(active, null, 2)}\n`)
+  })
+  return chosen
+}
+
 async function until<T>(what: string, check: () => Promise<T | null>, guard?: () => Promise<void>): Promise<T> {
   const deadline = Date.now() + READY_TIMEOUT_MS
+  let delayMs = 50
   for (;;) {
     if (guard !== undefined) {
       await guard()
@@ -296,7 +345,8 @@ async function until<T>(what: string, check: () => Promise<T | null>, guard?: ()
     if (Date.now() > deadline) {
       return abort(`Timed out waiting for ${what}`)
     }
-    await wait(500)
+    await wait(delayMs)
+    delayMs = Math.min(500, delayMs * 2)
   }
 }
 
@@ -321,7 +371,7 @@ async function hasPageTarget(cdpPort: number, origin: string): Promise<boolean> 
 // its handler names it.
 let build: RunState['build']
 try {
-  build = buildStamp()
+  build = await buildStampAsync()
 } catch (error) {
   await wait(100)
   build = await abort(
@@ -513,23 +563,70 @@ Next: ${setupPinInUi ? `set PIN ${VERIFY_PIN} in the app\n      ` : ''}${fresh ?
   process.exit(0)
 }
 
-console.log(`Run ${runId}: building the web app`)
+console.log(`Run ${runId}: preparing the web app`)
 const buildLog = openSync(join(paths.logsDir, 'ui-build.log'), 'a')
 try {
-  runToLog(
-    VITE,
-    ['build', '--mode', 'production.sentinel', '--outDir', join(paths.appDir, 'public'), '--emptyOutDir'],
-    {
-      cwd: join(REPO_ROOT, 'apps/control-center'),
-      env: webBuildEnv(desktop),
-      log: buildLog,
+  const cached = await prepareWebBuild({
+    build,
+    desktop,
+    outDir: join(paths.appDir, 'public'),
+    buildInto: (stagingDir) => {
+      runToLog(VITE, ['build', '--mode', 'production.sentinel', '--outDir', stagingDir, '--emptyOutDir'], {
+        cwd: join(REPO_ROOT, 'apps/control-center'),
+        env: webBuildEnv(desktop),
+        log: buildLog,
+      })
     },
-  )
-} catch {
+    verifyStamp: async () => buildStampAsync(),
+  })
+  if (cached.hit) {
+    writeFileSync(join(paths.logsDir, 'ui-build.log'), `Reused cached web build ${cached.key}\n`, { flag: 'a' })
+  }
+} catch (error) {
+  const detail = error instanceof Error ? error.message : String(error)
+  writeFileSync(join(paths.logsDir, 'ui-build.log'), `Web build failed: ${detail}\n`, { flag: 'a' })
   await abort(`The web app did not build. See ${join(paths.logsDir, 'ui-build.log')}`)
+} finally {
+  closeSync(buildLog)
 }
 
-// From here on processes are running, so any failure stops them before exiting.
+let sentinelEntryPoint: string | null = null
+if (existsSync(ESBUILD)) {
+  const sentinelBuildLog = openSync(join(paths.logsDir, 'sentinel-build.log'), 'a')
+  try {
+    const cachedSentinel = await prepareSentinelBuild({
+      build,
+      outDir: join(paths.appDir, 'sentinel'),
+      buildInto: (stagingDir) => {
+        runToLog(ESBUILD, sentinelEsbuildArgs(join(stagingDir, 'cli.js')), {
+          cwd: join(REPO_ROOT, 'apps/api-sentinel'),
+          env: ChildEnv.with(),
+          log: sentinelBuildLog,
+        })
+        cpSync(join(REPO_ROOT, 'apps/api-sentinel/drizzle'), join(stagingDir, 'drizzle'), { recursive: true })
+      },
+      verifyStamp: async () => buildStampAsync(),
+    })
+    sentinelEntryPoint = cachedSentinel.entryPoint
+    if (cachedSentinel.hit) {
+      writeFileSync(join(paths.logsDir, 'sentinel-build.log'), `Reused cached Sentinel build ${cachedSentinel.key}\n`, {
+        flag: 'a',
+      })
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    writeFileSync(join(paths.logsDir, 'sentinel-build.log'), `Sentinel bundle fallback to tsx: ${detail}\n`, {
+      flag: 'a',
+    })
+    if (detail.includes('Source tree changed during Sentinel build')) {
+      await abort(detail)
+    }
+    sentinelEntryPoint = null
+  } finally {
+    closeSync(sentinelBuildLog)
+  }
+}
+
 try {
   console.log('Starting the fake Electrum and mempool servers')
   const fakesProcess = await startProcess(
@@ -545,45 +642,94 @@ try {
   })
 
   console.log('Starting Sentinel')
-  const port = await freePort()
-  const url = `http://127.0.0.1:${port}`
-  // Only these variables reach Sentinel, so the caller's PIN, proxy or host settings can't change the run.
-  const sentinelVars = {
-    // tsx hands its --tsconfig to child processes; Sentinel needs its own.
-    TSX_TSCONFIG_PATH: join(REPO_ROOT, 'apps/api-sentinel/tsconfig.json'),
-    NODE_ENV: 'production',
-    HOST: '127.0.0.1',
-    PORT: String(port),
-    DATA_DIR: paths.dataDir,
-    APP_DIR: paths.appDir,
-    ELECTRUM_HOST: '127.0.0.1',
-    ELECTRUM_PORT: String(fakes.electrumPort),
-    ELECTRUM_PROTOCOL: 'tcp',
-    BITCOIN_NETWORK: 'mainnet',
-    MEMPOOL_API_URL: `http://127.0.0.1:${fakes.mempoolPort}`,
-    LOG_LEVEL: 'info',
-  }
-  const sentinelEnv = ChildEnv.with(pin ? { ...sentinelVars, SENTINEL_PIN: 'umbrel' } : sentinelVars)
-  const sentinelProcess = await startProcess(
-    'sentinel',
-    TSX,
-    desktop ? ['src/cli.ts', '--desktop'] : ['src/cli.ts'],
-    join(REPO_ROOT, 'apps/api-sentinel'),
-    sentinelEnv,
-  )
+  const sentinelCommand = sentinelEntryPoint !== null ? process.execPath : TSX
+  const sentinelArgs =
+    sentinelEntryPoint !== null
+      ? desktop
+        ? ['--enable-source-maps', sentinelEntryPoint, '--desktop']
+        : ['--enable-source-maps', sentinelEntryPoint]
+      : desktop
+        ? ['src/cli.ts', '--desktop']
+        : ['src/cli.ts']
 
-  // Ready means usable: the API answers, the web app is served, and Sentinel reached the fake Electrum.
+  let port = 0
+  let url = ''
+  let sentinelProcess: RecordedProcess | null = null
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    port = await freePort()
+    url = `http://127.0.0.1:${port}`
+    const sentinelVars = {
+      TSX_TSCONFIG_PATH: join(REPO_ROOT, 'apps/api-sentinel/tsconfig.json'),
+      NODE_ENV: 'production',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      DATA_DIR: paths.dataDir,
+      APP_DIR: paths.appDir,
+      ELECTRUM_HOST: '127.0.0.1',
+      ELECTRUM_PORT: String(fakes.electrumPort),
+      ELECTRUM_PROTOCOL: 'tcp',
+      BITCOIN_NETWORK: 'mainnet',
+      MEMPOOL_API_URL: `http://127.0.0.1:${fakes.mempoolPort}`,
+      LOG_LEVEL: 'info',
+    }
+    const sentinelEnv = ChildEnv.with(pin ? { ...sentinelVars, SENTINEL_PIN: 'umbrel' } : sentinelVars)
+    const candidate = await startProcess(
+      'sentinel',
+      sentinelCommand,
+      sentinelArgs,
+      join(REPO_ROOT, 'apps/api-sentinel'),
+      sentinelEnv,
+    )
+    const boundDeadline = Date.now() + READY_TIMEOUT_MS
+    let bound = false
+    let exitedEarly = false
+    let pollMs = 50
+    while (Date.now() < boundDeadline) {
+      if (!isOurProcess(candidate)) {
+        exitedEarly = true
+        break
+      }
+      if (portOwnedBy(port, candidate.pid)) {
+        bound = true
+        break
+      }
+      await wait(pollMs)
+      pollMs = Math.min(500, pollMs * 2)
+    }
+    if (bound) {
+      sentinelProcess = candidate
+      break
+    }
+    await stopProcess(candidate)
+    if (!exitedEarly || attempt === 1) {
+      await abort(`Sentinel did not bind port ${port}. See ${join(paths.logsDir, 'sentinel.log')}`)
+    }
+  }
+  if (sentinelProcess === null) {
+    await abort(`Sentinel did not start. See ${join(paths.logsDir, 'sentinel.log')}`)
+    throw new Error('Sentinel did not start')
+  }
+  const activeSentinel: RecordedProcess = sentinelProcess
+  const sentinelAlive = async (): Promise<void> => {
+    if (!isOurProcess(activeSentinel) || !portOwnedBy(port, activeSentinel.pid)) {
+      await abort(`Sentinel stopped or lost ownership of port ${port}. See ${join(paths.logsDir, 'sentinel.log')}`)
+    }
+  }
+
   const client = sentinelClient(url)
-  await until('Sentinel /health', async () => ((await fetch(`${url}/health`)).ok ? true : null))
-  await until('the web app', async () => ((await servesWebApp(url)) ? true : null))
+  await until('Sentinel /health', async () => ((await fetch(`${url}/health`)).ok ? true : null), sentinelAlive)
+  await until('the web app', async () => ((await servesWebApp(url)) ? true : null), sentinelAlive)
   if (pin) {
+    await sentinelAlive()
     await signIn(client, true)
   }
-  await until('Electrum to connect', async () =>
-    (await client.portalProve.settings.electrumStatus.query()).connected ? true : null,
+  await until(
+    'Electrum to connect',
+    async () => ((await client.portalProve.settings.electrumStatus.query()).connected ? true : null),
+    sentinelAlive,
   )
 
-  // The fake mempool is the only price source; with fallbacks off, prices never come from a public service.
+  await sentinelAlive()
   await client.portalProve.price.setSettings.mutate({ source: 'mempool', fallbacks: false })
 
   const state: RunState = {
@@ -596,7 +742,7 @@ try {
     pin,
     build,
     url,
-    sentinel: { ...sentinelProcess, port },
+    sentinel: { ...activeSentinel, port },
     fakes: { ...fakesProcess, ...fakes },
   }
   await writeRunState(paths, state)

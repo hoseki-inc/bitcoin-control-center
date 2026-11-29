@@ -51,11 +51,14 @@ if ((await countAccounts(client)) > 0) {
 }
 
 if (state.setupPinInUi) {
-  for (let waited = 0; !(await client.portalProve.settings.electrumStatus.query()).connected; waited += 500) {
-    if (waited >= 30_000) {
+  const deadline = Date.now() + 30_000
+  let delayMs = 50
+  while (!(await client.portalProve.settings.electrumStatus.query()).connected) {
+    if (Date.now() >= deadline) {
       fail(`Run ${paths.runId}'s Sentinel did not connect to the fake Electrum within 30 seconds.`)
     }
-    await wait(500)
+    await wait(delayMs)
+    delayMs = Math.min(500, delayMs * 2)
   }
   await client.portalProve.price.setSettings.mutate({ source: 'mempool', fallbacks: false })
 }
@@ -111,8 +114,11 @@ const pending = await client.portalProve.statements.initiateGeneration.mutate({
   address: null,
 })
 let statement = pending
-for (let waited = 0; statement.status === 'pending' && waited < 120_000; waited += 1000) {
-  await wait(1000)
+const statementDeadline = Date.now() + 120_000
+let pollMs = 50
+while (statement.status === 'pending' && Date.now() < statementDeadline) {
+  await wait(pollMs)
+  pollMs = Math.min(500, pollMs * 2)
   statement = await client.portalProve.statements.retrieve.query(pending.id)
 }
 if (statement.status !== 'completed') {

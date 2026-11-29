@@ -1,5 +1,8 @@
-import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
+import { type ChildProcess, type StdioOptions, execFileSync, spawn, spawnSync } from 'node:child_process'
+import { closeSync, openSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+
+export type { ChildProcess }
 
 // The only module in tools/verify that starts other programs (lint enforces it). Every child gets a ChildEnv, so the
 // caller's GIT_*, VITE_*, TZ or anything else outside the allowlist can never steer what a child acts on.
@@ -178,6 +181,93 @@ export function startGroup(
   return child
 }
 
+export function spawnDetached(
+  command: string,
+  args: string[],
+  { env, cwd, stdio }: CommandOptions & { stdio?: StdioOptions },
+): ChildProcess {
+  return spawn(command, args, {
+    cwd,
+    env: env.vars,
+    detached: true,
+    stdio: stdio ?? ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+export interface FileCommandResult {
+  code: number | null
+  signal: NodeJS.Signals | null
+  timedOut: boolean
+}
+
+export async function runToFileAsync(
+  command: string,
+  args: string[],
+  {
+    env,
+    cwd,
+    logFile,
+    timeoutMs,
+    onSpawn,
+  }: CommandOptions & { logFile: string; timeoutMs?: number; onSpawn?: (child: ChildProcess) => void },
+): Promise<FileCommandResult> {
+  const fd = openSync(logFile, 'a')
+  return new Promise((done) => {
+    const child = spawn(command, args, {
+      cwd,
+      env: env.vars,
+      detached: true,
+      stdio: ['ignore', fd, fd],
+    })
+    onSpawn?.(child)
+    let timedOut = false
+    let settled = false
+    const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      if (timer !== null) {
+        clearTimeout(timer)
+      }
+      try {
+        closeSync(fd)
+      } catch {
+        void fd
+      }
+      done({ code, signal, timedOut })
+    }
+    const timer =
+      timeoutMs === undefined
+        ? null
+        : setTimeout(() => {
+            timedOut = true
+            try {
+              if (child.pid !== undefined) {
+                process.kill(-child.pid, 'SIGKILL')
+              } else {
+                child.kill('SIGKILL')
+              }
+            } catch {
+              try {
+                child.kill('SIGKILL')
+              } catch {
+                void child.exitCode
+              }
+            }
+            setTimeout(() => {
+              finish(null, 'SIGKILL')
+            }, 500)
+          }, timeoutMs)
+    child.on('error', () => {
+      finish(1, null)
+    })
+    child.on('close', (code, signal) => {
+      finish(code, signal)
+    })
+  })
+}
+
 export interface AsyncCommandResult {
   code: number | null
   signal: NodeJS.Signals | null
@@ -190,15 +280,22 @@ export interface AsyncCommandResult {
 export async function runAsync(
   command: string,
   args: string[],
-  { env, cwd, timeoutMs }: CommandOptions & { timeoutMs?: number },
+  {
+    env,
+    cwd,
+    timeoutMs,
+    detached = true,
+    onSpawn,
+  }: CommandOptions & { timeoutMs?: number; detached?: boolean; onSpawn?: (child: ChildProcess) => void },
 ): Promise<AsyncCommandResult> {
   return new Promise((done) => {
     const child = spawn(command, args, {
       cwd,
       env: env.vars,
-      detached: true,
+      detached,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    onSpawn?.(child)
     let stdout = ''
     let stderr = ''
     let timedOut = false
@@ -251,4 +348,8 @@ export async function runAsync(
       finish(code, signal)
     })
   })
+}
+
+export function verifyAllowInject(): boolean {
+  return process.env['BCC_VERIFY_ALLOW_INJECT'] === '1'
 }

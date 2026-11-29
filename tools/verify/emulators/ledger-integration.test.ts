@@ -159,7 +159,7 @@ const MESSAGE =
 const APP_MESSAGE =
   'I, the owner, affirm sole control of this account. No other third-party claims/access permitted. Ownership revocable solely by me. ID=9nQurUa5DFGSQVgVEYE9Y'
 
-describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_TESTS=1)', () => {
+describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_TESTS=1)', { concurrent: true }, () => {
   it.each(['flex', 'nanosp'] as const)(
     'starts %s through the CLI, matches every xpub, signs and rejects on the device, then cleans up',
     async (model) => {

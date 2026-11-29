@@ -1183,7 +1183,7 @@ function minimalRunState(runId: string, url: string): RunState {
   }
 }
 
-describe('launchBridge', { timeout: 60_000 }, () => {
+describe.concurrent('launchBridge', { timeout: 60_000 }, () => {
   it('starts the real daemon as its own group, waits for its record, and stops with it', async () => {
     await withDaemonRun(async (paths, target) => {
       const launched = await launchBridge(paths, {
@@ -2885,7 +2885,7 @@ describe('bridge driving', { timeout: 30_000 }, () => {
   })
 })
 
-describe('stopRecordedGroups', { timeout: 30_000 }, () => {
+describe.concurrent('stopRecordedGroups', { timeout: 30_000 }, () => {
   it('reports a recorded group that is still running after its stop, and confirms gone once stopped', async () => {
     const log = openSync('/dev/null', 'w')
     const child = startGroup('sleep', ['60'], { cwd: REPO_ROOT, env: ChildEnv.with(), log })
@@ -2943,7 +2943,7 @@ describe('stopRecordedGroups', { timeout: 30_000 }, () => {
   })
 })
 
-describe('bridgeModeNow', { timeout: 20_000 }, () => {
+describe.concurrent('bridgeModeNow', { timeout: 20_000 }, () => {
   it('sends the token only to a control port held by the bridge, as evidence and launch read the mode', async () => {
     const paths = runPaths(`mode-${Math.random().toString(36).slice(2, 10)}`)
     mkdirSync(paths.runDir, { recursive: true })

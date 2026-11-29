@@ -18,7 +18,7 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { describe, it } from 'vitest'
 import { z } from 'zod'
 import type { BridgeStatus } from './emulators/ledger-bridge'
-import { ChildEnv, runAsync, runCommand, runCommandResult, runToLog, startGroup } from './process'
+import { ChildEnv, runAsync, runCommand, startGroup } from './process'
 import {
   type EmulatorState,
   HELPER,
@@ -40,29 +40,21 @@ interface HelperResult {
   failed: boolean
 }
 
-/** Runs the helper as an agent would and returns what it printed and whether it failed. */
-function helper(args: string[], extra: Readonly<Record<string, string>> = {}): HelperResult {
+async function helper(args: string[], extra: Readonly<Record<string, string>> = {}): Promise<HelperResult> {
   const dir = mkdtempSync(join(tmpdir(), 'verify-helper-'))
   try {
-    return helperIn(dir, args, extra)
+    return await helperInAsync(dir, args, extra)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 }
 
-function helperIn(dir: string, args: string[], extra: Readonly<Record<string, string>> = {}): HelperResult {
-  const logFile = join(dir, `out-${Math.random().toString(36).slice(2)}.log`)
-  const log = openSync(logFile, 'w')
-  let failed = false
-  try {
-    // Runs live under the temp folder, so the helper gets this test's own: it can never touch a real run.
-    runToLog(join(REPO_ROOT, HELPER), args, { cwd: REPO_ROOT, env: ChildEnv.with({ TMPDIR: dir, ...extra }), log })
-  } catch {
-    failed = true
-  } finally {
-    closeSync(log)
-  }
-  return { output: readFileSync(logFile, 'utf8'), failed }
+async function helperIn(
+  dir: string,
+  args: string[],
+  extra: Readonly<Record<string, string>> = {},
+): Promise<HelperResult> {
+  return helperInAsync(dir, args, extra)
 }
 
 async function helperInAsync(
@@ -207,10 +199,9 @@ interface AttributedRun {
   calls: DockerCall[]
 }
 
-/** The Docker calls made while `run` ran. */
-function callsDuring(fakeDocker: FakeDocker, run: () => HelperResult): AttributedRun {
+async function callsDuring(fakeDocker: FakeDocker, run: () => Promise<HelperResult>): Promise<AttributedRun> {
   const before = fakeDocker.readCalls().length
-  const result = run()
+  const result = await run()
   return { result, calls: fakeDocker.readCalls().slice(before) }
 }
 
@@ -268,19 +259,19 @@ function runStateRecord(runId: string, emulators: EmulatorState[] = []): RunStat
   return state
 }
 
-describe('helpers/verify', () => {
-  it("uses the caller's TMP when TMPDIR isn't set, as Node does", () => {
+describe.concurrent('helpers/verify', () => {
+  it("uses the caller's TMP when TMPDIR isn't set, as Node does", async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'verify-tmp-'))
     try {
-      const { output } = helper(['cleanup', '--run', 'no-such-run'], { TMPDIR: '', TMP: tmp })
+      const { output } = await helper(['cleanup', '--run', 'no-such-run'], { TMPDIR: '', TMP: tmp })
       assert.match(output, new RegExp(`Removed ${tmp}/bcc-verify/`))
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   }, 30_000)
 
-  it("starts the scripts without the caller's NODE_OPTIONS or proxy settings", () => {
-    const { output } = helper(['query', '--run', 'no-such-run', '--sql', 'SELECT 1'], {
+  it("starts the scripts without the caller's NODE_OPTIONS or proxy settings", async () => {
+    const { output } = await helper(['query', '--run', 'no-such-run', '--sql', 'SELECT 1'], {
       NODE_OPTIONS: '--require /no-such-hook.js',
       NODE_USE_ENV_PROXY: '1',
       HTTP_PROXY: 'http://127.0.0.1:9',
@@ -288,110 +279,124 @@ describe('helpers/verify', () => {
     assert.doesNotMatch(output, /no-such-hook/)
   }, 30_000)
 
-  it('refuses a flag without its value instead of picking a run', () => {
-    const { output, failed } = helper(['cleanup', '--run'])
+  it('refuses a flag without its value instead of picking a run', async () => {
+    const { output, failed } = await helper(['cleanup', '--run'])
     assert.equal(failed, true)
     assert.match(output, /argument missing/)
   }, 30_000)
 
-  it('refuses a retired or unknown flag', () => {
-    const { output, failed } = helper(['evidence', 'record', 'statements', '--sub', 'listed', '--run', 'no-such-run'])
+  it('refuses a retired or unknown flag', async () => {
+    const { output, failed } = await helper([
+      'evidence',
+      'record',
+      'statements',
+      '--sub',
+      'listed',
+      '--run',
+      'no-such-run',
+    ])
     assert.equal(failed, true)
     assert.match(output, /Unknown option '--sub'/)
   }, 30_000)
 
-  it('reads --run=ID as that run', () => {
-    const { output } = helper(['doctor', '--run=no-such-run'])
+  it('reads --run=ID as that run', async () => {
+    const { output } = await helper(['doctor', '--run=no-such-run'])
     assert.match(output, /no-such-run/)
   }, 30_000)
 
   it(
     'validates emulator CLI flags, treats BCC_VERIFY_CACHE_DIR as cache root, rejects relative cache paths, and makes zero Docker calls',
     { timeout: 60_000 },
-    () => {
+    async () => {
       const dir = mkdtempSync(join(tmpdir(), 'verify-emu-cli-'))
       try {
         const fakeDocker = createFakeDocker(dir, baseWorld())
         const env = { PATH: fakeDocker.pathEnv }
 
-        const bad = helperIn(dir, ['emulator', 'bogus'], env)
+        const [bad, missingDevice, startLedger, startTrezor, badButton, relativeCache, emptyDoctor] = await Promise.all(
+          [
+            helperIn(dir, ['emulator', 'bogus'], env),
+            helperIn(dir, ['emulator', 'press'], env),
+            helperIn(dir, ['emulator', 'start', '--device', 'ledger'], {
+              ...env,
+              BCC_VERIFY_CACHE_DIR: '/tmp/bcc-test-cache-root',
+            }),
+            helperIn(dir, ['emulator', 'start', '--device', 'trezor'], env),
+            helperIn(dir, ['emulator', 'press', '--device', 'ledger', '--button', 'up'], env),
+            helperIn(dir, ['emulator', 'start', '--device', 'ledger'], {
+              ...env,
+              BCC_VERIFY_CACHE_DIR: './relative-cache',
+            }),
+            helperIn(dir, ['doctor', '--run', 'empty-run'], env),
+          ],
+        )
         assert.equal(bad.failed, true)
         assert.match(bad.output, /Expected emulator action/)
-
-        const missingDevice = helperIn(dir, ['emulator', 'press'], env)
         assert.equal(missingDevice.failed, true)
         assert.match(missingDevice.output, /--device is required/)
-
-        // Without a run there is nothing to attach a Ledger to, and start says so before asking Docker anything.
-        const startLedger = helperIn(dir, ['emulator', 'start', '--device', 'ledger'], {
-          ...env,
-          BCC_VERIFY_CACHE_DIR: '/tmp/bcc-test-cache-root',
-        })
         assert.equal(startLedger.failed, true)
         assert.match(startLedger.output, /No verification run exists/)
-
-        const startTrezor = helperIn(dir, ['emulator', 'start', '--device', 'trezor'], env)
         assert.equal(startTrezor.failed, true)
         assert.match(startTrezor.output, /Trezor emulator runner is not implemented yet \(seed: primary\)/)
-        for (const action of ['disconnect', 'fault']) {
-          const trezorStub = helperIn(
-            dir,
-            ['emulator', action, '--device', 'trezor', ...(action === 'fault' ? ['--mode', 'ok'] : [])],
-            env,
-          )
-          assert.equal(trezorStub.failed, true)
-          assert.match(trezorStub.output, new RegExp(`cannot run '${action}'`))
-        }
-        for (const badMode of ['bogus', 'disconnect']) {
-          const badFault = runCommandResult(
-            join(REPO_ROOT, HELPER),
-            ['emulator', 'fault', '--device', 'ledger', '--mode', badMode, '--run', 'no-such-run'],
-            { cwd: REPO_ROOT, env: ChildEnv.with({ TMPDIR: dir, ...env }) },
-          )
-          assert.equal(badFault.status, 2, `${badFault.stdout}${badFault.stderr}`)
-          assert.match(`${badFault.stdout}${badFault.stderr}`, /Unknown Ledger --mode/)
-        }
-        const badButton = helperIn(dir, ['emulator', 'press', '--device', 'ledger', '--button', 'up'], env)
         assert.equal(badButton.failed, true)
         assert.match(badButton.output, /Unknown --button up/)
+        assert.equal(relativeCache.failed, true)
+        assert.match(relativeCache.output, /BCC_VERIFY_CACHE_DIR must be an absolute path/)
+        assert.match(emptyDoctor.output, /PASS\s+emulators\s+none/)
+
+        await Promise.all([
+          ...(['disconnect', 'fault'] as const).map(async (action) => {
+            const trezorStub = await helperIn(
+              dir,
+              ['emulator', action, '--device', 'trezor', ...(action === 'fault' ? ['--mode', 'ok'] : [])],
+              env,
+            )
+            assert.equal(trezorStub.failed, true)
+            assert.match(trezorStub.output, new RegExp(`cannot run '${action}'`))
+          }),
+          ...(['bogus', 'disconnect'] as const).map(async (badMode) => {
+            const badFault = await runAsync(
+              join(REPO_ROOT, HELPER),
+              ['emulator', 'fault', '--device', 'ledger', '--mode', badMode, '--run', 'no-such-run'],
+              { cwd: REPO_ROOT, env: ChildEnv.with({ TMPDIR: dir, ...env }) },
+            )
+            assert.equal(badFault.code, 2, `${badFault.stdout}${badFault.stderr}`)
+            assert.match(`${badFault.stdout}${badFault.stderr}`, /Unknown Ledger --mode/)
+          }),
+        ])
 
         mkdirSync(runDirIn(dir, 'no-ledger-run'), { recursive: true })
         writeJson(join(runDirIn(dir, 'no-ledger-run'), 'run.json'), runStateRecord('no-ledger-run'))
-        for (const action of ['press', 'reject', 'screenshot', 'disconnect', 'fault']) {
-          const args = [
-            'emulator',
-            action,
-            '--device',
-            'ledger',
-            ...(action === 'fault' ? ['--mode', 'locked'] : []),
-            '--run',
-            'no-ledger-run',
-          ]
-          const idle = helperIn(dir, args, env)
-          assert.equal(idle.failed, true)
-          assert.match(idle.output, /No Ledger emulator is running for run no-ledger-run/)
-        }
+        await Promise.all(
+          (['press', 'reject', 'screenshot', 'disconnect', 'fault'] as const).map(async (action) => {
+            const args = [
+              'emulator',
+              action,
+              '--device',
+              'ledger',
+              ...(action === 'fault' ? ['--mode', 'locked'] : []),
+              '--run',
+              'no-ledger-run',
+            ]
+            const idle = await helperIn(dir, args, env)
+            assert.equal(idle.failed, true)
+            assert.match(idle.output, /No Ledger emulator is running for run no-ledger-run/)
+          }),
+        )
         rmSync(runDirIn(dir, 'no-ledger-run'), { recursive: true, force: true })
 
-        const relativeCache = helperIn(dir, ['emulator', 'start', '--device', 'ledger'], {
-          ...env,
-          BCC_VERIFY_CACHE_DIR: './relative-cache',
-        })
-        assert.equal(relativeCache.failed, true)
-        assert.match(relativeCache.output, /BCC_VERIFY_CACHE_DIR must be an absolute path/)
-
-        const emptyDoctor = helperIn(dir, ['doctor', '--run', 'empty-run'], env)
-        assert.match(emptyDoctor.output, /PASS\s+emulators\s+none/)
-
         mkdirSync(runDirIn(dir, 'empty-cleanup-run'), { recursive: true })
-        const emptyStop = helperIn(dir, ['emulator', 'stop', '--run', 'empty-cleanup-run', '--device', 'ledger'], env)
+        const emptyStop = await helperIn(
+          dir,
+          ['emulator', 'stop', '--run', 'empty-cleanup-run', '--device', 'ledger'],
+          env,
+        )
         assert.equal(emptyStop.failed, false)
         assert.match(emptyStop.output, /No ledger emulator recorded/)
-        const emptyCleanup = helperIn(dir, ['cleanup', '--run', 'empty-cleanup-run'], env)
+        const emptyCleanup = await helperIn(dir, ['cleanup', '--run', 'empty-cleanup-run'], env)
         assert.equal(emptyCleanup.failed, false)
         assert.equal(existsSync(runDirIn(dir, 'empty-cleanup-run')), false)
 
-        // Neither skeleton start, nor doctor, stop or cleanup on an empty run may invoke Docker, not even docker info.
         assert.deepEqual(fakeDocker.readCalls(), [])
       } finally {
         rmSync(dir, { recursive: true, force: true })
@@ -399,7 +404,7 @@ describe('helpers/verify', () => {
     },
   )
 
-  it('pins Docker calls to the recorded daemon, attributes each removal to its command, and forwards DOCKER_* for unpinned records', () => {
+  it('pins Docker calls to the recorded daemon, attributes each removal to its command, and forwards DOCKER_* for unpinned records', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-docker-cli-'))
     try {
       const callerSocket = 'unix:///tmp/colima.sock'
@@ -409,7 +414,6 @@ describe('helpers/verify', () => {
       })
       const runDir = runDirIn(dir, 'docker-test-run')
       mkdirSync(runDir, { recursive: true })
-      // CID_2 is an older record without its daemon: only the caller's own Docker settings can reach it.
       writeJson(join(runDir, 'containers.json'), [
         containerRecord('emulator:ledger', CID_1, DAEMON_A),
         containerRecord('emulator:trezor', CID_2),
@@ -423,19 +427,18 @@ describe('helpers/verify', () => {
       }
       const fromCaller = { DOCKER_HOST: callerSocket, DOCKER_CONTEXT: 'local-b', DOCKER_CONFIG: '/tmp/colima-config' }
 
-      const doctorStopped = helperIn(dir, ['doctor', '--run', 'docker-test-run'], callerEnv)
+      const doctorStopped = await helperIn(dir, ['doctor', '--run', 'docker-test-run'], callerEnv)
       assert.equal(doctorStopped.failed, true)
       assert.match(doctorStopped.output, new RegExp(`FAIL\\s+emulators\\s+.*${CID_1}.*not running`))
 
-      // Even if inspect says running, an unregistered container only in containers.json must FAIL doctor.
       fakeDocker.setWorld((world) => {
         world.daemons['daemon-a'] = { containers: { [CID_1]: 'running', [CID_2]: 'running' } }
       })
-      const doctorUnregistered = helperIn(dir, ['doctor', '--run', 'docker-test-run'], callerEnv)
+      const doctorUnregistered = await helperIn(dir, ['doctor', '--run', 'docker-test-run'], callerEnv)
       assert.equal(doctorUnregistered.failed, true)
       assert.match(doctorUnregistered.output, /FAIL\s+emulators\s+.*without emulator registration\/health check/)
 
-      const status = callsDuring(fakeDocker, () =>
+      const status = await callsDuring(fakeDocker, async () =>
         helperIn(dir, ['emulator', 'status', '--run', 'docker-test-run'], callerEnv),
       )
       assert.equal(status.result.failed, false)
@@ -450,21 +453,21 @@ describe('helpers/verify', () => {
         { args: `inspect --type container -f {{.State.Running}} -- ${CID_2}`, ...fromCaller, daemon: 'daemon-a' },
       ])
 
-      const stop = callsDuring(fakeDocker, () =>
+      const stop = await callsDuring(fakeDocker, async () =>
         helperIn(dir, ['emulator', 'stop', '--run', 'docker-test-run', '--device', 'ledger'], callerEnv),
       )
       assert.equal(stop.result.failed, false)
       assert.match(stop.result.output, new RegExp(`removed container ${CID_1}`))
-      // The stop touches only the ledger container, on its own daemon, whatever the caller's shell selects.
       assert.deepEqual(stop.calls, [
         { args: 'info --format {{.ID}}', ...pinnedTo(DAEMON_A), daemon: 'daemon-a' },
         { args: `rm -f -- ${CID_1}`, ...pinnedTo(DAEMON_A), daemon: 'daemon-a' },
       ])
 
-      const cleanup = callsDuring(fakeDocker, () => helperIn(dir, ['cleanup', '--run', 'docker-test-run'], callerEnv))
+      const cleanup = await callsDuring(fakeDocker, async () =>
+        helperIn(dir, ['cleanup', '--run', 'docker-test-run'], callerEnv),
+      )
       assert.equal(cleanup.result.failed, false)
       assert.equal(existsSync(runDir), false)
-      // Cleanup removes only what stop left, and only with Docker echoing the unpinned record's ID back.
       assert.deepEqual(cleanup.calls, [{ args: `rm -f -- ${CID_2}`, ...fromCaller, daemon: 'daemon-a' }])
       assert.deepEqual(fakeDocker.world().daemons['daemon-a']?.containers, {})
 
@@ -474,7 +477,7 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('keeps containers another daemon now answers for, through both stop and cleanup, then retries cleanly on the owner', () => {
+  it('keeps containers another daemon now answers for, through both stop and cleanup, then retries cleanly on the owner', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-docker-switch-'))
     try {
       const runId = 'switch-run'
@@ -503,14 +506,13 @@ describe('helpers/verify', () => {
       const containersBefore = readFileSync(containersFile, 'utf8')
       const stateBefore = readFileSync(stateFile, 'utf8')
 
-      // local-a's socket now reaches local-b's daemon, which has no such containers and exits 0 on rm -f.
       const fakeDocker = createFakeDocker(dir, {
         ...baseWorld({ [CID_1]: 'running', [CID_2]: 'running' }),
         endpoints: { [ENDPOINT_A]: 'daemon-b', [ENDPOINT_B]: 'daemon-b' },
       })
       const onB = { PATH: fakeDocker.pathEnv, DOCKER_CONTEXT: 'local-b' }
 
-      const stop = callsDuring(fakeDocker, () =>
+      const stop = await callsDuring(fakeDocker, async () =>
         helperIn(dir, ['emulator', 'stop', '--run', runId, '--device', 'ledger'], onB),
       )
       assert.equal(stop.result.failed, true)
@@ -520,7 +522,7 @@ describe('helpers/verify', () => {
         ['info --format {{.ID}}'],
       )
 
-      const cleanup = callsDuring(fakeDocker, () => helperIn(dir, ['cleanup', '--run', runId], onB))
+      const cleanup = await callsDuring(fakeDocker, async () => helperIn(dir, ['cleanup', '--run', runId], onB))
       assert.equal(cleanup.result.failed, true)
       assert.match(cleanup.result.output, /daemon-b, not daemon-a/)
       assert.match(cleanup.result.output, /Kept .* because cleanup had errors/)
@@ -529,20 +531,18 @@ describe('helpers/verify', () => {
         ['info --format {{.ID}}', 'info --format {{.ID}}'],
       )
 
-      // Neither command removed or forgot anything, and the owner still runs both containers.
       assert.equal(existsSync(runDir), true)
       assert.equal(readFileSync(containersFile, 'utf8'), containersBefore)
       assert.equal(readFileSync(stateFile, 'utf8'), stateBefore)
       assert.deepEqual(Object.keys(fakeDocker.world().daemons['daemon-a']?.containers ?? {}), [CID_1, CID_2])
 
-      // Switch back to local-a.
       fakeDocker.setWorld((world) => {
         world.endpoints[ENDPOINT_A] = 'daemon-a'
         world.currentContext = 'local-a'
       })
       const onA = { PATH: fakeDocker.pathEnv, DOCKER_CONTEXT: 'local-a' }
 
-      const retryStop = callsDuring(fakeDocker, () =>
+      const retryStop = await callsDuring(fakeDocker, async () =>
         helperIn(dir, ['emulator', 'stop', '--run', runId, '--device', 'ledger'], onA),
       )
       assert.equal(retryStop.result.failed, false, retryStop.result.output)
@@ -553,7 +553,7 @@ describe('helpers/verify', () => {
       assert.doesNotMatch(readFileSync(containersFile, 'utf8'), new RegExp(CID_1))
       assert.doesNotMatch(readFileSync(stateFile, 'utf8'), new RegExp(CID_1))
 
-      const retryCleanup = callsDuring(fakeDocker, () => helperIn(dir, ['cleanup', '--run', runId], onA))
+      const retryCleanup = await callsDuring(fakeDocker, async () => helperIn(dir, ['cleanup', '--run', runId], onA))
       assert.equal(retryCleanup.result.failed, false, retryCleanup.result.output)
       assert.deepEqual(
         retryCleanup.calls.map((call) => `${call.args} @${call.daemon ?? 'none'}`),
@@ -568,7 +568,7 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('keeps records when the socket changes daemons between the identity check and the removal, through stop and cleanup', () => {
+  it('keeps records when the socket changes daemons between the identity check and the removal, through stop and cleanup', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-docker-midway-'))
     try {
       const runId = 'midway-run'
@@ -589,9 +589,8 @@ describe('helpers/verify', () => {
         })
       }
 
-      // daemon-a answers the check, then daemon-b answers rm -f with a silent exit 0 for an ID it doesn't have.
       switchMidway()
-      const stop = callsDuring(fakeDocker, () =>
+      const stop = await callsDuring(fakeDocker, async () =>
         helperIn(dir, ['emulator', 'stop', '--run', runId, '--device', 'ledger'], env),
       )
       assert.equal(stop.result.failed, true)
@@ -602,18 +601,17 @@ describe('helpers/verify', () => {
       )
 
       switchMidway()
-      const cleanup = callsDuring(fakeDocker, () => helperIn(dir, ['cleanup', '--run', runId], env))
+      const cleanup = await callsDuring(fakeDocker, async () => helperIn(dir, ['cleanup', '--run', runId], env))
       assert.equal(cleanup.result.failed, true)
       assert.match(cleanup.result.output, /Docker reported it absent, but then/)
       assert.equal(existsSync(runDir), true)
       assert.equal(readFileSync(containersFile, 'utf8'), containersBefore)
       assert.deepEqual(Object.keys(fakeDocker.world().daemons['daemon-a']?.containers ?? {}), [CID_1, CID_2])
 
-      // With daemon-a answering throughout, the retry removes both and the run.
       fakeDocker.setWorld((world) => {
         world.endpoints[ENDPOINT_A] = 'daemon-a'
       })
-      const retry = helperIn(dir, ['cleanup', '--run', runId], env)
+      const retry = await helperIn(dir, ['cleanup', '--run', runId], env)
       assert.equal(retry.failed, false, retry.output)
       assert.equal(existsSync(runDir), false)
       assert.deepEqual(fakeDocker.world().daemons['daemon-a']?.containers, {})
@@ -622,7 +620,7 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('keeps container records and exits nonzero on failed docker rm, and succeeds on retry', () => {
+  it('keeps container records and exits nonzero on failed docker rm, and succeeds on retry', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-docker-fail-rm-'))
     try {
       const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
@@ -636,22 +634,21 @@ describe('helpers/verify', () => {
 
       const env = { PATH: fakeDocker.pathEnv }
 
-      const failedStop = helperIn(dir, ['emulator', 'stop', '--run', 'retry-rm-run', '--device', 'ledger'], env)
+      const failedStop = await helperIn(dir, ['emulator', 'stop', '--run', 'retry-rm-run', '--device', 'ledger'], env)
       assert.equal(failedStop.failed, true)
       assert.match(failedStop.output, /Cannot connect to the Docker daemon/)
       assert.match(readFileSync(containersFile, 'utf8'), new RegExp(CID_1))
 
-      const failedCleanup = helperIn(dir, ['cleanup', '--run', 'retry-rm-run'], env)
+      const failedCleanup = await helperIn(dir, ['cleanup', '--run', 'retry-rm-run'], env)
       assert.equal(failedCleanup.failed, true)
       assert.match(failedCleanup.output, /Cannot connect to the Docker daemon/)
       assert.equal(existsSync(runDir), true)
       assert.match(readFileSync(containersFile, 'utf8'), new RegExp(CID_1))
 
-      // Docker recovers: retry succeeds and removes the run directory.
       fakeDocker.setWorld((world) => {
         world.daemons['daemon-a'] = { containers: { [CID_1]: 'stopped' } }
       })
-      const retryCleanup = helperIn(dir, ['cleanup', '--run', 'retry-rm-run'], env)
+      const retryCleanup = await helperIn(dir, ['cleanup', '--run', 'retry-rm-run'], env)
       assert.equal(retryCleanup.failed, false)
       assert.equal(existsSync(runDir), false)
 
@@ -661,7 +658,7 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('treats corrupt containers.json as an error across status, stop, doctor, and cleanup without overwriting or deleting it', () => {
+  it('treats corrupt containers.json as an error across status, stop, doctor, and cleanup without overwriting or deleting it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-corrupt-containers-'))
     try {
       const fakeDocker = createFakeDocker(dir, baseWorld())
@@ -672,24 +669,19 @@ describe('helpers/verify', () => {
       writeFileSync(containersFile, corruptBytes)
       const env = { PATH: fakeDocker.pathEnv }
 
-      const statusResult = helperIn(dir, ['emulator', 'status', '--run', 'corrupt-containers-run'], env)
+      const [statusResult, stopResult, doctorResult, cleanupResult] = await Promise.all([
+        helperIn(dir, ['emulator', 'status', '--run', 'corrupt-containers-run'], env),
+        helperIn(dir, ['emulator', 'stop', '--run', 'corrupt-containers-run', '--device', 'ledger'], env),
+        helperIn(dir, ['doctor', '--run', 'corrupt-containers-run'], env),
+        helperIn(dir, ['cleanup', '--run', 'corrupt-containers-run'], env),
+      ])
       assert.equal(statusResult.failed, true)
       assert.match(statusResult.output, /does not parse/)
       assert.doesNotMatch(statusResult.output, /No emulators recorded/)
-
-      const stopResult = helperIn(
-        dir,
-        ['emulator', 'stop', '--run', 'corrupt-containers-run', '--device', 'ledger'],
-        env,
-      )
       assert.equal(stopResult.failed, true)
       assert.match(stopResult.output, /does not parse/)
-
-      const doctorResult = helperIn(dir, ['doctor', '--run', 'corrupt-containers-run'], env)
       assert.equal(doctorResult.failed, true)
       assert.match(doctorResult.output, /FAIL\s+emulators\s+.*does not parse/)
-
-      const cleanupResult = helperIn(dir, ['cleanup', '--run', 'corrupt-containers-run'], env)
       assert.equal(cleanupResult.failed, true)
       assert.match(cleanupResult.output, /does not parse/)
 
@@ -701,7 +693,7 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('says a run.json naming another run does not match its folder, and cleanup still clears it from the journals', () => {
+  it('says a run.json naming another run does not match its folder, and cleanup still clears it from the journals', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-mismatch-cli-'))
     try {
       const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
@@ -714,22 +706,23 @@ describe('helpers/verify', () => {
       writeJson(join(runDir, 'processes.json'), [{ name: 'sentinel', pid: 999_999, startedAt: 'never' }])
       const mismatch = /run ID "another-run" does not match directory "mismatch-run"/
 
-      const doctor = helperIn(dir, ['doctor', '--run', runId], env)
+      const [doctor, query, status] = await Promise.all([
+        helperIn(dir, ['doctor', '--run', runId], env),
+        helperIn(dir, ['query', '--run', runId, '--sql', 'SELECT 1'], env),
+        helperIn(dir, ['emulator', 'status', '--run', runId], env),
+      ])
       assert.equal(doctor.failed, true)
       assert.match(doctor.output, new RegExp(`FAIL\\s+run\\s+.*${mismatch.source}`))
-      const query = helperIn(dir, ['query', '--run', runId, '--sql', 'SELECT 1'], env)
       assert.equal(query.failed, true)
       assert.match(query.output, mismatch)
       assert.match(query.output, /Clean up this run and launch a new one/)
-      const status = helperIn(dir, ['emulator', 'status', '--run', runId], env)
       assert.equal(status.failed, true)
       assert.match(status.output, mismatch)
       for (const result of [doctor, query, status]) {
         assert.doesNotMatch(result.output, /run\.json does not parse/)
       }
 
-      // The advice works: cleanup removes the journaled container and the folder.
-      const cleanup = callsDuring(fakeDocker, () => helperIn(dir, ['cleanup', '--run', runId], env))
+      const cleanup = await callsDuring(fakeDocker, async () => helperIn(dir, ['cleanup', '--run', runId], env))
       assert.equal(cleanup.result.failed, false, cleanup.result.output)
       assert.deepEqual(
         cleanup.calls.map((call) => call.args),
@@ -737,17 +730,15 @@ describe('helpers/verify', () => {
       )
       assert.equal(existsSync(runDir), false)
 
-      // A run.json that doesn't parse at all is cleared the same way.
       const corruptDir = runDirIn(dir, 'corrupt-state-run')
       mkdirSync(corruptDir, { recursive: true })
       writeFileSync(join(corruptDir, 'run.json'), '{"runId": ')
-      // With no processes.json either, nothing says which processes the run started, so cleanup keeps the folder.
-      const blind = helperIn(dir, ['cleanup', '--run', 'corrupt-state-run'], env)
+      const blind = await helperIn(dir, ['cleanup', '--run', 'corrupt-state-run'], env)
       assert.equal(blind.failed, true)
       assert.match(blind.output, /processes\.json is missing, so nothing says which processes this run started/)
       assert.equal(existsSync(corruptDir), true)
       writeJson(join(corruptDir, 'processes.json'), [{ name: 'sentinel', pid: 999_999, startedAt: 'never' }])
-      const corrupt = helperIn(dir, ['cleanup', '--run', 'corrupt-state-run'], env)
+      const corrupt = await helperIn(dir, ['cleanup', '--run', 'corrupt-state-run'], env)
       assert.equal(corrupt.failed, false, corrupt.output)
       assert.match(corrupt.output, /run\.json does not parse; cleaning up from containers\.json and processes\.json/)
       assert.equal(existsSync(corruptDir), false)
@@ -756,14 +747,14 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('keeps the run and exits nonzero when processes.json does not parse', () => {
+  it('keeps the run and exits nonzero when processes.json does not parse', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-bad-procs-cli-'))
     try {
       const runDir = runDirIn(dir, 'bad-procs-run')
       mkdirSync(runDir, { recursive: true })
       const processesFile = join(runDir, 'processes.json')
       writeFileSync(processesFile, '[{"name": "sentinel"')
-      const result = helperIn(dir, ['cleanup', '--run', 'bad-procs-run'])
+      const result = await helperIn(dir, ['cleanup', '--run', 'bad-procs-run'])
       assert.equal(result.failed, true)
       assert.match(result.output, /processes\.json does not parse; keeping/)
       assert.equal(readFileSync(processesFile, 'utf8'), '[{"name": "sentinel"')
@@ -868,117 +859,119 @@ describe('helpers/verify', () => {
     }
   }, 30_000)
 
-  it('makes launch remove the containers recorded for its run when it is interrupted', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'verify-launch-abort-'))
-    try {
-      // A fresh ID each time: launch refuses an ID that already has evidence in verify-output.
-      const runId = `abort-${Math.random().toString(36).slice(2, 10)}`
-      const runDir = runDirIn(dir, runId)
-      const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
-      const log = openSync(join(dir, 'launch.log'), 'w')
-      const launch = startGroup(join(REPO_ROOT, HELPER), ['launch', '--run', runId], {
-        cwd: REPO_ROOT,
-        env: ChildEnv.with({ TMPDIR: dir, PATH: fakeDocker.pathEnv }),
-        log,
-      })
-      const exited = new Promise<void>((done) => {
-        launch.on('exit', () => {
-          done()
+  it(
+    'makes launch remove the containers recorded for its run when it is interrupted',
+    { concurrent: false, timeout: 90_000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'verify-launch-abort-'))
+      try {
+        // A fresh ID each time: launch refuses an ID that already has evidence in verify-output.
+        const runId = `abort-${Math.random().toString(36).slice(2, 10)}`
+        const runDir = runDirIn(dir, runId)
+        const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
+        const log = openSync(join(dir, 'launch.log'), 'w')
+        const launch = startGroup(join(REPO_ROOT, HELPER), ['launch', '--run', runId], {
+          cwd: REPO_ROOT,
+          env: ChildEnv.with({ TMPDIR: dir, PATH: fakeDocker.pathEnv }),
+          log,
         })
-      })
-      // Once launch has made the run's folders it is building; a container recorded now must not outlive the abort.
-      for (let waited = 0; !existsSync(join(runDir, 'logs')) && waited < 30_000; waited += 100) {
-        await wait(100)
+        const exited = new Promise<void>((done) => {
+          launch.on('exit', () => {
+            done()
+          })
+        })
+        // Once launch has made the run's folders it is building; a container recorded now must not outlive the abort.
+        for (let waited = 0; !existsSync(join(runDir, 'logs')) && waited < 30_000; waited += 100) {
+          await wait(100)
+        }
+        writeJson(join(runDir, 'containers.json'), [containerRecord('emulator:ledger', CID_1, DAEMON_A)])
+        await wait(300)
+        process.kill(launch.pid ?? 0, 'SIGTERM')
+        await exited
+        for (
+          let waited = 0;
+          readFileSync(join(runDir, 'containers.json'), 'utf8').includes(CID_1) && waited < 30_000;
+          waited += 100
+        ) {
+          await wait(100)
+        }
+        closeSync(log)
+        const output = readFileSync(join(dir, 'launch.log'), 'utf8')
+        assert.match(output, /Launch was interrupted \(SIGTERM\)|The web app did not build/)
+        assert.deepEqual(fakeDocker.world().daemons['daemon-a']?.containers, {}, output)
+        assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'containers.json'), 'utf8')), [])
+        assert.deepEqual(
+          fakeDocker.readCalls().map((call) => `${call.args} @${call.daemon ?? 'none'}`),
+          ['info --format {{.ID}} @daemon-a', `rm -f -- ${CID_1} @daemon-a`],
+        )
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
       }
-      writeJson(join(runDir, 'containers.json'), [containerRecord('emulator:ledger', CID_1, DAEMON_A)])
-      // Launch installs its signal handlers right after making the folders. Signal launch itself, the tsx leader's
-      // child, as a terminal's SIGTERM to that process would; launch acts on it once its current step returns.
-      await wait(300)
-      const [script] = runCommand('pgrep', ['-P', String(launch.pid ?? 0)], { env: ChildEnv.with() })
-        .split('\n')
-        .filter(Boolean)
-      process.kill(Number(script), 'SIGTERM')
-      await exited
-      for (
-        let waited = 0;
-        readFileSync(join(runDir, 'containers.json'), 'utf8').includes(CID_1) && waited < 30_000;
-        waited += 100
-      ) {
-        await wait(100)
-      }
-      closeSync(log)
-      const output = readFileSync(join(dir, 'launch.log'), 'utf8')
-      assert.match(output, /Launch was interrupted \(SIGTERM\)|The web app did not build/)
-      assert.deepEqual(fakeDocker.world().daemons['daemon-a']?.containers, {}, output)
-      assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'containers.json'), 'utf8')), [])
-      assert.deepEqual(
-        fakeDocker.readCalls().map((call) => `${call.args} @${call.daemon ?? 'none'}`),
-        ['info --format {{.ID}} @daemon-a', `rm -f -- ${CID_1} @daemon-a`],
-      )
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  }, 90_000)
+    },
+  )
 
-  it('aborts cleanly when Ctrl-C reaches launch while git stamps the build', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'verify-launch-stamp-'))
-    try {
-      const runId = `stamp-${Math.random().toString(36).slice(2, 10)}`
-      const runDir = runDirIn(dir, runId)
-      // A git that hangs on the build stamp's diff, as a slow one would, and passes everything else to the real git.
-      const bin = join(dir, 'bin')
-      mkdirSync(bin)
-      const realGit = runCommand('which', ['git'], { env: ChildEnv.with() }).trim()
-      const marker = join(dir, 'stamping')
-      writeFileSync(
-        join(bin, 'git'),
-        `#!/bin/sh\nif [ "$1" = diff ]; then touch ${JSON.stringify(marker)}; exec sleep 60; fi\nexec ${JSON.stringify(realGit)} "$@"\n`,
-        { mode: 0o755 },
-      )
-      const log = openSync(join(dir, 'launch.log'), 'w')
-      const launch = startGroup(join(REPO_ROOT, HELPER), ['launch', '--run', runId], {
-        cwd: REPO_ROOT,
-        env: ChildEnv.with({ TMPDIR: dir, PATH: `${bin}${delimiter}${ChildEnv.with().vars['PATH'] ?? ''}` }),
-        log,
-      })
-      const exited = new Promise<number | null>((done) => {
-        launch.on('exit', (code) => {
-          done(code)
+  it(
+    'aborts cleanly when Ctrl-C reaches launch while git stamps the build',
+    { concurrent: false, timeout: 60_000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'verify-launch-stamp-'))
+      try {
+        const runId = `stamp-${Math.random().toString(36).slice(2, 10)}`
+        const runDir = runDirIn(dir, runId)
+        // A git that hangs on the build stamp's diff, as a slow one would, and passes everything else to the real git.
+        const bin = join(dir, 'bin')
+        mkdirSync(bin)
+        const realGit = runCommand('which', ['git'], { env: ChildEnv.with() }).trim()
+        const marker = join(dir, 'stamping')
+        writeFileSync(
+          join(bin, 'git'),
+          `#!/bin/sh\nif [ "$1" = diff ]; then touch ${JSON.stringify(marker)}; exec sleep 60; fi\nexec ${JSON.stringify(realGit)} "$@"\n`,
+          { mode: 0o755 },
+        )
+        const log = openSync(join(dir, 'launch.log'), 'w')
+        const launch = startGroup(join(REPO_ROOT, HELPER), ['launch', '--run', runId], {
+          cwd: REPO_ROOT,
+          env: ChildEnv.with({ TMPDIR: dir, PATH: `${bin}${delimiter}${ChildEnv.with().vars['PATH'] ?? ''}` }),
+          log,
         })
-      })
-      for (let waited = 0; !existsSync(marker) && waited < 30_000; waited += 100) {
-        await wait(100)
+        const exited = new Promise<number | null>((done) => {
+          launch.on('exit', (code) => {
+            done(code)
+          })
+        })
+        for (let waited = 0; !existsSync(marker) && waited < 30_000; waited += 100) {
+          await wait(100)
+        }
+        assert.equal(existsSync(marker), true, 'launch never reached the build stamp')
+        // A bridge recorded for the run, as launch --emulator would have by now, must not outlive the abort.
+        const bridgeLog = openSync(join(dir, 'bridge.log'), 'w')
+        const bridge = startGroup('sleep', ['60'], { cwd: dir, env: ChildEnv.with(), log: bridgeLog })
+        closeSync(bridgeLog)
+        const bridgePid = bridge.pid ?? 0
+        const started = runCommand('ps', ['-o', 'lstart=', '-p', String(bridgePid)], {
+          env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+        }).trim()
+        writeJson(join(runDir, 'processes.json'), [{ name: 'ledger-bridge', pid: bridgePid, startedAt: started }])
+        const bridgeGone = new Promise<void>((done) => {
+          bridge.on('exit', () => {
+            done()
+          })
+        })
+        process.kill(-(launch.pid ?? 0), 'SIGINT')
+        const code = await exited
+        closeSync(log)
+        const output = readFileSync(join(dir, 'launch.log'), 'utf8')
+        assert.equal(code, 1, output)
+        assert.match(output, /Launch was interrupted/)
+        assert.doesNotMatch(output, /\n\s+at |node:internal|Error: Command failed/, output)
+        assert.match(output, new RegExp(`cleanup --run ${runId}`))
+        assert.match(output, new RegExp(`ledger-bridge: stopped PID ${bridgePid}`))
+        await bridgeGone
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
       }
-      assert.equal(existsSync(marker), true, 'launch never reached the build stamp')
-      // A bridge recorded for the run, as launch --emulator would have by now, must not outlive the abort.
-      const bridgeLog = openSync(join(dir, 'bridge.log'), 'w')
-      const bridge = startGroup('sleep', ['60'], { cwd: dir, env: ChildEnv.with(), log: bridgeLog })
-      closeSync(bridgeLog)
-      const bridgePid = bridge.pid ?? 0
-      const started = runCommand('ps', ['-o', 'lstart=', '-p', String(bridgePid)], {
-        env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
-      }).trim()
-      writeJson(join(runDir, 'processes.json'), [{ name: 'ledger-bridge', pid: bridgePid, startedAt: started }])
-      const bridgeGone = new Promise<void>((done) => {
-        bridge.on('exit', () => {
-          done()
-        })
-      })
-      // Ctrl-C signals the whole process group: the helper, tsx, launch and the hanging git.
-      process.kill(-(launch.pid ?? 0), 'SIGINT')
-      const code = await exited
-      closeSync(log)
-      const output = readFileSync(join(dir, 'launch.log'), 'utf8')
-      assert.equal(code, 1, output)
-      assert.match(output, /Launch was interrupted/)
-      assert.doesNotMatch(output, /\n\s+at |node:internal|Error: Command failed/, output)
-      assert.match(output, new RegExp(`cleanup --run ${runId}`))
-      assert.match(output, new RegExp(`ledger-bridge: stopped PID ${bridgePid}`))
-      await bridgeGone
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  }, 60_000)
+    },
+  )
 
   it('tells the operator to confirm retained ledger-bridge process groups exited before cleanup', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-launch-kept-'))
@@ -1022,7 +1015,7 @@ describe('helpers/verify', () => {
     }
   }, 45_000)
 
-  it('refuses to touch a container whose records name two daemons, in status, doctor, stop and cleanup', () => {
+  it('refuses to touch a container whose records name two daemons, in status, doctor, stop and cleanup', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-conflict-cli-'))
     try {
       const runId = 'conflict-cli-run'
@@ -1047,27 +1040,27 @@ describe('helpers/verify', () => {
       const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
       const env = { PATH: fakeDocker.pathEnv }
       const conflict = /different Docker daemons for container 1{64}/
-      const status = helperIn(dir, ['emulator', 'status', '--run', runId], env)
+      const [status, doctor, stop, cleanup, press] = await Promise.all([
+        helperIn(dir, ['emulator', 'status', '--run', runId], env),
+        helperIn(dir, ['doctor', '--run', runId], env),
+        helperIn(dir, ['emulator', 'stop', '--run', runId, '--device', 'ledger'], env),
+        helperIn(dir, ['cleanup', '--run', runId], env),
+        helperIn(dir, ['emulator', 'press', '--device', 'ledger', '--run', runId], env),
+      ])
       assert.equal(status.failed, true)
       assert.match(status.output, conflict)
-      const doctor = helperIn(dir, ['doctor', '--run', runId], env)
       assert.equal(doctor.failed, true)
       assert.match(
         doctor.output,
         new RegExp(`FAIL\\s+emulators\\s+ledger \\(flex\\): Docker unavailable \\(.*${conflict.source}`),
       )
-      const stop = helperIn(dir, ['emulator', 'stop', '--run', runId, '--device', 'ledger'], env)
       assert.equal(stop.failed, true)
       assert.match(stop.output, conflict)
-      const cleanup = helperIn(dir, ['cleanup', '--run', runId], env)
       assert.equal(cleanup.failed, true)
       assert.match(cleanup.output, conflict)
       assert.equal(existsSync(runDir), true)
-      // Nor does a drive command reach Speculos through a record it can't trust.
-      const press = helperIn(dir, ['emulator', 'press', '--device', 'ledger', '--run', runId], env)
       assert.equal(press.failed, true)
       assert.match(press.output, conflict)
-      // No daemon was asked about the container, so neither could remove the wrong one.
       assert.deepEqual(fakeDocker.readCalls(), [])
     } finally {
       rmSync(dir, { recursive: true, force: true })
