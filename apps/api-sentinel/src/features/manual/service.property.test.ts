@@ -105,7 +105,7 @@ const timelineArbitrary = fc
         .map((balances) => sortedDays.map((day, index) => ({ day, balance: balances[index] ?? 0 }))),
       liveOverride: fc.option(fc.integer({ min: 0, max: 20_000 }), { nil: undefined }),
       type: fc.constantFrom<ManualTransactionType>('buy', 'sell', 'transfer_in', 'transfer_out'),
-      amount: fc.integer({ min: 0, max: 25_000 }),
+      amount: fc.integer({ min: 1, max: 25_000 }),
       txDay: fc.oneof(
         fc.integer({ min: 1, max: firstDay - 1 }),
         fc.integer({ min: firstDay, max: lastDay }),

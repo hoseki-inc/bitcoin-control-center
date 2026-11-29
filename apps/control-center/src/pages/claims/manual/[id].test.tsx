@@ -115,14 +115,23 @@ async function renderManualAccount(options?: { balanceSats?: string; addTransact
       found.click()
     })
   }
-  const [balanceAmount, txAmount] = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="number"]'))
-  const [balanceDate, txDate] = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="date"]'))
+  const inputByLabel = (label: string): HTMLInputElement => {
+    const foundLabel = Array.from(container.querySelectorAll('label')).find((item) => item.textContent === label)
+    assert(foundLabel !== undefined, `Expected the ${label} label`)
+    const controlId = foundLabel.getAttribute('for')
+    assert(controlId !== null, `Expected htmlFor on ${label} label`)
+    const input = Array.from(container.querySelectorAll<HTMLInputElement>('input')).find(
+      (item) => item.id === controlId,
+    )
+    assert(input !== undefined, `Expected the ${label} input`)
+    return input
+  }
+  const balanceAmount = inputByLabel('New Balance (BTC)')
+  const txAmount = inputByLabel('Amount (BTC)')
+  const balanceDate = inputByLabel('As of Date')
+  const txDate = inputByLabel('Date')
   const txType = container.querySelector<HTMLSelectElement>('select')
   const addToBalance = container.querySelector<HTMLInputElement>('input[type="checkbox"]')
-  assert.exists(balanceAmount, 'Expected the balance amount input')
-  assert.exists(txAmount, 'Expected the transaction amount input')
-  assert.exists(balanceDate, 'Expected the balance date input')
-  assert.exists(txDate, 'Expected the transaction date input')
   assert.exists(txType, 'Expected the transaction type select')
   assert.exists(addToBalance, 'Expected the Add this amount to balance checkbox')
   requests.length = 0
@@ -233,5 +242,88 @@ it('confirms before removing a manual account: Cancel keeps it, Remove deletes i
   expect(page.requests).toContainEqual({
     path: 'portalProve.manual.delete',
     input: { accountId: 'acct_manual' },
+  })
+})
+
+it('rejects invalid Update Balance amounts, allows zero, and sends canonical sats on correction', async () => {
+  const page = await renderManualAccount()
+
+  expect(page.balanceAmount.getAttribute('aria-invalid')).toBeNull()
+  expect(page.button('Update').disabled).toBe(true)
+
+  for (const invalid of ['-0.5', '1e25', 'abc', '0.123456789', '21000001']) {
+    await page.fill(page.balanceAmount, invalid)
+    expect(page.balanceAmount.getAttribute('aria-invalid')).toBe('true')
+    expect(page.button('Update').disabled).toBe(true)
+    await act(async () => {
+      page.button('Update').click()
+    })
+  }
+  expect(page.requests.map((request) => request.path)).not.toContain('portalProve.manual.updateBalance')
+  expect(document.body.textContent).not.toContain('Balance updated')
+
+  await page.fill(page.balanceAmount, '0')
+  expect(page.balanceAmount.getAttribute('aria-invalid')).toBeNull()
+  expect(page.button('Update').disabled).toBe(false)
+
+  await page.fill(page.balanceAmount, '0.29')
+  expect(page.balanceAmount.getAttribute('aria-invalid')).toBeNull()
+  expect(page.button('Update').disabled).toBe(false)
+  await act(async () => {
+    page.button('Update').click()
+  })
+
+  await vi.waitFor(() => {
+    expect(document.body.textContent).toContain('Balance updated')
+  })
+  const updateRequest = page.requests.find((request) => request.path === 'portalProve.manual.updateBalance')
+  expect(updateRequest?.input).toMatchObject({ accountId: 'acct_manual', balanceSats: '29000000' })
+})
+
+it('rejects invalid Add Transaction amounts including negative sells and zero, and sends canonical sats on correction', async () => {
+  const page = await renderManualAccount()
+
+  expect(page.txAmount.getAttribute('aria-invalid')).toBeNull()
+  expect(page.button('Add').disabled).toBe(true)
+
+  await act(async () => {
+    page.addToBalance.click()
+  })
+  await page.fill(page.txType, 'sell')
+  await page.fill(page.txAmount, '-0.5')
+  expect(page.txAmount.getAttribute('aria-invalid')).toBe('true')
+  expect(page.button('Add').disabled).toBe(true)
+  await act(async () => {
+    page.button('Add').click()
+  })
+
+  await page.fill(page.txType, 'buy')
+  for (const invalid of ['-0.5', '0', '1e25', 'abc', '0.123456789']) {
+    await page.fill(page.txAmount, invalid)
+    expect(page.txAmount.getAttribute('aria-invalid')).toBe('true')
+    expect(page.button('Add').disabled).toBe(true)
+    await act(async () => {
+      page.button('Add').click()
+    })
+  }
+  expect(page.requests.map((request) => request.path)).not.toContain('portalProve.manual.transactions.add')
+  expect(document.body.textContent).not.toContain('Transaction added')
+
+  await page.fill(page.txAmount, '0.29')
+  expect(page.txAmount.getAttribute('aria-invalid')).toBeNull()
+  expect(page.button('Add').disabled).toBe(false)
+  await act(async () => {
+    page.button('Add').click()
+  })
+
+  await vi.waitFor(() => {
+    expect(document.body.textContent).toContain('Transaction added')
+  })
+  const addRequest = page.requests.find((request) => request.path === 'portalProve.manual.transactions.add')
+  expect(addRequest?.input).toMatchObject({
+    accountId: 'acct_manual',
+    type: 'buy',
+    amountSats: '29000000',
+    addToBalance: true,
   })
 })

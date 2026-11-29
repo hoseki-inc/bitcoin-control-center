@@ -1,3 +1,8 @@
+import {
+  MAX_MANUAL_SATS,
+  parseManualBalanceSats,
+  parseManualTransactionSats,
+} from '@hoseki/packages/lib/manual-amounts'
 import { Err, Ok } from '@hoseki/packages/result'
 import type { Result } from '@hoseki/packages/result'
 import { and, asc, desc, eq, gt, gte, inArray, lte, sql } from 'drizzle-orm'
@@ -55,25 +60,28 @@ export class ManualService {
     balanceSats: string
     balanceAsOf: string
   }): Promise<Result<ManualAccountDto, Error>> {
+    const parsedBalance = parseManualBalanceSats(args.balanceSats)
+    if (parsedBalance.isErr()) {
+      return Err(parsedBalance.unwrapErr())
+    }
+    const balanceSats = parsedBalance.unwrap().toString()
     const id = nanoid()
     const now = new Date().toISOString()
     await this.db.batch([
       this.db.insert(manualAccounts).values({
         id,
         displayName: args.displayName,
-        balanceSats: args.balanceSats,
+        balanceSats,
         balanceAsOf: args.balanceAsOf,
         createdAt: now,
       }),
-      this.db
-        .insert(manualBalanceSnapshots)
-        .values({ accountId: id, balanceSats: args.balanceSats, timestamp: args.balanceAsOf }),
+      this.db.insert(manualBalanceSnapshots).values({ accountId: id, balanceSats, timestamp: args.balanceAsOf }),
     ])
-    this.logger.info({ id, displayName: args.displayName, balanceSats: args.balanceSats }, 'Manual account created')
+    this.logger.info({ id, displayName: args.displayName, balanceSats }, 'Manual account created')
     return Ok({
       id,
       displayName: args.displayName,
-      balanceSats: args.balanceSats,
+      balanceSats,
       balanceAsOf: args.balanceAsOf,
       createdAt: now,
     })
@@ -93,18 +101,24 @@ export class ManualService {
     balanceSats: string
     balanceAsOf: string
   }): Promise<Result<ManualAccountDto, Error>> {
+    const parsedBalance = parseManualBalanceSats(args.balanceSats)
+    if (parsedBalance.isErr()) {
+      return Err(parsedBalance.unwrapErr())
+    }
+    const balanceBigInt = parsedBalance.unwrap()
+    const balanceSats = balanceBigInt.toString()
     return this.db.transaction(async (tx) => {
       const account = await this.getAccount(args.accountId, tx)
       if (!account) {
         return Err(new Error('Manual account not found'))
       }
       const netTxTotal = await this.getNetTransactionTotal(args.accountId, tx)
-      if (BigInt(args.balanceSats) < netTxTotal) {
+      if (balanceBigInt < netTxTotal) {
         return Err(new Error(`Balance cannot be less than net transaction total (${netTxTotal.toString()} sats)`))
       }
       await tx
         .update(manualAccounts)
-        .set({ balanceSats: args.balanceSats, balanceAsOf: args.balanceAsOf })
+        .set({ balanceSats, balanceAsOf: args.balanceAsOf })
         .where(eq(manualAccounts.id, args.accountId))
       // The new balance holds from its date on, replacing any saved after it.
       await tx
@@ -115,9 +129,9 @@ export class ManualService {
             gt(manualBalanceSnapshots.timestamp, args.balanceAsOf),
           ),
         )
-      await this.insertSnapshot(tx, args.accountId, args.balanceSats, args.balanceAsOf)
-      this.logger.info({ accountId: args.accountId, balanceSats: args.balanceSats }, 'Manual account balance updated')
-      return Ok({ ...account, balanceSats: args.balanceSats, balanceAsOf: args.balanceAsOf })
+      await this.insertSnapshot(tx, args.accountId, balanceSats, args.balanceAsOf)
+      this.logger.info({ accountId: args.accountId, balanceSats }, 'Manual account balance updated')
+      return Ok({ ...account, balanceSats, balanceAsOf: args.balanceAsOf })
     })
   }
 
@@ -154,6 +168,12 @@ export class ManualService {
     note?: string
     addToBalance?: boolean
   }): Promise<Result<ManualTransactionDto, Error>> {
+    const parsedAmount = parseManualTransactionSats(args.amountSats)
+    if (parsedAmount.isErr()) {
+      return Err(parsedAmount.unwrapErr())
+    }
+    const amountBigInt = parsedAmount.unwrap()
+    const amountSats = amountBigInt.toString()
     return this.db.transaction(async (tx) => {
       const account = await this.getAccount(args.accountId, tx)
       if (!account) {
@@ -161,7 +181,7 @@ export class ManualService {
       }
       const id = nanoid()
       const now = new Date().toISOString()
-      const signedAmount = this.getSignedAmount(args.type, BigInt(args.amountSats))
+      const signedAmount = this.getSignedAmount(args.type, amountBigInt)
       const currentBalance = BigInt(account.balanceSats)
       const netTxTotal = await this.getNetTransactionTotal(args.accountId, tx)
       const newNetTotal = netTxTotal + signedAmount
@@ -169,6 +189,14 @@ export class ManualService {
       let newBalance = currentBalance
       if (args.addToBalance === true) {
         newBalance = currentBalance + signedAmount
+        if (signedAmount > 0n) {
+          if (
+            newBalance > MAX_MANUAL_SATS ||
+            (await this.wouldExceedMaxSavedBalance(tx, args.accountId, args.transactedAt, signedAmount))
+          ) {
+            return Err(new Error('Balance cannot exceed 21,000,000 BTC'))
+          }
+        }
         if (signedAmount < 0n) {
           const [latestSnapshot] = await tx
             .select({ timestamp: manualBalanceSnapshots.timestamp })
@@ -232,7 +260,7 @@ export class ManualService {
         id,
         accountId: args.accountId,
         type: args.type,
-        amountSats: args.amountSats,
+        amountSats,
         transactedAt: args.transactedAt,
         note: args.note ?? null,
         createdAt: now,
@@ -243,15 +271,12 @@ export class ManualService {
           'Updated balance per addToBalance flag',
         )
       }
-      this.logger.info(
-        { id, accountId: args.accountId, type: args.type, amountSats: args.amountSats },
-        'Manual transaction added',
-      )
+      this.logger.info({ id, accountId: args.accountId, type: args.type, amountSats }, 'Manual transaction added')
       return Ok({
         id,
         accountId: args.accountId,
         type: args.type,
-        amountSats: args.amountSats,
+        amountSats,
         transactedAt: args.transactedAt,
         note: args.note ?? null,
         createdAt: now,
@@ -386,6 +411,33 @@ export class ManualService {
         await this.insertSnapshot(tx, accountId, account.balanceSats, timestamp)
       }
     })
+  }
+
+  private async wouldExceedMaxSavedBalance(
+    tx: SentinelTx,
+    accountId: string,
+    timestamp: string,
+    delta: bigint,
+  ): Promise<boolean> {
+    const [atOrBefore] = await tx
+      .select({ timestamp: manualBalanceSnapshots.timestamp, balanceSats: manualBalanceSnapshots.balanceSats })
+      .from(manualBalanceSnapshots)
+      .where(and(eq(manualBalanceSnapshots.accountId, accountId), lte(manualBalanceSnapshots.timestamp, timestamp)))
+      .orderBy(desc(manualBalanceSnapshots.timestamp))
+      .limit(1)
+    if (atOrBefore && atOrBefore.timestamp !== timestamp && BigInt(atOrBefore.balanceSats) + delta > MAX_MANUAL_SATS) {
+      return true
+    }
+    const atOrAfter = await tx
+      .select({ balanceSats: manualBalanceSnapshots.balanceSats })
+      .from(manualBalanceSnapshots)
+      .where(and(eq(manualBalanceSnapshots.accountId, accountId), gte(manualBalanceSnapshots.timestamp, timestamp)))
+    for (const snapshot of atOrAfter) {
+      if (BigInt(snapshot.balanceSats) + delta > MAX_MANUAL_SATS) {
+        return true
+      }
+    }
+    return false
   }
 
   private async findEarliestNegativeSavedBalanceDate(

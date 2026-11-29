@@ -776,6 +776,11 @@
               "id": "cleared-date",
               "kind": "failure",
               "does": "Clearing any date field (add, update balance, add transaction) never sends a broken date or shows Invalid time value"
+            },
+            {
+              "id": "invalid-amounts",
+              "kind": "failure",
+              "does": "Negative, zero-transaction, overflow, sub-sat, or non-numeric BTC amounts keep the submit button disabled, mark the field invalid, and leave stored balances, transactions, and snapshots unchanged"
             }
           ],
           "recipes": [
@@ -792,7 +797,8 @@
                 "sell-exceeds",
                 "delete-transaction",
                 "remove-account",
-                "cleared-date"
+                "cleared-date",
+                "invalid-amounts"
               ]
             }
           ]

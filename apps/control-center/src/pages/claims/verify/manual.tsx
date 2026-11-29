@@ -1,4 +1,5 @@
 import { Box, Button, Flex, FormControl, FormLabel, Input, Stack } from '@chakra-ui/react'
+import { parseManualBalanceBtcInput } from '@hoseki/packages/lib/manual-amounts'
 import { PageHeading } from '@hoseki/packages/ui/design-system/page-heading'
 import { TopBar } from '@hoseki/packages/ui/prove-verify-ui/top-bar'
 import { useState } from 'react'
@@ -23,17 +24,18 @@ export function ClaimsVerifyManualPage(): JSX.Element {
   const createMutation = trpc.portalProve.manual.create.useMutation()
   const utils = trpc.useUtils()
 
-  const isValid =
-    displayName.trim().length > 0 && btcAmount.trim().length > 0 && Number(btcAmount) >= 0 && balanceDate !== ''
+  const parsedBalance = parseManualBalanceBtcInput(btcAmount)
+  const isBalanceInvalid = btcAmount.trim().length > 0 && parsedBalance.isErr()
+  const isValid = displayName.trim().length > 0 && parsedBalance.isOk() && balanceDate !== ''
 
   async function handleSubmit(): Promise<void> {
-    if (!isValid) {
+    if (!isValid || parsedBalance.isErr()) {
       return
     }
 
     setIsSaving(true)
     try {
-      const balanceSats = Math.round(Number(btcAmount) * 1e8).toString()
+      const balanceSats = parsedBalance.unwrap().toString()
       const balanceAsOf = localDateToIso(balanceDate)
       const result = await afterAtLeastASecond(
         createMutation.mutateAsync({
@@ -89,14 +91,13 @@ export function ClaimsVerifyManualPage(): JSX.Element {
           />
         </FormControl>
 
-        <FormControl>
+        <FormControl isInvalid={isBalanceInvalid}>
           <FormLabel textStyle="text/sm" color="neutral.600" fontWeight="medium">
             Balance (BTC)
           </FormLabel>
           <Input
-            type="number"
-            step="any"
-            min="0"
+            type="text"
+            inputMode="decimal"
             placeholder="0.00000000"
             value={btcAmount}
             onChange={(e) => {
