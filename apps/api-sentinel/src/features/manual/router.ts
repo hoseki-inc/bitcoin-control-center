@@ -1,6 +1,21 @@
+import { parseManualBalanceSats, parseManualTransactionSats } from '@hoseki/packages/lib/manual-amounts'
 import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import { protectedProcedure, router } from '../../modules/trpc/init'
+
+const manualBalanceSatsSchema = z.string().superRefine((value, ctx) => {
+  const parsed = parseManualBalanceSats(value)
+  if (parsed.isErr()) {
+    ctx.addIssue({ code: 'custom', message: parsed.unwrapErr().message })
+  }
+})
+
+const manualTransactionSatsSchema = z.string().superRefine((value, ctx) => {
+  const parsed = parseManualTransactionSats(value)
+  if (parsed.isErr()) {
+    ctx.addIssue({ code: 'custom', message: parsed.unwrapErr().message })
+  }
+})
 
 export const manualRouter = router({
   list: protectedProcedure.query(async ({ ctx }) => {
@@ -33,7 +48,7 @@ export const manualRouter = router({
     .input(
       z.object({
         displayName: z.string().min(1),
-        balanceSats: z.string(),
+        balanceSats: manualBalanceSatsSchema,
         balanceAsOf: z.string(),
       }),
     )
@@ -57,7 +72,7 @@ export const manualRouter = router({
     .input(
       z.object({
         accountId: z.string(),
-        balanceSats: z.string(),
+        balanceSats: manualBalanceSatsSchema,
         balanceAsOf: z.string(),
       }),
     )
@@ -103,7 +118,7 @@ export const manualRouter = router({
         z.object({
           accountId: z.string(),
           type: z.enum(['buy', 'sell', 'transfer_in', 'transfer_out']),
-          amountSats: z.string(),
+          amountSats: manualTransactionSatsSchema,
           transactedAt: z.string(),
           note: z.string().optional(),
           addToBalance: z.boolean().optional(),

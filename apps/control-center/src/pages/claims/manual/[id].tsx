@@ -27,6 +27,7 @@ import {
   useDisclosure,
 } from '@chakra-ui/react'
 import { getRecordValue } from '@hoseki/packages/lib'
+import { parseManualBalanceBtcInput, parseManualTransactionBtcInput } from '@hoseki/packages/lib/manual-amounts'
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { TopBar } from '@hoseki/packages/ui/prove-verify-ui/top-bar'
 import { format } from 'date-fns'
@@ -96,6 +97,14 @@ export function ManualAccountDetailsPage(): JSX.Element {
   const btcSats = account.balance ? Number(account.balance) : 0
   const btcAmount = (btcSats / 100_000_000).toFixed(8)
 
+  const parsedNewBalance = parseManualBalanceBtcInput(newBtcAmount)
+  const isNewBalanceInvalid = newBtcAmount.trim().length > 0 && parsedNewBalance.isErr()
+  const canUpdateBalance = parsedNewBalance.isOk() && newBalanceDate !== ''
+
+  const parsedTxAmount = parseManualTransactionBtcInput(txAmount)
+  const isTxAmountInvalid = txAmount.trim().length > 0 && parsedTxAmount.isErr()
+  const canAddTransaction = parsedTxAmount.isOk() && txDate !== ''
+
   async function invalidateAll(): Promise<void> {
     if (accountId == null || accountId === '') {
       return
@@ -107,10 +116,10 @@ export function ManualAccountDetailsPage(): JSX.Element {
   }
 
   async function handleUpdateBalance(): Promise<void> {
-    if (accountId == null || accountId === '' || !newBtcAmount || !newBalanceDate) {
+    if (accountId == null || accountId === '' || parsedNewBalance.isErr() || !newBalanceDate) {
       return
     }
-    const balanceSats = Math.round(Number(newBtcAmount) * 1e8).toString()
+    const balanceSats = parsedNewBalance.unwrap().toString()
     try {
       await updateBalanceMutation.mutateAsync({
         accountId,
@@ -126,10 +135,10 @@ export function ManualAccountDetailsPage(): JSX.Element {
   }
 
   async function handleAddTransaction(): Promise<void> {
-    if (accountId == null || accountId === '' || !txAmount || !txDate) {
+    if (accountId == null || accountId === '' || parsedTxAmount.isErr() || !txDate) {
       return
     }
-    const amountSats = Math.round(Number(txAmount) * 1e8).toString()
+    const amountSats = parsedTxAmount.unwrap().toString()
     try {
       await addTxMutation.mutateAsync({
         accountId,
@@ -332,15 +341,14 @@ export function ManualAccountDetailsPage(): JSX.Element {
             Update Balance
           </Heading>
           <HStack spacing={3} align="flex-end">
-            <FormControl flex={1}>
+            <FormControl flex={1} isInvalid={isNewBalanceInvalid}>
               <FormLabel textStyle="text/xs" color="neutral.600">
                 New Balance (BTC)
               </FormLabel>
               <Input
                 size="sm"
-                type="number"
-                step="any"
-                min="0"
+                type="text"
+                inputMode="decimal"
                 placeholder="0.00000000"
                 value={newBtcAmount}
                 onChange={(e) => {
@@ -368,7 +376,7 @@ export function ManualAccountDetailsPage(): JSX.Element {
                 void handleUpdateBalance()
               }}
               isLoading={updateBalanceMutation.isLoading}
-              isDisabled={!newBtcAmount || !newBalanceDate}
+              isDisabled={!canUpdateBalance}
             >
               Update
             </Button>
@@ -404,15 +412,14 @@ export function ManualAccountDetailsPage(): JSX.Element {
                   <option value="transfer_out">Transfer Out</option>
                 </Select>
               </FormControl>
-              <FormControl flex={1}>
+              <FormControl flex={1} isInvalid={isTxAmountInvalid}>
                 <FormLabel textStyle="text/xs" color="neutral.600">
                   Amount (BTC)
                 </FormLabel>
                 <Input
                   size="sm"
-                  type="number"
-                  step="any"
-                  min="0"
+                  type="text"
+                  inputMode="decimal"
                   placeholder="0.00000000"
                   value={txAmount}
                   onChange={(e) => {
@@ -455,7 +462,7 @@ export function ManualAccountDetailsPage(): JSX.Element {
                   void handleAddTransaction()
                 }}
                 isLoading={addTxMutation.isLoading}
-                isDisabled={!txAmount || !txDate}
+                isDisabled={!canAddTransaction}
               >
                 Add
               </Button>

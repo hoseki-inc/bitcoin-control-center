@@ -1,0 +1,152 @@
+name: Control Center verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verification mode to run
+        required: true
+        default: s1
+        type: choice
+        options:
+          - s1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-round-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  s1-window-count:
+    name: S1 window count (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-15
+          - macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERIFY_MODE: ${{ inputs.mode }}
+      S1_IMAGE: ${{ matrix.os }}
+      S1_PREFIX: s1-${{ github.run_id }}-${{ github.run_attempt }}
+      S1_DIAG_DIR: ${{ runner.temp }}/s1-diag
+      S1_ROUND_DIR: ${{ runner.temp }}/s1-round
+      S1_BUNDLE_DIR: ${{ runner.temp }}/s1-evidence-bundle
+    steps:
+      - name: Validate requested verification mode
+        run: |
+          if [[ "$VERIFY_MODE" != "s1" ]]; then
+            echo "::error::Unsupported verification mode '$VERIFY_MODE'. Only 's1' is implemented."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify commit, assert arm64, and record host diagnostics
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = "arm64"
+          mkdir -p "$S1_DIAG_DIR"
+          {
+            echo "image=$S1_IMAGE"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "arch=$(uname -m)"
+            echo "uid=$(id -u)"
+            echo "user=$(id -un)"
+            echo "--- sw_vers ---"
+            sw_vers
+            echo "--- hardware ---"
+            echo "model=$(sysctl -n hw.model)"
+            echo "logicalcpu=$(sysctl -n hw.ncpu)"
+            echo "physicalcpu=$(sysctl -n hw.physicalcpu)"
+            echo "brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unavailable)"
+            echo "memsize_bytes=$(sysctl -n hw.memsize)"
+            echo "--- df -h (before) ---"
+            df -h
+          } | tee "$S1_DIAG_DIR/host-info.txt"
+
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+
+      - name: Probe macOS GUI session (before)
+        run: node .github/scripts/verify-s1.mjs session-probe before "$S1_DIAG_DIR/session-before.json"
+
+      - name: Capture desktop screenshot (before)
+        run: node .github/scripts/verify-s1.mjs screencapture before "$S1_DIAG_DIR/screen-before.png" "$S1_DIAG_DIR/screencapture-before.json"
+
+      - name: Build packaged macOS app (--mac-dir)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: bash desktop/build.sh --mac-dir
+
+      - name: Verify bundle embedded source commit and arm64 architecture
+        run: node .github/scripts/verify-s1.mjs check-bundle "desktop/release/mac-arm64/Bitcoin Control Center.app" "$GITHUB_SHA" "$S1_DIAG_DIR/bundle-check.json"
+
+      - name: Probe macOS GUI session (pre-launch)
+        run: node .github/scripts/verify-s1.mjs session-probe pre-launch "$S1_DIAG_DIR/session-pre-launch.json"
+
+      - name: Run serial desktop-shell verification runs
+        continue-on-error: true
+        run: |
+          .agents/skills/verify-control-center/helpers/verify round \
+            --prefix "$S1_PREFIX" \
+            --out "$S1_ROUND_DIR" \
+            --only desktop-shell \
+            --skip-gates \
+            --electron-concurrency 1
+
+      - name: Probe macOS GUI session, screenshot, and disk usage (after)
+        run: |
+          node .github/scripts/verify-s1.mjs session-probe after "$S1_DIAG_DIR/session-after.json"
+          node .github/scripts/verify-s1.mjs screencapture after "$S1_DIAG_DIR/screen-after.png" "$S1_DIAG_DIR/screencapture-after.json"
+          df -h | tee "$S1_DIAG_DIR/disk-after.txt"
+
+      - name: Judge S1 window counts, driver completion, cleanup, leftovers, and session
+        run: |
+          node .github/scripts/verify-s1.mjs judge \
+            --image "$S1_IMAGE" \
+            --prefix "$S1_PREFIX" \
+            --commit "$GITHUB_SHA" \
+            --round-dir "$S1_ROUND_DIR" \
+            --evidence-root "verify-output" \
+            --diag-dir "$S1_DIAG_DIR" \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --report-out "$S1_DIAG_DIR/judge-report.json"
+
+      - name: Stage S1 evidence bundle on failure or cancellation
+        if: failure() || cancelled()
+        run: |
+          rm -rf "$S1_BUNDLE_DIR"
+          mkdir -p "$S1_BUNDLE_DIR/diag" "$S1_BUNDLE_DIR/round" "$S1_BUNDLE_DIR/evidence"
+          if [[ -d "$S1_DIAG_DIR" ]]; then
+            cp -R "$S1_DIAG_DIR/." "$S1_BUNDLE_DIR/diag/"
+          fi
+          if [[ -d "$S1_ROUND_DIR" ]]; then
+            cp -R "$S1_ROUND_DIR/." "$S1_BUNDLE_DIR/round/"
+          fi
+          shopt -s nullglob
+          for run_dir in verify-output/"${S1_PREFIX}"-w*; do
+            if [[ -d "$run_dir" ]]; then
+              cp -R "$run_dir" "$S1_BUNDLE_DIR/evidence/"
+            fi
+          done
+
+      - name: Upload S1 evidence bundle on failure or cancellation
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s1-evidence-${{ matrix.os }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s1-evidence-bundle/
+          if-no-files-found: warn
+          retention-days: 7
