@@ -1,11 +1,23 @@
 import type { SentinelServerOptions } from './main'
 
-/**
- * `pnpm dev:desktop` runs Sentinel as the desktop app does: with saved connections,
- * and with settings available even while the Electrum server is unreachable.
- */
+const SERVER_RELEASE_PLATFORMS = new Set(['start9', 'umbrel'])
+
 export function cliOptions(argv: readonly string[]): SentinelServerOptions {
   return argv.includes('--desktop')
     ? { connectionProfiles: true, waitForElectrum: false, statementSourceSetting: true }
     : {}
+}
+
+export function cliReleaseOptions(
+  env: Readonly<Record<string, string | undefined>>,
+): Pick<SentinelServerOptions, 'releaseVersion' | 'releasePlatform'> {
+  const version = env['SENTINEL_RELEASE_VERSION']
+  const platform = env['SENTINEL_RELEASE_PLATFORM']
+  if (version === undefined && platform === undefined) {
+    return {}
+  }
+  return {
+    releaseVersion: version ?? '',
+    releasePlatform: platform !== undefined && SERVER_RELEASE_PLATFORMS.has(platform) ? platform : '',
+  }
 }

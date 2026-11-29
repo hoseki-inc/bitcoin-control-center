@@ -12,6 +12,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@bitcoin-control-center/shared": "workspace:*"
+    "@bitcoin-control-center/shared": "workspace:*",
+    "socks": "2.8.10"
   }
 }

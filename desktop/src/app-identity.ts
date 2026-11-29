@@ -30,3 +30,13 @@ export function readReleaseVersion(packageFile: string): string | undefined {
     return undefined
   }
 }
+
+export function releasePlatformForDesktop(platform: NodeJS.Platform): 'mac' | 'windows' | '' {
+  if (platform === 'darwin') {
+    return 'mac'
+  }
+  if (platform === 'win32') {
+    return 'windows'
+  }
+  return ''
+}

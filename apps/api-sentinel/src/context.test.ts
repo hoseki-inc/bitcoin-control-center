@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { type Socket, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -760,6 +761,288 @@ describe('Tor connection policy', () => {
       expect(next.methods).toEqual([])
       await expect(settings(ctx)).resolves.toEqual([])
       expect(ctx.electrumClient.isConnected()).toBe(true)
+    })
+  })
+
+  it('skips release checks without calling tor.start when managed Tor is stopped or failed, and waits read-only while starting', async () => {
+    await withTestSetup(async () => {
+      const hits: string[] = []
+      const httpServer = createHttpServer((req, res) => {
+        hits.push(req.url ?? '')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"tag":"v99.0.0_0"}')
+      })
+      await new Promise<void>((resolve) => {
+        httpServer.listen(0, '127.0.0.1', resolve)
+      })
+      const httpPort = parseUnknown(z.object({ port: z.number() }), httpServer.address()).expect('HTTP listener').port
+      onTestFinished(async () => {
+        httpServer.closeAllConnections()
+        await new Promise<void>((resolve) => {
+          httpServer.close(() => {
+            resolve()
+          })
+        })
+      })
+
+      const previous = await context()
+      await previous.database.insert(settingsTable).values({ key: 'tor_enabled', value: 'true' })
+      previous.stopElectrum()
+      previous.database.$client.close()
+      contexts.delete(previous)
+
+      let torState: 'stopped' | 'starting' | 'failed' = 'stopped'
+      let resolveWait!: () => void
+      const waiting = new Promise<{ state: string }>((resolve) => {
+        resolveWait = () => {
+          resolve({ state: torState })
+        }
+      })
+      const tor = {
+        start: vi.fn(async () => ({ state: 'failed' })),
+        waitUntilSettled: vi.fn(async () => waiting),
+        getStatus: () => ({ state: torState }),
+        getSocksProxy: () => null,
+      }
+
+      const ctx = (
+        await createAppContext(logger, {
+          waitForElectrum: false,
+          tor,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'mac',
+          releaseCheckUrl: `http://127.0.0.1:${httpPort}/latest.json`,
+        })
+      ).unwrap()
+      contexts.add(ctx)
+      const startsBefore = tor.start.mock.calls.length
+
+      await ctx.releaseCheckService.checkIfDue(Date.parse('2026-11-29T01:00:00.000Z'))
+      expect(tor.start).toHaveBeenCalledTimes(startsBefore)
+      expect(hits).toEqual([])
+
+      torState = 'starting'
+      const inFlight = ctx.releaseCheckService.checkIfDue(Date.parse('2026-11-29T03:00:00.000Z'))
+      await vi.waitFor(() => {
+        expect(tor.waitUntilSettled).toHaveBeenCalledOnce()
+      })
+      expect(tor.start).toHaveBeenCalledTimes(startsBefore)
+      torState = 'failed'
+      resolveWait()
+      await inFlight
+      expect(hits).toEqual([])
+    })
+  })
+
+  it('blocks new direct release checks while a switch toward Tor is in flight and fails closed on malformed or unconfigured Tor policy', async () => {
+    await withTestSetup(async () => {
+      const hits: string[] = []
+      const httpServer = createHttpServer((req, res) => {
+        hits.push(req.url ?? '')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"tag":"v99.0.0_0"}')
+      })
+      await new Promise<void>((resolve) => {
+        httpServer.listen(0, '127.0.0.1', resolve)
+      })
+      const httpPort = parseUnknown(z.object({ port: z.number() }), httpServer.address()).expect('HTTP listener').port
+      onTestFinished(async () => {
+        httpServer.closeAllConnections()
+        await new Promise<void>((resolve) => {
+          httpServer.close(() => {
+            resolve()
+          })
+        })
+      })
+
+      let releaseTorStart!: (status: { state: string; message?: string }) => void
+      const torStartPromise = new Promise<{ state: string; message?: string }>((resolve) => {
+        releaseTorStart = resolve
+      })
+      const tor = {
+        start: vi.fn(async () => torStartPromise),
+        waitUntilSettled: vi.fn(async () => torStartPromise),
+        getStatus: () => ({ state: 'starting' as const }),
+        getSocksProxy: () => null,
+      }
+      const ctx = (
+        await createAppContext(logger, {
+          connectionProfiles: true,
+          waitForElectrum: false,
+          tor,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'mac',
+          releaseCheckUrl: `http://127.0.0.1:${httpPort}/latest.json`,
+        })
+      ).unwrap()
+      contexts.add(ctx)
+      const caller = appRouter.createCaller({ app: ctx })
+      const created = await caller.portalProve.settings.connectionProfiles.create({
+        nickname: 'Tor node',
+        host: initialFixture().config.host,
+        port: initialFixture().config.port,
+        protocol: 'tcp',
+        torEnabled: true,
+      })
+
+      const switching = caller.portalProve.settings.connectionProfiles
+        .connect({ id: created.id, revision: created.revision })
+        .catch(() => 'failed')
+      await vi.waitFor(() => {
+        expect(tor.start).toHaveBeenCalledOnce()
+      })
+
+      await ctx.releaseCheckService.checkIfDue(Date.parse('2026-11-29T01:00:00.000Z'))
+      expect(hits).toEqual([])
+
+      releaseTorStart({ state: 'failed', message: 'Tor failed' })
+      await expect(switching).resolves.toBe('failed')
+
+      await ctx.releaseCheckService.stop()
+      ctx.stopElectrum()
+      await ctx.database
+        .insert(settingsTable)
+        .values({ key: 'tor_enabled', value: 'corrupt' })
+        .onConflictDoUpdate({ target: settingsTable.key, set: { value: 'corrupt' } })
+      ctx.database.$client.close()
+      contexts.delete(ctx)
+
+      const malformedCtx = (
+        await createAppContext(logger, {
+          waitForElectrum: false,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'start9',
+          releaseCheckUrl: `http://127.0.0.1:${httpPort}/latest.json`,
+        })
+      ).unwrap()
+      contexts.add(malformedCtx)
+      await malformedCtx.releaseCheckService.checkIfDue(Date.parse('2026-11-29T02:00:00.000Z'))
+      expect(hits).toEqual([])
+
+      await malformedCtx.database
+        .insert(settingsTable)
+        .values({ key: 'tor_enabled', value: 'true' })
+        .onConflictDoUpdate({ target: settingsTable.key, set: { value: 'true' } })
+      await malformedCtx.releaseCheckService.stop()
+      malformedCtx.stopElectrum()
+      malformedCtx.database.$client.close()
+      contexts.delete(malformedCtx)
+
+      const noProxyCtx = (
+        await createAppContext(logger, {
+          waitForElectrum: false,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'umbrel',
+          releaseCheckUrl: `http://127.0.0.1:${httpPort}/latest.json`,
+        })
+      ).unwrap()
+      contexts.add(noProxyCtx)
+      await noProxyCtx.releaseCheckService.checkIfDue(Date.parse('2026-11-29T03:00:00.000Z'))
+      expect(hits).toEqual([])
+    })
+  })
+
+  it('keeps desktop release checks fail-closed on malformed legacy tor_enabled without minting a direct profile, honors valid profiles, and follows explicit choices', async () => {
+    await withTestSetup(async () => {
+      const hits: string[] = []
+      const httpServer = createHttpServer((req, res) => {
+        hits.push(req.url ?? '')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"tag":"v99.0.0_0"}')
+      })
+      await new Promise<void>((resolve) => {
+        httpServer.listen(0, '127.0.0.1', resolve)
+      })
+      const httpPort = parseUnknown(z.object({ port: z.number() }), httpServer.address()).expect('HTTP listener').port
+      onTestFinished(async () => {
+        httpServer.closeAllConnections()
+        await new Promise<void>((resolve) => {
+          httpServer.close(() => {
+            resolve()
+          })
+        })
+      })
+      const releaseCheckUrl = `http://127.0.0.1:${httpPort}/latest.json`
+
+      const seed = await context()
+      await seed.database
+        .insert(settingsTable)
+        .values({ key: 'tor_enabled', value: 'corrupt' })
+        .onConflictDoUpdate({ target: settingsTable.key, set: { value: 'corrupt' } })
+      await seed.releaseCheckService.stop()
+      seed.stopElectrum()
+      seed.database.$client.close()
+      contexts.delete(seed)
+
+      const firstDesktop = (
+        await createAppContext(logger, {
+          connectionProfiles: true,
+          waitForElectrum: false,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'mac',
+          releaseCheckUrl,
+        })
+      ).unwrap()
+      contexts.add(firstDesktop)
+      await firstDesktop.releaseCheckService.checkIfDue(Date.parse('2026-11-29T01:00:00.000Z'))
+      expect(hits).toEqual([])
+      await expect(firstDesktop.connectionProfiles?.list()).resolves.toEqual([])
+      await expect(firstDesktop.connectionProfiles?.getActiveId()).resolves.toBeUndefined()
+
+      await firstDesktop.releaseCheckService.stop()
+      firstDesktop.stopElectrum()
+      firstDesktop.database.$client.close()
+      contexts.delete(firstDesktop)
+
+      const relaunchedDesktop = (
+        await createAppContext(logger, {
+          connectionProfiles: true,
+          waitForElectrum: false,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'mac',
+          releaseCheckUrl,
+        })
+      ).unwrap()
+      contexts.add(relaunchedDesktop)
+      await relaunchedDesktop.releaseCheckService.checkIfDue(Date.parse('2026-11-29T02:00:00.000Z'))
+      expect(hits).toEqual([])
+
+      const caller = appRouter.createCaller({ app: relaunchedDesktop })
+      const explicitProfile = await caller.portalProve.settings.connectionProfiles.create({
+        nickname: 'Explicit direct',
+        host: initialFixture().config.host,
+        port: initialFixture().config.port,
+        protocol: 'tcp',
+        torEnabled: false,
+      })
+      await caller.portalProve.settings.connectionProfiles.connect({
+        id: explicitProfile.id,
+        revision: explicitProfile.revision,
+      })
+      await relaunchedDesktop.releaseCheckService.checkIfDue(Date.parse('2026-11-29T03:00:00.000Z'))
+      expect(hits).toEqual(['/latest.json'])
+
+      await relaunchedDesktop.database
+        .insert(settingsTable)
+        .values({ key: 'tor_enabled', value: 'corrupt' })
+        .onConflictDoUpdate({ target: settingsTable.key, set: { value: 'corrupt' } })
+      await relaunchedDesktop.releaseCheckService.stop()
+      relaunchedDesktop.stopElectrum()
+      relaunchedDesktop.database.$client.close()
+      contexts.delete(relaunchedDesktop)
+
+      const withValidProfile = (
+        await createAppContext(logger, {
+          connectionProfiles: true,
+          waitForElectrum: false,
+          releaseVersion: '1.4.4:0',
+          releasePlatform: 'mac',
+          releaseCheckUrl,
+        })
+      ).unwrap()
+      contexts.add(withValidProfile)
+      await withValidProfile.releaseCheckService.checkIfDue(Date.parse('2026-11-29T04:00:00.000Z'))
+      expect(hits).toEqual(['/latest.json', '/latest.json'])
     })
   })
 })

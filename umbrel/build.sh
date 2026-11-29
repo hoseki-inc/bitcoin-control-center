@@ -66,6 +66,7 @@ cd "$REPO_ROOT"
 # Umbrel uses the same release version as StartOS and desktop. Sideload builds add the
 # commit, so every bundle has a distinct Umbrel version and image tag.
 RELEASE_VERSION="$(node start9/scripts/version.mjs umbrel)"
+SENTINEL_RELEASE_VERSION="$(node start9/scripts/version.mjs get)"
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 DIRTY_SUFFIX=""
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -97,6 +98,7 @@ if [[ -n "$RELEASE_IMAGE" ]]; then
   docker buildx build \
     --platform linux/amd64,linux/arm64 \
     --file "$SCRIPT_DIR/Dockerfile" \
+    --build-arg "SENTINEL_RELEASE_VERSION=$SENTINEL_RELEASE_VERSION" \
     --provenance=false \
     --sbom=false \
     --label "org.opencontainers.image.source=https://github.com/hoseki-inc/bitcoin-control-center" \
@@ -115,6 +117,7 @@ for arch in "${ARCHES[@]}"; do
   docker buildx build \
     --platform "linux/$arch" \
     --file "$SCRIPT_DIR/Dockerfile" \
+    --build-arg "SENTINEL_RELEASE_VERSION=$SENTINEL_RELEASE_VERSION" \
     --tag "$IMAGE" \
     --output "type=docker,dest=$STAGE_DIR/images/$arch.tar" \
     "$REPO_ROOT"

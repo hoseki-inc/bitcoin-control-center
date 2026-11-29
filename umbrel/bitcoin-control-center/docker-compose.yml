@@ -34,3 +34,4 @@ services:
       # terminal: sudo docker exec bitcoin-control-center_web_1 node /app/dist/cli.js reset-pin
       # then restart the app.
       SENTINEL_PIN: umbrel
+      SENTINEL_RELEASE_PLATFORM: umbrel

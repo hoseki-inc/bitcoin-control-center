@@ -151,7 +151,7 @@ export async function main(
     logger.info('Starting graceful shutdown')
 
     clearInterval(snapshotTimer)
-    appCtx.releaseCheckService.stop()
+    const releaseCheckStopped = appCtx.releaseCheckService.stop()
 
     try {
       await server.close()
@@ -159,6 +159,7 @@ export async function main(
       logger.error({ err }, 'Error closing Fastify')
     }
 
+    await releaseCheckStopped
     appCtx.stopElectrum()
     appCtx.database.$client.close()
 

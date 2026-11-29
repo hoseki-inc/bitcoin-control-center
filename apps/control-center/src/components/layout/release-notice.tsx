@@ -4,8 +4,6 @@ import { useRef, useState } from 'react'
 import { baseTrpc } from '../../trpc'
 
 const DOWNLOAD_URL = 'https://www.bitcoincontrolcenter.com/#downloads'
-// Only asks the local Sentinel. While its launch check is still running, ask again soon so a short
-// session still sees the result; after that, Sentinel checks about once a day and hourly is enough.
 const PENDING_REFRESH_MS = 3000
 const REFRESH_MS = 60 * 60 * 1000
 const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'
@@ -34,7 +32,6 @@ function controlBefore(notice: Element): HTMLElement | null {
   return before.reverse().find(canTakeFocus) ?? null
 }
 
-/** A notice at the bottom of the window when a newer desktop release is out. */
 export function ReleaseNotice(): JSX.Element {
   const { data } = useQuery({
     queryKey: ['release-check'],

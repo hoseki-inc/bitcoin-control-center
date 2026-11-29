@@ -411,6 +411,7 @@ export const DESKTOP_RECIPES = {
   },
 
   'notices-release': async (a) => {
+    const utcBefore = new Date().toISOString().slice(0, 10)
     await a.snap('initial-window')
     const asked = await unlockElectronIfNeeded(a)
     a.trace(`Unlock: asked=${String(asked)}; url ${a.page.url()}`)
@@ -453,11 +454,37 @@ export const DESKTOP_RECIPES = {
     const latestLines = reqLog.split('\n').filter((line) => line.includes('latest.json'))
     const badLines = reqLog.split('\n').filter((line) => /UNHANDLED|ERROR/.test(line))
     assert.equal(latestLines.length > 0, true)
+    assert.equal(
+      latestLines.some((line) => /mempool GET \/latest\.json 200 ua=tagged:\d+\.\d+\.\d+(?:_\d+)?:mac$/.test(line)),
+      true,
+      `Expected tagged macOS release check in fake log, got: ${JSON.stringify(latestLines)}`,
+    )
+    assert.equal(
+      latestLines.some((line) => line.includes('query=unexpected')),
+      false,
+      `Release check must never send a query string: ${JSON.stringify(latestLines)}`,
+    )
     assert.equal(badLines.length, 0)
+    const taggedRows = await a.q(
+      0,
+      'release-check-date',
+      "SELECT key, value FROM settings WHERE key = 'release_check_last_tagged_date'",
+    )
+    const utcAfter = new Date().toISOString().slice(0, 10)
+    const acceptableDates = new Set([utcBefore, utcAfter, ...latestLines.map((line) => line.slice(0, 10))])
+    const taggedRow = taggedRows[0]
+    assert.equal(taggedRows.length, 1)
+    assert.ok(taggedRow !== undefined)
+    assert.equal(
+      acceptableDates.has(String(taggedRow['value'])),
+      true,
+      `Expected release_check_last_tagged_date in ${JSON.stringify([...acceptableDates])}, got ${String(taggedRow['value'])}`,
+    )
     a.store('release requests', {
       latestJsonRequests: latestLines.slice(0, 5),
       latestJsonCount: latestLines.length,
       unhandledOrErrorLines: badLines.length,
+      lastTaggedDate: taggedRow['value'] ?? null,
     })
   },
 

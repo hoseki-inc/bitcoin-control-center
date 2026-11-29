@@ -1,4 +1,4 @@
-import { cliOptions } from './cli-options'
+import { cliOptions, cliReleaseOptions } from './cli-options'
 import { reportCrashes } from './crash_logging'
 import { main } from './main'
 import { isPinCommand, runPinCommand } from './modules/auth/platform'
@@ -26,5 +26,5 @@ if (isPinCommand(command)) {
     }
   }, crashed)
 } else {
-  main(cliOptions(process.argv)).catch(crashed)
+  main({ ...cliOptions(process.argv), ...cliReleaseOptions(process.env) }).catch(crashed)
 }

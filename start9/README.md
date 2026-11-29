@@ -142,7 +142,8 @@ feature is used:
 - statement prices and transaction enrichment use the configured mempool URL
   (public `https://mempool.space` by default); only missing prices fall back to
   public mempool.space, unless fallbacks are turned off;
-- connected exchange accounts contact their selected exchange provider.
+- connected exchange accounts contact their selected exchange provider;
+- an anonymous update check fetches `https://www.bitcoincontrolcenter.com/latest.json` at start and every 6 hours, sending the installed version and platform in the `User-Agent` header on the first check each UTC day (and plain `User-Agent: BitcoinControlCenter` on other checks), with no ID, cookie, wallet, or account data.
 
 Apart from mempool, these are not StartOS package dependencies.
 

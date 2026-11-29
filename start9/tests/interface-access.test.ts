@@ -10,6 +10,7 @@ import { configFile } from '../startos/fileModels/configFile'
 import { main } from '../startos/main'
 import * as mempool from '../startos/mempool'
 import { sdk } from '../startos/sdk'
+import { versionGraph } from '../startos/versions'
 
 type InterfaceFixture = {
   options: MainOptions
@@ -18,6 +19,7 @@ type InterfaceFixture = {
   changed: () => void
   mempoolUrl: () => string
   allowedHosts: () => string
+  daemonEnv: () => Record<string, string>
   setPresent: (present: boolean) => void
 }
 
@@ -110,6 +112,11 @@ function setupInterface(available: Hostname[], enabled: string[] = []): Interfac
       assert.exists(url, 'Expected an explicit mempool URL')
       return url
     },
+    daemonEnv: () => {
+      const call = addDaemon.mock.lastCall
+      assert.exists(call, 'Expected the Sentinel daemon to be registered')
+      return call[1].exec.env ?? {}
+    },
     setPresent: (value) => {
       present = value
     },
@@ -143,6 +150,8 @@ describe('StartOS enabled interface addresses', () => {
       expect(mempool.resolveMempoolUrl).toHaveBeenCalledWith(state.options.effects, mempoolUrl)
       expect(state.mempoolUrl()).toBe(mempoolUrl)
       expect(state.allowedHosts()).toBe(publicIp)
+      expect(state.daemonEnv()['SENTINEL_RELEASE_VERSION']).toBe(versionGraph.current.options.version)
+      expect(state.daemonEnv()['SENTINEL_RELEASE_PLATFORM']).toBe('start9')
     })
   })
 

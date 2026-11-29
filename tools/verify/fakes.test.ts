@@ -23,8 +23,8 @@ interface Fakes {
   /** One Electrum request on a new connection: the answer, or the connection error's code. */
   electrum: (method: string, params?: readonly unknown[]) => Promise<Answer | string>
   /** The HTTP status, or the connection error's code. */
-  mempool: (path: string) => Promise<number | string>
-  mempoolJson: (path: string) => Promise<{ status: number; body: unknown }>
+  mempool: (path: string, headers?: Readonly<Record<string, string>>) => Promise<number | string>
+  mempoolJson: (path: string, headers?: Readonly<Record<string, string>>) => Promise<{ status: number; body: unknown }>
   requestLog: () => string
 }
 
@@ -82,17 +82,17 @@ async function withFakes(test: (fakes: Fakes) => Promise<void>, extraArgs: reado
           })
           socket.write(`${JSON.stringify({ id: 1, method, params })}\n`)
         }),
-      mempool: async (path) => {
+      mempool: async (path, headers) => {
         try {
-          return (await fetch(`http://127.0.0.1:${ports.mempoolPort}${path}`)).status
+          return (await fetch(`http://127.0.0.1:${ports.mempoolPort}${path}`, { headers })).status
         } catch (error) {
           return error instanceof Error && error.cause instanceof Error && 'code' in error.cause
             ? String(error.cause.code)
             : 'failed'
         }
       },
-      mempoolJson: async (path) => {
-        const response = await fetch(`http://127.0.0.1:${ports.mempoolPort}${path}`)
+      mempoolJson: async (path, headers) => {
+        const response = await fetch(`http://127.0.0.1:${ports.mempoolPort}${path}`, { headers })
         return { status: response.status, body: await response.json() }
       },
       requestLog: () => readFileSync(join(runDir(), 'logs', 'fake-requests.log'), 'utf8'),
@@ -163,10 +163,29 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
     })
 
     await withFakes(
-      async ({ mempoolJson }) => {
-        const { status, body } = await mempoolJson('/latest.json')
+      async ({ mempoolJson, fault, mempool, requestLog }) => {
+        const { status, body } = await mempoolJson('/latest.json', {
+          'user-agent': 'BitcoinControlCenter/1.4.5 (mac)',
+        })
         assert.equal(status, 200)
         assert.deepEqual(parseUnknown(ReleasePayloadSchema, body).unwrap(), { tag: 'v99.0.0_0' })
+        await mempoolJson('/latest.json', { 'user-agent': 'BitcoinControlCenter/1.4.5_1 (start9)' })
+        await mempoolJson('/latest.json', { 'user-agent': 'BitcoinControlCenter' })
+        await mempoolJson('/latest.json?v=secret-query', { 'user-agent': 'RogueAgent/9.9 secret-ua' })
+        fault('mempool', 'error')
+        assert.equal(await mempool('/latest.json?fault-secret=1', { 'user-agent': 'FaultSecretUA/1.0' }), 500)
+        fault('mempool', 'ok')
+
+        const log = requestLog()
+        assert.match(log, /mempool GET \/latest\.json 200 ua=tagged:1\.4\.5:mac/)
+        assert.match(log, /mempool GET \/latest\.json 200 ua=tagged:1\.4\.5_1:start9/)
+        assert.match(log, /mempool GET \/latest\.json 200 ua=plain/)
+        assert.match(log, /mempool GET \/latest\.json 200 ua=invalid query=unexpected/)
+        assert.match(log, /mempool GET \/latest\.json 500 FAULT error\n/)
+        assert.equal(log.includes('secret-query'), false)
+        assert.equal(log.includes('secret-ua'), false)
+        assert.equal(log.includes('fault-secret'), false)
+        assert.equal(log.includes('FaultSecretUA'), false)
       },
       ['--release-tag', 'v99.0.0_0'],
     )

@@ -45,6 +45,7 @@ const SETTINGS_OWNERS = {
     'electrum_notice_v1',
     'owner_identifier',
     'desktop_active_connection',
+    'release_check_last_tagged_date',
   ],
   'features/statements': ['statement_tx_source'],
   'lib/encrypted.ts': ['encryption_key'],

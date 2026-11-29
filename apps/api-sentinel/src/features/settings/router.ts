@@ -266,7 +266,6 @@ export const settingsRouter = router({
       }
     }),
 
-  /** A newer desktop release, once the daily check finds one. */
   releaseCheck: protectedProcedure.query(({ ctx }) => ctx.app.releaseCheckService.status()),
 
   electrumStatus: protectedProcedure.query(({ ctx }) => {

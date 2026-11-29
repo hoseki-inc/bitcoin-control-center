@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Network, NetworkAccount } from '@hoseki/packages/bitcoin'
@@ -329,24 +330,40 @@ it.each(['returned', 'thrown'] as const)(
 )
 
 it('reports a newer desktop release once the check finds one, and nothing from source', async () => {
-  const fetch = vi.fn(async () => Response.json({ tag: 'v0.2.0_0' }))
-  vi.stubGlobal('fetch', fetch)
-  onTestFinished(() => {
-    vi.unstubAllGlobals()
+  let hits = 0
+  const server = createHttpServer((_req, res) => {
+    hits += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ tag: 'v0.2.0_0' }))
   })
-  const fromSource = (await setup()).app
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const port = parseUnknown(z.object({ port: z.number() }), server.address()).expect('HTTP listener').port
+  onTestFinished(async () => {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve()
+      })
+    })
+  })
+  const releaseCheckUrl = `http://127.0.0.1:${port}/latest.json`
+
+  const fromSource = (await setup({ releaseCheckUrl })).app
   await fromSource.releaseCheckService.checkIfDue()
   await expect(appRouter.createCaller({ app: fromSource }).portalProve.settings.releaseCheck()).resolves.toEqual({
     newVersion: null,
     pending: false,
   })
-  expect(fetch).not.toHaveBeenCalled()
+  expect(hits).toBe(0)
 
-  const desktop = (await setup({ releaseVersion: '0.1.0:0' })).app
+  const desktop = (await setup({ releaseVersion: '0.1.0:0', releasePlatform: 'mac', releaseCheckUrl })).app
   const api = appRouter.createCaller({ app: desktop }).portalProve.settings
   await expect(api.releaseCheck()).resolves.toEqual({ newVersion: null, pending: true })
   await desktop.releaseCheckService.checkIfDue()
   await expect(api.releaseCheck()).resolves.toEqual({ newVersion: '0.2.0', pending: false })
+  expect(hits).toBe(1)
 })
 
 it('loads portfolio data in a timezone Intl.supportedValuesOf omits', async () => {
