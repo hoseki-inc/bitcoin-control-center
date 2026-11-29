@@ -36,10 +36,16 @@ jobs:
       VERIFY_MODE: ${{ inputs.mode }}
       S1_IMAGE: ${{ matrix.os }}
       S1_PREFIX: s1-${{ github.run_id }}-${{ github.run_attempt }}
-      S1_DIAG_DIR: ${{ runner.temp }}/s1-diag
-      S1_ROUND_DIR: ${{ runner.temp }}/s1-round
-      S1_BUNDLE_DIR: ${{ runner.temp }}/s1-evidence-bundle
     steps:
+      - name: Configure S1 temp directories
+        run: |
+          test -n "$RUNNER_TEMP"
+          {
+            echo "S1_DIAG_DIR=$RUNNER_TEMP/s1-diag"
+            echo "S1_ROUND_DIR=$RUNNER_TEMP/s1-round"
+            echo "S1_BUNDLE_DIR=$RUNNER_TEMP/s1-evidence-bundle"
+          } >> "$GITHUB_ENV"
+
       - name: Validate requested verification mode
         run: |
           if [[ "$VERIFY_MODE" != "s1" ]]; then
