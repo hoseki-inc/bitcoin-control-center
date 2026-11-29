@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { MANUAL_BALANCE_ERROR, MANUAL_TRANSACTION_ERROR, MAX_MANUAL_SATS } from '@hoseki/packages/lib/manual-amounts'
 import pino from 'pino'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { openDrizzleDatabase } from '../../db/drizzle'
@@ -1074,5 +1075,229 @@ describe('portfolio history entries', () => {
     ])
     await expect(history(service, [second.id])).resolves.toEqual([['2026-09-02T12:00:00.000Z', '50']])
     await expect(history(service, [])).resolves.toEqual([])
+  })
+})
+
+describe('manual amount validation', () => {
+  const invalidBalanceValues = [
+    '',
+    ' ',
+    '-0',
+    '-1',
+    '-50000000',
+    '+1',
+    '007',
+    '1.5',
+    '1e25',
+    'NaN',
+    'Infinity',
+    'abc',
+    '0x10',
+    (MAX_MANUAL_SATS + 1n).toString(),
+    '9'.repeat(1000),
+  ]
+
+  it.each(invalidBalanceValues)('refuses invalid createAccount balance %j and writes nothing', async (balanceSats) => {
+    const { db, service } = await setup()
+    const result = await service.createAccount({
+      displayName: 'Cold',
+      balanceSats,
+      balanceAsOf: '2026-09-01T12:00:00.000Z',
+    })
+    expect(result.isErr()).toBe(true)
+    expect(result.unwrapErr().message).toBe(MANUAL_BALANCE_ERROR)
+    await expect(service.listAccounts()).resolves.toEqual([])
+    await expect(db.select().from(manualBalanceSnapshots)).resolves.toEqual([])
+  })
+
+  it('allows zero balance on createAccount and updateBalance when net total allows', async () => {
+    const { service } = await setup()
+    const created = await service.createAccount({
+      displayName: 'Empty',
+      balanceSats: '0',
+      balanceAsOf: '2026-09-01T12:00:00.000Z',
+    })
+    expect(created.isOk()).toBe(true)
+    expect(created.unwrap().balanceSats).toBe('0')
+
+    const updated = await service.updateBalance({
+      accountId: created.unwrap().id,
+      balanceSats: '0',
+      balanceAsOf: '2026-09-02T12:00:00.000Z',
+    })
+    expect(updated.isOk()).toBe(true)
+    expect(updated.unwrap().balanceSats).toBe('0')
+  })
+
+  it.each(invalidBalanceValues)(
+    'refuses invalid updateBalance %j and leaves all rows unchanged',
+    async (balanceSats) => {
+      const { db, service } = await setup()
+      const account = (
+        await service.createAccount({
+          displayName: 'Cold',
+          balanceSats: '50000000',
+          balanceAsOf: '2026-09-01T12:00:00.000Z',
+        })
+      ).unwrap()
+      const beforeAccount = await service.getAccount(account.id)
+      const beforeSnapshots = await db.select().from(manualBalanceSnapshots)
+
+      const result = await service.updateBalance({
+        accountId: account.id,
+        balanceSats,
+        balanceAsOf: '2026-09-02T12:00:00.000Z',
+      })
+      expect(result.isErr()).toBe(true)
+      expect(result.unwrapErr().message).toBe(MANUAL_BALANCE_ERROR)
+      await expect(service.getAccount(account.id)).resolves.toEqual(beforeAccount)
+      await expect(service.listTransactions(account.id)).resolves.toEqual([])
+      await expect(db.select().from(manualBalanceSnapshots)).resolves.toEqual(beforeSnapshots)
+    },
+  )
+
+  it.each(['0', ...invalidBalanceValues])(
+    'refuses invalid addTransaction amount %j and leaves all rows unchanged',
+    async (amountSats) => {
+      const { db, service } = await setup()
+      const account = (
+        await service.createAccount({
+          displayName: 'Cold',
+          balanceSats: '50000000',
+          balanceAsOf: '2026-09-01T12:00:00.000Z',
+        })
+      ).unwrap()
+      const beforeAccount = await service.getAccount(account.id)
+      const beforeSnapshots = await db.select().from(manualBalanceSnapshots)
+
+      for (const type of ['buy', 'sell'] as const) {
+        for (const addToBalance of [false, true]) {
+          const result = await service.addTransaction({
+            accountId: account.id,
+            type,
+            amountSats,
+            transactedAt: '2026-09-02T12:00:00.000Z',
+            addToBalance,
+          })
+          expect(result.isErr()).toBe(true)
+          expect(result.unwrapErr().message).toBe(MANUAL_TRANSACTION_ERROR)
+        }
+      }
+
+      await expect(service.getAccount(account.id)).resolves.toEqual(beforeAccount)
+      await expect(service.listTransactions(account.id)).resolves.toEqual([])
+      await expect(db.select().from(manualBalanceSnapshots)).resolves.toEqual(beforeSnapshots)
+    },
+  )
+
+  it.each(['buy', 'transfer_in'] as const)(
+    'accepts a checked %s reaching exact 21M BTC and refuses one sat over',
+    async (type) => {
+      const { db, service } = await setup()
+      const account = (
+        await service.createAccount({
+          displayName: 'Whale',
+          balanceSats: (MAX_MANUAL_SATS - 10n).toString(),
+          balanceAsOf: '2026-09-01T12:00:00.000Z',
+        })
+      ).unwrap()
+      const beforeAccount = await service.getAccount(account.id)
+      const beforeSnapshots = await db.select().from(manualBalanceSnapshots)
+
+      const refused = await service.addTransaction({
+        accountId: account.id,
+        type,
+        amountSats: '11',
+        transactedAt: '2026-09-02T12:00:00.000Z',
+        addToBalance: true,
+      })
+      expect(refused.isErr()).toBe(true)
+      expect(refused.unwrapErr().message).toBe('Balance cannot exceed 21,000,000 BTC')
+      await expect(service.getAccount(account.id)).resolves.toEqual(beforeAccount)
+      await expect(service.listTransactions(account.id)).resolves.toEqual([])
+      await expect(db.select().from(manualBalanceSnapshots)).resolves.toEqual(beforeSnapshots)
+
+      const exact = await service.addTransaction({
+        accountId: account.id,
+        type,
+        amountSats: '10',
+        transactedAt: '2026-09-02T12:00:00.000Z',
+        addToBalance: true,
+      })
+      expect(exact.isOk()).toBe(true)
+      expect((await service.getAccount(account.id))?.balanceSats).toBe(MAX_MANUAL_SATS.toString())
+    },
+  )
+
+  it('refuses a backdated checked credit when an inserted or later snapshot would exceed 21M BTC and allows exact ceiling', async () => {
+    const { db, service } = await setup()
+    const account = (
+      await service.createAccount({
+        displayName: 'Whale',
+        balanceSats: (MAX_MANUAL_SATS - 100n).toString(),
+        balanceAsOf: '2026-09-01T12:00:00.000Z',
+      })
+    ).unwrap()
+    ;(
+      await service.updateBalance({
+        accountId: account.id,
+        balanceSats: '1000',
+        balanceAsOf: '2026-09-05T12:00:00.000Z',
+      })
+    ).unwrap()
+    const beforeAccount = await service.getAccount(account.id)
+    const beforeSnapshots = await db
+      .select({ timestamp: manualBalanceSnapshots.timestamp, balanceSats: manualBalanceSnapshots.balanceSats })
+      .from(manualBalanceSnapshots)
+      .orderBy(manualBalanceSnapshots.timestamp)
+
+    const insertedOverflow = await service.addTransaction({
+      accountId: account.id,
+      type: 'buy',
+      amountSats: '101',
+      transactedAt: '2026-09-02T12:00:00.000Z',
+      addToBalance: true,
+    })
+    expect(insertedOverflow.isErr()).toBe(true)
+    expect(insertedOverflow.unwrapErr().message).toBe('Balance cannot exceed 21,000,000 BTC')
+
+    const laterOverflow = await service.addTransaction({
+      accountId: account.id,
+      type: 'transfer_in',
+      amountSats: '101',
+      transactedAt: '2026-08-25T12:00:00.000Z',
+      addToBalance: true,
+    })
+    expect(laterOverflow.isErr()).toBe(true)
+    expect(laterOverflow.unwrapErr().message).toBe('Balance cannot exceed 21,000,000 BTC')
+
+    await expect(service.getAccount(account.id)).resolves.toEqual(beforeAccount)
+    await expect(service.listTransactions(account.id)).resolves.toEqual([])
+    await expect(
+      db
+        .select({ timestamp: manualBalanceSnapshots.timestamp, balanceSats: manualBalanceSnapshots.balanceSats })
+        .from(manualBalanceSnapshots)
+        .orderBy(manualBalanceSnapshots.timestamp),
+    ).resolves.toEqual(beforeSnapshots)
+
+    const exactBackdated = await service.addTransaction({
+      accountId: account.id,
+      type: 'buy',
+      amountSats: '100',
+      transactedAt: '2026-09-02T12:00:00.000Z',
+      addToBalance: true,
+    })
+    expect(exactBackdated.isOk()).toBe(true)
+    expect((await service.getAccount(account.id))?.balanceSats).toBe('1100')
+    await expect(
+      db
+        .select({ timestamp: manualBalanceSnapshots.timestamp, balanceSats: manualBalanceSnapshots.balanceSats })
+        .from(manualBalanceSnapshots)
+        .orderBy(manualBalanceSnapshots.timestamp),
+    ).resolves.toEqual([
+      { timestamp: '2026-09-01T12:00:00.000Z', balanceSats: (MAX_MANUAL_SATS - 100n).toString() },
+      { timestamp: '2026-09-02T12:00:00.000Z', balanceSats: MAX_MANUAL_SATS.toString() },
+      { timestamp: '2026-09-05T12:00:00.000Z', balanceSats: '1100' },
+    ])
   })
 })

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { TestChakraProvider } from '@hoseki/packages/testing/chakra-provider'
 import { QueryClient, notifyManager } from '@tanstack/react-query'
+import { MotionGlobalConfig } from 'framer-motion'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router'
@@ -22,18 +23,32 @@ const browser = await vi.hoisted(async () => {
   }
 })
 
-it('keeps Add Holding disabled while the date is cleared', async () => {
+async function renderVerifyManual() {
   const dom = browser.acquire()
+  MotionGlobalConfig.skipAnimations = true
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   notifyManager.setNotifyFunction((callback) => {
     act(callback)
   })
-  const requests: string[] = []
+  const requests: Array<{ path: string; input: unknown }> = []
   const rpc = createTestTrpcClient(async (operation) => {
-    requests.push(operation.path)
+    requests.push({ path: operation.path, input: operation.input })
+    if (operation.path === 'portalProve.manual.create') {
+      return {
+        id: 'acct_manual_new',
+        displayName: 'Paper wallet',
+        currency: 'BTC' as const,
+        balance: '29000000',
+        balanceAsOf: '2026-10-01T16:00:00.000Z',
+        createdAt: '2026-10-01T16:00:00.000Z',
+      }
+    }
     return null
   })
-  const client = new QueryClient({ logger: { log: console.log, warn: console.warn, error: () => undefined } })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+    logger: { log: console.log, warn: console.warn, error: () => undefined },
+  })
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
@@ -42,10 +57,17 @@ it('keeps Add Holding disabled while the date is cleared', async () => {
       root.unmount()
     })
     container.remove()
+    await client.cancelQueries()
     client.clear()
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
     notifyManager.setNotifyFunction((callback) => {
       callback()
     })
+    MotionGlobalConfig.skipAnimations = false
     vi.unstubAllGlobals()
     dom.window.close()
   })
@@ -63,7 +85,6 @@ it('keeps Add Holding disabled while the date is cleared', async () => {
 
   const fill = async (element: HTMLInputElement, value: string): Promise<void> => {
     await act(async () => {
-      // Set the value the way the browser does, so React sees the change.
       const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')
       assert(descriptor?.set !== undefined, 'Expected the value setter')
       descriptor.set.call(element, value)
@@ -75,19 +96,90 @@ it('keeps Add Holding disabled while the date is cleared', async () => {
     assert(found !== undefined, 'Expected the Add Holding button')
     return found
   }
-  const [nameInput, amountInput, dateInput] = Array.from(container.querySelectorAll('input'))
-  assert.exists(nameInput, 'Expected the display name input')
-  assert.exists(amountInput, 'Expected the amount input')
-  assert.exists(dateInput, 'Expected the date input')
+  const inputByLabel = (label: string): HTMLInputElement => {
+    const foundLabel = Array.from(container.querySelectorAll('label')).find((item) => item.textContent === label)
+    assert(foundLabel !== undefined, `Expected the ${label} label`)
+    const controlId = foundLabel.getAttribute('for')
+    assert(controlId !== null, `Expected htmlFor on ${label} label`)
+    const input = Array.from(container.querySelectorAll<HTMLInputElement>('input')).find(
+      (item) => item.id === controlId,
+    )
+    assert(input !== undefined, `Expected the ${label} input`)
+    return input
+  }
+  return {
+    container,
+    client,
+    requests,
+    fill,
+    addButton,
+    nameInput: inputByLabel('Display Name'),
+    amountInput: inputByLabel('Balance (BTC)'),
+    dateInput: inputByLabel('As of Date'),
+  }
+}
 
-  await fill(nameInput, 'Paper wallet')
-  await fill(amountInput, '0.5')
-  expect(addButton().disabled).toBe(false)
+it('keeps Add Holding disabled while the date is cleared', async () => {
+  const page = await renderVerifyManual()
 
-  await fill(dateInput, '')
-  expect(addButton().disabled).toBe(true)
+  await page.fill(page.nameInput, 'Paper wallet')
+  await page.fill(page.amountInput, '0.5')
+  expect(page.addButton().disabled).toBe(false)
+
+  await page.fill(page.dateInput, '')
+  expect(page.addButton().disabled).toBe(true)
   await act(async () => {
-    addButton().click()
+    page.addButton().click()
   })
-  expect(requests).not.toContain('portalProve.manual.create')
+  expect(page.requests.map((request) => request.path)).not.toContain('portalProve.manual.create')
+})
+
+it('rejects invalid balances, allows zero, and reaches Holdings Added after valid correction', async () => {
+  const page = await renderVerifyManual()
+
+  expect(page.amountInput.getAttribute('aria-invalid')).toBeNull()
+  expect(page.addButton().disabled).toBe(true)
+
+  await page.fill(page.nameInput, 'Paper wallet')
+
+  for (const invalid of ['-0.5', '1e25', 'abc', '0.123456789', '21000001']) {
+    await page.fill(page.amountInput, invalid)
+    expect(page.amountInput.getAttribute('aria-invalid')).toBe('true')
+    expect(page.addButton().disabled).toBe(true)
+    await act(async () => {
+      page.addButton().click()
+    })
+  }
+  expect(page.requests.map((request) => request.path)).not.toContain('portalProve.manual.create')
+  expect(page.container.textContent).not.toContain('Holdings Added!')
+
+  await page.fill(page.amountInput, '0')
+  expect(page.amountInput.getAttribute('aria-invalid')).toBeNull()
+  expect(page.addButton().disabled).toBe(false)
+
+  await page.fill(page.amountInput, '0.29')
+  expect(page.amountInput.getAttribute('aria-invalid')).toBeNull()
+  expect(page.addButton().disabled).toBe(false)
+  await act(async () => {
+    page.addButton().click()
+  })
+
+  await vi.waitFor(
+    () => {
+      expect(page.container.textContent).toContain('Holdings Added!')
+      expect(page.client.isFetching()).toBe(0)
+      expect(page.client.isMutating()).toBe(0)
+    },
+    { timeout: 3000 },
+  )
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+  })
+  const createRequest = page.requests.find((request) => request.path === 'portalProve.manual.create')
+  expect(createRequest?.input).toMatchObject({
+    displayName: 'Paper wallet',
+    balanceSats: '29000000',
+  })
 })
