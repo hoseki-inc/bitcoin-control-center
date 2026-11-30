@@ -13,6 +13,6 @@
   },
   "dependencies": {
     "@bitcoin-control-center/shared": "workspace:*",
-    "socks": "2.8.10"
+    "socks": "2.8.11"
   }
 }

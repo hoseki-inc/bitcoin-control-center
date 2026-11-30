@@ -19,6 +19,9 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: '@types/react-dom'
         update-types: [version-update:semver-major]
+      # 6.37.0 pulls @ledgerhq/logs 6.20.0, incompatible with hw-transport-webhid and hw-app-btc.
+      - dependency-name: '@ledgerhq/hw-transport'
+        versions: ['>=6.37.0']
     groups:
       production-dependencies:
         applies-to: version-updates
