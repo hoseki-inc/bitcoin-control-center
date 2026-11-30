@@ -50,6 +50,7 @@ import {
 } from './round-drivers/recipes-ledger'
 import { LEDGER_MAPPED_RECIPES, getStandardDriver, launchSpecForMappedRecipe } from './round-drivers/registry'
 import {
+  type DockerAuditStatus,
   EXTRA_RECIPES_WITHOUT_HEALTHY_DOCTOR,
   type GateName,
   type GateOutcome,
@@ -74,21 +75,26 @@ import {
 } from './round-parity'
 import { webBuildEnv } from './rules'
 import {
+  type CleanupSummary,
+  type ContainerJournalObservation,
   EVIDENCE_ROOT,
   REPO_ROOT,
   type RecordedProcess,
   type RoundTreeStamp,
+  type RunPaths,
   type RunState,
   type StopGroupsResult,
   buildStamp,
   buildStampAsync,
   cleanupRunResources,
+  consumePersistedContainerJournals,
   isMacScreenLocked,
   isOurProcess,
+  mergeContainerJournalObservations,
+  observeRunContainerJournals,
   processGroups,
   processIdentity,
   processStartTime,
-  readJsonOrThrow,
   readProcessesFile,
   readRunState,
   roundLocksDir,
@@ -219,6 +225,7 @@ export interface RoundSummary {
   ledgerCount: number
   verifiedCount: number
   failedCount: number
+  dockerAudit: DockerAuditStatus
   leftovers: LeftoversAuditResult
   stamps: RoundStampPair
   parityFailures: string[]
@@ -266,10 +273,92 @@ export function readScopedProdDiff(root = REPO_ROOT): ScopedProdDiffResult {
   return { files: [...combined].sort((a, b) => a.localeCompare(b)), error: null }
 }
 
-interface ContainerListResult {
+export interface ContainerListResult {
   containers: string[]
   error: string | null
+  errorCode?: string | null
   exitCode: number | null
+}
+
+export interface DockerAuditPolicy {
+  allowDockerAbsent: boolean
+  sawWorkingDocker: boolean
+  journalObservation: ContainerJournalObservation
+}
+
+export function computeAllowDockerAbsent(params: {
+  fullRound: boolean
+  willRunLive: boolean
+  selectedPlanned: readonly PlannedRun[]
+  platform?: NodeJS.Platform
+}): boolean {
+  const platform = params.platform ?? process.platform
+  return (
+    !params.fullRound &&
+    platform === 'darwin' &&
+    !params.willRunLive &&
+    params.selectedPlanned.every((item) => item.lane !== 'ledger')
+  )
+}
+
+export function createDockerAuditPolicy(params: {
+  fullRound: boolean
+  willRunLive: boolean
+  selectedPlanned: readonly PlannedRun[]
+  platform?: NodeJS.Platform
+}): DockerAuditPolicy {
+  return {
+    allowDockerAbsent: computeAllowDockerAbsent(params),
+    sawWorkingDocker: false,
+    journalObservation: { hadContainerActivity: false, errors: [] },
+  }
+}
+
+export function recordContainerJournalObservation(
+  policy: DockerAuditPolicy | undefined,
+  observation: ContainerJournalObservation,
+): void {
+  if (policy === undefined) {
+    return
+  }
+  policy.journalObservation = mergeContainerJournalObservations(policy.journalObservation, observation)
+}
+
+interface ResolvedContainerAudit {
+  containers: string[]
+  errors: string[]
+  dockerAudit: DockerAuditStatus
+}
+
+function resolveContainerAudit(
+  containerAudit: ContainerListResult,
+  policy: DockerAuditPolicy | undefined,
+): ResolvedContainerAudit {
+  if (containerAudit.error === null) {
+    if (policy !== undefined) {
+      policy.sawWorkingDocker = true
+    }
+    return { containers: containerAudit.containers, errors: [], dockerAudit: 'checked' }
+  }
+  const hadActivity = policy?.journalObservation.hadContainerActivity ?? false
+  const journalErrors = policy?.journalObservation.errors ?? []
+  const canSkipDocker =
+    containerAudit.errorCode === 'ENOENT' &&
+    policy !== undefined &&
+    policy.allowDockerAbsent &&
+    !policy.sawWorkingDocker &&
+    !hadActivity &&
+    journalErrors.length === 0
+  if (canSkipDocker) {
+    return { containers: [], errors: [], dockerAudit: 'not-applicable-no-docker' }
+  }
+  const errors = [containerAudit.error]
+  for (const journalError of journalErrors) {
+    if (!errors.includes(journalError)) {
+      errors.push(journalError)
+    }
+  }
+  return { containers: [], errors, dockerAudit: 'checked' }
 }
 
 function listBccVerifyContainers(
@@ -285,6 +374,7 @@ function listBccVerifyContainers(
     return {
       containers: [],
       error: `docker ps failed (status=${String(result.status)}): ${result.error ?? result.stderr.trim()}`,
+      errorCode: result.errorCode ?? null,
       exitCode: result.status,
     }
   }
@@ -292,7 +382,7 @@ function listBccVerifyContainers(
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
-  return { containers, error: null, exitCode: result.status }
+  return { containers, error: null, errorCode: null, exitCode: result.status }
 }
 
 function evalNumericExpression(node: ts.Expression): number | null {
@@ -587,7 +677,7 @@ async function runDesktopPackageBuild(outDir: string, tracker: ChildTracker): Pr
   writeFileSync(logFile, `${utcNow()} ./desktop/build.sh --mac-dir\n`)
   const res = await runToFileAsync('/bin/bash', [join(REPO_ROOT, 'desktop/build.sh'), '--mac-dir'], {
     cwd: REPO_ROOT,
-    env: ChildEnv.with({ NO_COLOR: '1', CI: '1' }),
+    env: ChildEnv.with({ NO_COLOR: '1', CI: '1', CSC_IDENTITY_AUTO_DISCOVERY: 'false' }),
     logFile,
     timeoutMs: 600_000,
     onSpawn: (child) => {
@@ -601,6 +691,10 @@ async function runDesktopPackageBuild(outDir: string, tracker: ChildTracker): Pr
     appBundle: DEFAULT_APP_BUNDLE,
     logFile,
   }
+}
+
+export function shouldWarmWebBuildCache(selectedPlanned: readonly PlannedRun[]): boolean {
+  return selectedPlanned.some((item) => item.lane !== 'electron')
 }
 
 async function warmWebBuildCache(
@@ -1307,58 +1401,98 @@ async function runLiveSpeculos(outDir: string, liveStage: LiveStageState): Promi
   }
 }
 
-interface TrackedRunResources {
+export interface TrackedRunResources {
   recordedProcesses: Map<string, RecordedProcess>
   leaderPids: Set<number>
   ports: Set<number>
   seenBuildTrees: Set<string>
+  journalObservation: ContainerJournalObservation
 }
 
-function createTrackedRunResources(): TrackedRunResources {
+export function createTrackedRunResources(): TrackedRunResources {
   return {
     recordedProcesses: new Map(),
     leaderPids: new Set(),
     ports: new Set(),
     seenBuildTrees: new Set(),
+    journalObservation: { hadContainerActivity: false, errors: [] },
   }
 }
 
-function captureRunResourcesInto(runId: string, acc: TrackedRunResources, log?: (line: string) => void): void {
+export interface CaptureRunResourcesOptions {
+  dockerAuditPolicy?: DockerAuditPolicy
+}
+
+export function captureRunResourcesInto(
+  runId: string,
+  acc: TrackedRunResources,
+  log?: (line: string) => void,
+  options?: CaptureRunResourcesOptions,
+): void {
   const paths = runPaths(runId)
-  try {
-    const procsRes = readProcessesFile(paths)
-    if (procsRes.status === 'ok') {
-      for (const proc of procsRes.value) {
-        acc.recordedProcesses.set(`${proc.pid}:${proc.startedAt}`, proc)
-        acc.leaderPids.add(proc.pid)
-      }
+  const procsRes = readProcessesFile(paths)
+  if (procsRes.status === 'ok') {
+    for (const proc of procsRes.value) {
+      acc.recordedProcesses.set(`${proc.pid}:${proc.startedAt}`, proc)
+      acc.leaderPids.add(proc.pid)
     }
-  } catch (error) {
-    log?.(`captureRunResources processes error: ${error instanceof Error ? error.message : String(error)}`)
   }
-  try {
-    const state = readJsonOrThrow(readRunState(paths))
-    if (state !== null) {
-      acc.seenBuildTrees.add(state.build.tree)
-      acc.leaderPids.add(state.sentinel.pid)
-      acc.leaderPids.add(state.fakes.pid)
-      acc.ports.add(state.sentinel.port)
-      acc.ports.add(state.fakes.electrumPort)
-      acc.ports.add(state.fakes.mempoolPort)
-      if (state.cdpPort !== undefined) {
-        acc.ports.add(state.cdpPort)
-      }
-      for (const emulator of state.emulators ?? []) {
-        acc.ports.add(emulator.apiPort)
-        if (emulator.bridge !== undefined) {
-          acc.leaderPids.add(emulator.bridge.pid)
-          acc.ports.add(emulator.bridge.port)
-          acc.ports.add(emulator.bridge.controlPort)
-        }
+  const observed = observeRunContainerJournals(paths)
+  for (const err of observed.errors) {
+    if (!acc.journalObservation.errors.includes(err)) {
+      log?.(`captureRunResources container journal error: ${err}`)
+    }
+  }
+  acc.journalObservation = mergeContainerJournalObservations(acc.journalObservation, observed)
+  const stateRes = readRunState(paths)
+  if (stateRes.status === 'ok') {
+    const state = stateRes.value
+    acc.seenBuildTrees.add(state.build.tree)
+    acc.leaderPids.add(state.sentinel.pid)
+    acc.leaderPids.add(state.fakes.pid)
+    acc.ports.add(state.sentinel.port)
+    acc.ports.add(state.fakes.electrumPort)
+    acc.ports.add(state.fakes.mempoolPort)
+    if (state.cdpPort !== undefined) {
+      acc.ports.add(state.cdpPort)
+    }
+    for (const emulator of state.emulators ?? []) {
+      acc.ports.add(emulator.apiPort)
+      if (emulator.bridge !== undefined) {
+        acc.leaderPids.add(emulator.bridge.pid)
+        acc.ports.add(emulator.bridge.port)
+        acc.ports.add(emulator.bridge.controlPort)
       }
     }
-  } catch (error) {
-    log?.(`captureRunResources state error: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  recordContainerJournalObservation(options?.dockerAuditPolicy, acc.journalObservation)
+}
+
+export interface AbortCleanupRunDeps {
+  cleanup?: (paths: RunPaths) => Promise<CleanupSummary>
+  dockerAuditPolicy?: DockerAuditPolicy
+}
+
+export async function cleanupRunForAbort(
+  runId: string,
+  allPids: Set<number>,
+  allPorts: Set<number>,
+  deps: AbortCleanupRunDeps = {},
+): Promise<void> {
+  const paths = runPaths(runId)
+  const abortTracked = createTrackedRunResources()
+  captureRunResourcesInto(runId, abortTracked, undefined, { dockerAuditPolicy: deps.dockerAuditPolicy })
+  const cleanup = deps.cleanup ?? cleanupRunResources
+  const summary = await cleanup(paths).catch(() => null)
+  captureRunResourcesInto(runId, abortTracked, undefined, { dockerAuditPolicy: deps.dockerAuditPolicy })
+  for (const pid of abortTracked.leaderPids) {
+    allPids.add(pid)
+  }
+  for (const port of abortTracked.ports) {
+    allPorts.add(port)
+  }
+  if (summary?.ok === true && deps.dockerAuditPolicy !== undefined) {
+    recordContainerJournalObservation(deps.dockerAuditPolicy, await consumePersistedContainerJournals(paths))
   }
 }
 
@@ -1366,6 +1500,12 @@ export interface PerRunCleanupAudit {
   clean: boolean
   detail: string
   errors: string[]
+  dockerAudit: DockerAuditStatus
+}
+
+export interface PerRunAuditOptions {
+  dockerAuditPolicy?: DockerAuditPolicy
+  listContainers?: (filterPrefix: string, dockerEnvOverride?: Readonly<Record<string, string>>) => ContainerListResult
 }
 
 export function auditPerRunCleanup(
@@ -1374,14 +1514,16 @@ export function auditPerRunCleanup(
   leaderPids: readonly number[],
   ports: readonly number[],
   dockerEnvOverride: Readonly<Record<string, string>> = {},
+  auditOptions?: PerRunAuditOptions,
 ): PerRunCleanupAudit {
   const paths = runPaths(runId)
   const errors: string[] = []
   const scratchExists = existsSync(paths.runDir)
-  const containerAudit = listBccVerifyContainers(`${runId}-`, dockerEnvOverride)
-  if (containerAudit.error !== null) {
-    errors.push(containerAudit.error)
-  }
+  recordContainerJournalObservation(auditOptions?.dockerAuditPolicy, observeRunContainerJournals(paths))
+  const listContainers = auditOptions?.listContainers ?? listBccVerifyContainers
+  const containerAudit = listContainers(`${runId}-`, dockerEnvOverride)
+  const resolvedContainers = resolveContainerAudit(containerAudit, auditOptions?.dockerAuditPolicy)
+  errors.push(...resolvedContainers.errors)
   const survivors = recordedProcesses.filter((proc) => isOurProcess(proc)).map((proc) => proc.pid)
 
   const leaderSet = new Set(leaderPids)
@@ -1416,12 +1558,12 @@ export function auditPerRunCleanup(
 
   const clean =
     !scratchExists &&
-    containerAudit.containers.length === 0 &&
+    resolvedContainers.containers.length === 0 &&
     survivors.length === 0 &&
     ownListeningPorts.length === 0 &&
     errors.length === 0
-  const detail = `cleanup scratch_exists=${String(scratchExists)} survivors=[${survivors.join(',')}] listeners=[${ownListeningPorts.join(',')}] containers=[${containerAudit.containers.join(',')}] errors=[${errors.join('; ')}]`
-  return { clean, detail, errors }
+  const detail = `cleanup scratch_exists=${String(scratchExists)} survivors=[${survivors.join(',')}] listeners=[${ownListeningPorts.join(',')}] containers=[${resolvedContainers.containers.join(',')}] docker_audit=${resolvedContainers.dockerAudit} errors=[${errors.join('; ')}]`
+  return { clean, detail, errors, dockerAudit: resolvedContainers.dockerAudit }
 }
 
 function watchdogTimeoutFor(recipe: string): number {
@@ -1585,6 +1727,7 @@ async function executePlannedRun(
   abortRef: AbortState,
   tracker: ChildTracker,
   mappedSet: ReadonlySet<string>,
+  dockerAuditPolicy: DockerAuditPolicy,
 ): Promise<RunLedgerEntry> {
   const { runId, recipe, variant, phase, lane } = planned
   const logFile = join(options.outDir, `w${planned.index}.log`)
@@ -1638,7 +1781,7 @@ async function executePlannedRun(
     logOutput: MANUAL_CLI_TRANSCRIPT_RECIPES.has(recipe),
   })
   const snapshotRun = (): void => {
-    captureRunResourcesInto(runId, tracked, log)
+    captureRunResourcesInto(runId, tracked, log, { dockerAuditPolicy })
   }
 
   try {
@@ -1848,11 +1991,17 @@ async function executePlannedRun(
             log(`cleanupRunResources errors: ${summary.errors.join('; ')}`)
           }
         }
+        snapshotRun()
+        if (cleanOk) {
+          recordContainerJournalObservation(dockerAuditPolicy, await consumePersistedContainerJournals(paths))
+        }
         const audit = auditPerRunCleanup(
           runId,
           [...tracked.recordedProcesses.values()],
           [...tracked.leaderPids],
           [...tracked.ports],
+          {},
+          { dockerAuditPolicy },
         )
         log(audit.detail)
         cleanupClean = cleanOk && audit.clean
@@ -1942,6 +2091,7 @@ async function runLanePool(
   abortRef: { aborted: boolean },
   tracker: ChildTracker,
   mappedSet: ReadonlySet<string>,
+  dockerAuditPolicy: DockerAuditPolicy,
 ): Promise<RunLedgerEntry[]> {
   const queue = [...items].sort((a, b) => b.priority - a.priority || a.index - b.index)
   const results: RunLedgerEntry[] = []
@@ -1995,6 +2145,7 @@ async function runLanePool(
             abortRef,
             tracker,
             mappedSet,
+            dockerAuditPolicy,
           )
           results.push(entry)
         } catch (error) {
@@ -2037,18 +2188,25 @@ async function runLanePool(
   return results
 }
 
+export interface GlobalAuditOptions {
+  dockerAuditPolicy?: DockerAuditPolicy
+  listContainers?: (filterPrefix: string, dockerEnvOverride?: Readonly<Record<string, string>>) => ContainerListResult
+}
+
 export function auditGlobalLeftovers(
   prefix: string,
   startedRunIds: ReadonlySet<string>,
   allPorts: ReadonlySet<number>,
   allPids: ReadonlySet<number>,
+  auditOptions?: GlobalAuditOptions,
 ): LeftoversAuditResult {
   const auditErrors: string[] = []
   const scratchRemaining: string[] = []
   for (const runId of startedRunIds) {
-    const dir = runPaths(runId).runDir
-    if (existsSync(dir)) {
-      scratchRemaining.push(dir)
+    const paths = runPaths(runId)
+    recordContainerJournalObservation(auditOptions?.dockerAuditPolicy, observeRunContainerJournals(paths))
+    if (existsSync(paths.runDir)) {
+      scratchRemaining.push(paths.runDir)
     }
   }
 
@@ -2091,10 +2249,10 @@ export function auditGlobalLeftovers(
     }
   }
 
-  const containerAudit = listBccVerifyContainers('bcc-verify')
-  if (containerAudit.error !== null) {
-    auditErrors.push(containerAudit.error)
-  }
+  const listContainers = auditOptions?.listContainers ?? listBccVerifyContainers
+  const containerAudit = listContainers('bcc-verify')
+  const resolvedContainers = resolveContainerAudit(containerAudit, auditOptions?.dockerAuditPolicy)
+  auditErrors.push(...resolvedContainers.errors)
 
   const listenersResult = strictListeningPidsByPort()
   const roundListeners: string[] = []
@@ -2120,11 +2278,12 @@ export function auditGlobalLeftovers(
   return {
     scratchRemaining,
     roundProcesses,
-    containers: containerAudit.containers,
+    containers: resolvedContainers.containers,
     roundListeners,
     auditErrors,
     checkedPorts: allPorts.size,
     checkedPids: allPids.size,
+    dockerAudit: resolvedContainers.dockerAudit,
   }
 }
 
@@ -2324,6 +2483,11 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     partialReasons.push('--allow-partial')
   }
   const fullRound = partialReasons.length === 0
+  const dockerAuditPolicy = createDockerAuditPolicy({
+    fullRound,
+    willRunLive: options.skipGates !== true,
+    selectedPlanned,
+  })
 
   if (fullRound && isMacScreenLocked()) {
     throw new RoundUsageError(
@@ -2426,9 +2590,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       }
     }
     await Promise.all(
-      [...startedRunIds].map(async (runId) => {
-        await cleanupRunResources(runPaths(runId)).catch(() => {})
-      }),
+      [...startedRunIds].map(async (runId) => cleanupRunForAbort(runId, allPids, allPorts, { dockerAuditPolicy })),
     )
     await stopCaffeinate()
   }
@@ -2485,7 +2647,9 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       try {
         await terminateActiveResources()
         mkdirSync(options.outDir, { recursive: true })
-        const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
+        const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids, {
+          dockerAuditPolicy,
+        })
         if (liveStage.teardownResult !== null) {
           for (const err of liveStage.teardownResult.auditErrors) {
             if (!leftovers.auditErrors.includes(err)) {
@@ -2516,6 +2680,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           ledgerCount: counts.ledgerCount,
           verifiedCount: counts.verifiedCount,
           failedCount: counts.failedCount,
+          dockerAudit: leftovers.dockerAudit,
           leftovers,
           stamps: {
             startCommit: startRoundStamp.commit,
@@ -2535,7 +2700,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         writeFileSync(join(options.outDir, 'round-summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
         writeFileSync(
           join(options.outDir, 'leftovers.log'),
-          `${finishedAt}\nInterrupted by ${signal}\nScratch remaining: [${leftovers.scratchRemaining.join(', ')}]\nRound processes remaining: [${leftovers.roundProcesses.join(', ')}]\nbcc-verify containers remaining: [${leftovers.containers.join(', ')}]\nRound listeners remaining: [${leftovers.roundListeners.join(', ')}]\nObserver errors: [${leftovers.auditErrors.join('; ')}]\n`,
+          `${finishedAt}\nInterrupted by ${signal}\nScratch remaining: [${leftovers.scratchRemaining.join(', ')}]\nRound processes remaining: [${leftovers.roundProcesses.join(', ')}]\nbcc-verify containers remaining: [${leftovers.containers.join(', ')}]\nDocker audit: ${leftovers.dockerAudit}\nRound listeners remaining: [${leftovers.roundListeners.join(', ')}]\nObserver errors: [${leftovers.auditErrors.join('; ')}]\n`,
         )
       } catch {
         void signal
@@ -2666,7 +2831,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           finishedAt: utcNow(),
         })
       }
-    } else if (!isAborted()) {
+    } else if (!isAborted() && shouldWarmWebBuildCache(selectedPlanned)) {
       await warmWebBuildCache(options.outDir, startCodeBuild, tracker)
     }
 
@@ -2696,6 +2861,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           abortRef,
           tracker,
           mappedSet,
+          dockerAuditPolicy,
         ),
         runLanePool(
           'ledger',
@@ -2710,6 +2876,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           abortRef,
           tracker,
           mappedSet,
+          dockerAuditPolicy,
         ),
         runLanePool(
           'electron',
@@ -2724,6 +2891,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           abortRef,
           tracker,
           mappedSet,
+          dockerAuditPolicy,
         ),
       ])
       const s4aEnd = utcNow()
@@ -2735,7 +2903,9 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       })
 
       if (smokeItems.length > 0 && !isAborted()) {
-        const interim = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
+        const interim = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids, {
+          dockerAuditPolicy,
+        })
         stage4aClean =
           interim.scratchRemaining.length === 0 &&
           interim.roundProcesses.length === 0 &&
@@ -2745,7 +2915,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         stage4aDetail = `${interim.scratchRemaining.length} scratch, ${interim.roundProcesses.length} procs, ${interim.containers.length} containers, ${interim.roundListeners.length} listeners, ${interim.auditErrors.length} errors`
         writeFileSync(
           join(options.outDir, 'stage4a-leftovers.log'),
-          `${utcNow()}\nStage 4a interim: ${stage4aDetail}\nscratch=[${interim.scratchRemaining.join(', ')}]\nprocs=[${interim.roundProcesses.join(', ')}]\ncontainers=[${interim.containers.join(', ')}]\nlisteners=[${interim.roundListeners.join(', ')}]\nerrors=[${interim.auditErrors.join('; ')}]\n`,
+          `${utcNow()}\nStage 4a interim: ${stage4aDetail}\nscratch=[${interim.scratchRemaining.join(', ')}]\nprocs=[${interim.roundProcesses.join(', ')}]\ncontainers=[${interim.containers.join(', ')}]\ndocker_audit=${interim.dockerAudit}\nlisteners=[${interim.roundListeners.join(', ')}]\nerrors=[${interim.auditErrors.join('; ')}]\n`,
         )
 
         const s4bStart = utcNow()
@@ -2763,6 +2933,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           abortRef,
           tracker,
           mappedSet,
+          dockerAuditPolicy,
         )
         phaseTimings.push({
           phase: `4b. Packaged Electron smoke (${smokeItems.length}x isolated sequential)`,
@@ -2797,7 +2968,9 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     const s5Start = utcNow()
     const s5T0 = Date.now()
     const diskLedger = readLedgerFromDisk(join(options.outDir, 'results.jsonl'), mappedSet)
-    const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
+    const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids, {
+      dockerAuditPolicy,
+    })
     if (stage4aClean !== undefined) {
       leftovers.stage4aClean = stage4aClean
       leftovers.stage4aDetail = stage4aDetail
@@ -2899,6 +3072,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       ledgerCount: diskLedger.entries.length,
       verifiedCount: diskLedger.entries.filter((entry) => entry.result === 'Verified').length,
       failedCount: diskLedger.entries.filter((entry) => entry.result === 'Failed').length,
+      dockerAudit: leftovers.dockerAudit,
       leftovers,
       stamps,
       parityFailures: parity.failures,
@@ -2915,6 +3089,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         `Scratch remaining: [${leftovers.scratchRemaining.join(', ')}]`,
         `Round processes remaining: [${leftovers.roundProcesses.join(', ')}]`,
         `bcc-verify containers remaining: [${leftovers.containers.join(', ')}]`,
+        `Docker audit: ${leftovers.dockerAudit}`,
         `Round listeners remaining: [${leftovers.roundListeners.join(', ')}]`,
         `Observer errors: [${leftovers.auditErrors.join('; ')}]`,
         `Checked ports: ${leftovers.checkedPorts}; checked PIDs: ${leftovers.checkedPids}`,
@@ -2935,7 +3110,9 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     }
     await terminateActiveResources()
     mkdirSync(options.outDir, { recursive: true })
-    const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
+    const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids, {
+      dockerAuditPolicy,
+    })
     if (liveStage.teardownResult !== null) {
       for (const err of liveStage.teardownResult.auditErrors) {
         if (!leftovers.auditErrors.includes(err)) {
@@ -2967,6 +3144,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       ledgerCount: counts.ledgerCount,
       verifiedCount: counts.verifiedCount,
       failedCount: counts.failedCount,
+      dockerAudit: leftovers.dockerAudit,
       leftovers,
       stamps: {
         startCommit: startRoundStamp.commit,

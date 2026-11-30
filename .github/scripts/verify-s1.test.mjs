@@ -3,17 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { onTestFinished, test } from 'vitest'
-import {
-  ALLOWED_DOCKER_ABSENCE_ERRORS,
-  checkBundle,
-  evaluateSessionProbe,
-  judgeS1,
-  readAsarFile,
-} from './verify-s1.mjs'
+import { checkBundle, evaluateSessionProbe, judgeS1, readAsarFile } from './verify-s1.mjs'
 
 const COMMIT = '9c4f5515'.padEnd(40, 'a')
 const PREFIX = 's1-123456-1'
-const DOCKER_ENOENT = [...ALLOWED_DOCKER_ABSENCE_ERRORS][0] ?? ''
+const DOCKER_ENOENT = 'docker ps failed (status=null): spawnSync docker ENOENT'
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('test')])
 
 /**
@@ -138,19 +132,19 @@ function createPassingFixture(options = {}) {
 
   const dockerAbsent = options.dockerAbsent !== false
   const runsSpec = [
-    { idx: 35, variant: 'regression', phase: 'regression' },
+    { idx: 33, variant: 'regression', phase: 'regression' },
     { idx: 77, variant: 'shutdown-2', phase: 'shutdown' },
     { idx: 80, variant: 'shutdown-3', phase: 'shutdown' },
   ]
+
+  const dockerAudit = dockerAbsent ? 'not-applicable-no-docker' : 'checked'
 
   /** @type {Record<string, unknown>[]} */
   const ledgerRows = []
   for (const spec of runsSpec) {
     const runId = `${PREFIX}-w${spec.idx}`
     const logFile = join(roundDir, `w${spec.idx}.log`)
-    const auditDetail = dockerAbsent
-      ? `cleanup scratch_exists=false survivors=[] listeners=[] containers=[] errors=[${DOCKER_ENOENT}]`
-      : 'cleanup scratch_exists=false survivors=[] listeners=[] containers=[] errors=[]'
+    const auditDetail = `cleanup scratch_exists=false survivors=[] listeners=[] containers=[] docker_audit=${dockerAudit} errors=[]`
     const logLines = [
       `2026-11-29T16:01:00.000Z START ${runId} recipe=desktop-shell variant=${spec.variant} lane=electron`,
       '2026-11-29T16:01:30.000Z desktop-shell PASS',
@@ -260,12 +254,12 @@ function createPassingFixture(options = {}) {
       variant: spec.variant,
       phase: spec.phase,
       lane: 'electron',
-      result: dockerAbsent ? 'Failed' : 'Verified',
-      reason: dockerAbsent ? `cleanup failed: ${auditDetail}` : '',
+      result: 'Verified',
+      reason: '',
       durationMs: 31_500,
       doctorPassed: true,
       evidenceExists: true,
-      cleanupClean: !dockerAbsent,
+      cleanupClean: true,
       logFileExists: true,
       buildTreeMatch: true,
       logFile,
@@ -281,20 +275,22 @@ function createPassingFixture(options = {}) {
       outDir: roundDir,
       ok: false,
       fullRound: false,
-      verdict: dockerAbsent ? 'FAIL' : 'PARTIAL',
+      verdict: 'PARTIAL',
       partialReasons: ['--only desktop-shell', '--skip-gates'],
       wallTimeMs: 125_400,
       ledgerCount: 3,
-      verifiedCount: dockerAbsent ? 0 : 3,
-      failedCount: dockerAbsent ? 3 : 0,
+      verifiedCount: 3,
+      failedCount: 0,
+      dockerAudit,
       leftovers: {
         scratchRemaining: [],
         roundProcesses: [],
         containers: [],
         roundListeners: [],
-        auditErrors: dockerAbsent ? [DOCKER_ENOENT] : [],
+        auditErrors: [],
         checkedPorts: 12,
         checkedPids: 6,
+        dockerAudit,
       },
       stamps: {
         startCommit: COMMIT,
@@ -309,6 +305,7 @@ function createPassingFixture(options = {}) {
         prodDiffError: null,
         runBuildTreeMismatches: [],
       },
+      parityFailures: [],
     }),
   )
   writeFileSync(
@@ -318,8 +315,9 @@ function createPassingFixture(options = {}) {
       'Scratch remaining: []',
       'Round processes remaining: []',
       'bcc-verify containers remaining: []',
+      `Docker audit: ${dockerAudit}`,
       'Round listeners remaining: []',
-      `Observer errors: [${dockerAbsent ? DOCKER_ENOENT : ''}]`,
+      'Observer errors: []',
     ].join('\n') + '\n',
   )
 
@@ -363,7 +361,7 @@ test('passes when Docker is present and all three rows are Verified', () => {
 
 test('fails automatically on 2 -> 0 -> 2 and still reports the triple and window owners', () => {
   const f = createPassingFixture()
-  const tracePath = join(f.evidenceRoot, `${PREFIX}-w35`, 'desktop-shell', 'attempt-1', 'trace.md')
+  const tracePath = join(f.evidenceRoot, `${PREFIX}-w33`, 'desktop-shell', 'attempt-1', 'trace.md')
   const updated = readFileSync(tracePath, 'utf8')
     .replace('windowsBefore=1, windowsAfter=0', 'windowsBefore=2, windowsAfter=0')
     .replace('windowsAfterSecond=1', 'windowsAfterSecond=2')
@@ -430,22 +428,176 @@ test('fails when cleanup CLI command failed even if audit only shows Docker abse
   )
 })
 
-test('fails when per-run cleanup has a surviving listener alongside Docker absence', () => {
-  const f = createPassingFixture()
-  const logPath = join(f.roundDir, 'w35.log')
-  const badAudit = `cleanup scratch_exists=false survivors=[] listeners=[41001] containers=[] errors=[${DOCKER_ENOENT}]`
+test('fails when a row is Failed even if its only error is Docker ENOENT', () => {
+  const f = createPassingFixture({ dockerAbsent: true })
+  const logPath = join(f.roundDir, 'w33.log')
+  const failedAudit = `cleanup scratch_exists=false survivors=[] listeners=[] containers=[] docker_audit=checked errors=[${DOCKER_ENOENT}]`
   writeFileSync(
     logPath,
     readFileSync(logPath, 'utf8').replace(
-      `cleanup scratch_exists=false survivors=[] listeners=[] containers=[] errors=[${DOCKER_ENOENT}]`,
-      badAudit,
+      'cleanup scratch_exists=false survivors=[] listeners=[] containers=[] docker_audit=not-applicable-no-docker errors=[]',
+      failedAudit,
     ),
   )
   const resultsPath = join(f.roundDir, 'results.jsonl')
   writeFileSync(
     resultsPath,
-    readFileSync(resultsPath, 'utf8').replace(
-      `cleanup scratch_exists=false survivors=[] listeners=[] containers=[] errors=[${DOCKER_ENOENT}]`,
+    readFileSync(resultsPath, 'utf8')
+      .replace('"result":"Verified"', '"result":"Failed"')
+      .replace('"cleanupClean":true', '"cleanupClean":false')
+      .replace('"reason":""', `"reason":${JSON.stringify(`cleanup failed: ${failedAudit}`)}`),
+  )
+  const summaryPath = join(f.roundDir, 'round-summary.json')
+  writeFileSync(
+    summaryPath,
+    readFileSync(summaryPath, 'utf8').replace('"auditErrors":[]', `"auditErrors":[${JSON.stringify(DOCKER_ENOENT)}]`),
+  )
+
+  const { report } = f.runJudge()
+  assert.equal(report.ok, false)
+  assert.equal(
+    report.failures.some((msg) => msg.includes('expected Verified row result, got Failed')),
+    true,
+  )
+  assert.equal(
+    report.failures.some((msg) => msg.includes('per-run audit has errors')),
+    true,
+  )
+  assert.equal(
+    report.failures.some((msg) => msg.includes('host-wide leftovers audit errors')),
+    true,
+  )
+})
+
+test('fails when round-summary.json is missing dockerAudit', () => {
+  const f = createPassingFixture({ dockerAbsent: false })
+  const summaryPath = join(f.roundDir, 'round-summary.json')
+  writeFileSync(summaryPath, readFileSync(summaryPath, 'utf8').replace('"dockerAudit":"checked",', ''))
+  const { report } = f.runJudge()
+  assert.equal(report.ok, false)
+  assert.equal(
+    report.failures.some((msg) => msg.includes('missing or invalid dockerAudit')),
+    true,
+  )
+})
+
+test('fails when all three rows are Verified but round-summary.json reports failed parity', () => {
+  const f = createPassingFixture({ dockerAbsent: true })
+  const summaryPath = join(f.roundDir, 'round-summary.json')
+  writeFileSync(
+    summaryPath,
+    readFileSync(summaryPath, 'utf8')
+      .replace('"verdict":"PARTIAL"', '"verdict":"FAIL"')
+      .replace('"parityFailures":[]', '"parityFailures":["run set mismatch"]'),
+  )
+  const { report } = f.runJudge()
+  assert.equal(report.ok, false)
+  assert.equal(
+    report.failures.some((msg) => msg.includes('verdict is FAIL, expected PARTIAL')),
+    true,
+  )
+  assert.equal(
+    report.failures.some((msg) => msg.includes('parityFailures must be empty')),
+    true,
+  )
+})
+
+test('fails when docker_audit regresses from checked to not-applicable-no-docker across workers or final audit', () => {
+  const f = createPassingFixture({ dockerAbsent: true })
+  const w33Log = join(f.roundDir, 'w33.log')
+  writeFileSync(
+    w33Log,
+    readFileSync(w33Log, 'utf8').replace('docker_audit=not-applicable-no-docker', 'docker_audit=checked'),
+  )
+  const { report } = f.runJudge()
+  assert.equal(report.ok, false)
+  assert.equal(
+    report.failures.some((msg) => msg.includes('docker_audit regressed from checked to not-applicable-no-docker')),
+    true,
+  )
+
+  const fFinal = createPassingFixture({ dockerAbsent: false })
+  const summaryPath = join(fFinal.roundDir, 'round-summary.json')
+  writeFileSync(
+    summaryPath,
+    readFileSync(summaryPath, 'utf8').replaceAll('"dockerAudit":"checked"', '"dockerAudit":"not-applicable-no-docker"'),
+  )
+  const leftoversLogPath = join(fFinal.roundDir, 'leftovers.log')
+  writeFileSync(
+    leftoversLogPath,
+    readFileSync(leftoversLogPath, 'utf8').replace('Docker audit: checked', 'Docker audit: not-applicable-no-docker'),
+  )
+  const finalRegression = fFinal.runJudge().report
+  assert.equal(finalRegression.ok, false)
+  assert.equal(
+    finalRegression.failures.some((msg) =>
+      msg.includes('docker_audit regressed from checked to not-applicable-no-docker at round-summary.json'),
+    ),
+    true,
+  )
+})
+
+test('fails when leftovers.log Docker audit line disagrees with round-summary.json or is duplicated', () => {
+  const f = createPassingFixture({ dockerAbsent: true })
+  const leftoversLogPath = join(f.roundDir, 'leftovers.log')
+  const original = readFileSync(leftoversLogPath, 'utf8')
+  writeFileSync(leftoversLogPath, original.replace('Docker audit: not-applicable-no-docker', 'Docker audit: checked'))
+  const mismatch = f.runJudge().report
+  assert.equal(mismatch.ok, false)
+  assert.equal(
+    mismatch.failures.some((msg) =>
+      msg.includes('disagrees with round-summary.json dockerAudit=not-applicable-no-docker'),
+    ),
+    true,
+  )
+
+  writeFileSync(leftoversLogPath, `${original}Docker audit: not-applicable-no-docker\n`)
+  const duplicate = f.runJudge().report
+  assert.equal(duplicate.ok, false)
+  assert.equal(
+    duplicate.failures.some((msg) => msg.includes('expected exactly one "Docker audit:" line, found 2')),
+    true,
+  )
+
+  writeFileSync(leftoversLogPath, `${original}Docker audit:checked\n`)
+  const malformedDuplicate = f.runJudge().report
+  assert.equal(malformedDuplicate.ok, false)
+  assert.equal(
+    malformedDuplicate.failures.some((msg) => msg.includes('expected exactly one "Docker audit:" line, found 2')),
+    true,
+  )
+})
+
+test('fails when leftovers.log reports observer errors even if round-summary.json claims none', () => {
+  const f = createPassingFixture({ dockerAbsent: true })
+  const leftoversLogPath = join(f.roundDir, 'leftovers.log')
+  const original = readFileSync(leftoversLogPath, 'utf8')
+  writeFileSync(leftoversLogPath, original.replace('Observer errors: []', 'Observer errors: [lsof failed]'))
+  const { report } = f.runJudge()
+  assert.equal(report.ok, false)
+  assert.equal(
+    report.failures.some((msg) => msg.includes('expected exactly one "Observer errors: []" line')),
+    true,
+  )
+
+  writeFileSync(leftoversLogPath, `${original}Observer errors:[lsof failed]\n`)
+  const malformedDuplicate = f.runJudge().report
+  assert.equal(malformedDuplicate.ok, false)
+  assert.equal(
+    malformedDuplicate.failures.some((msg) => msg.includes('expected exactly one "Observer errors: []" line')),
+    true,
+  )
+})
+
+test('fails when per-run cleanup has a surviving listener', () => {
+  const f = createPassingFixture()
+  const logPath = join(f.roundDir, 'w33.log')
+  const badAudit =
+    'cleanup scratch_exists=false survivors=[] listeners=[41001] containers=[] docker_audit=not-applicable-no-docker errors=[]'
+  writeFileSync(
+    logPath,
+    readFileSync(logPath, 'utf8').replace(
+      'cleanup scratch_exists=false survivors=[] listeners=[] containers=[] docker_audit=not-applicable-no-docker errors=[]',
       badAudit,
     ),
   )
@@ -453,10 +605,6 @@ test('fails when per-run cleanup has a surviving listener alongside Docker absen
   assert.equal(report.ok, false)
   assert.equal(
     report.failures.some((msg) => msg.includes('surviving listeners: [41001]')),
-    true,
-  )
-  assert.equal(
-    report.failures.some((msg) => msg.includes('not a pure Docker-absence audit')),
     true,
   )
 })

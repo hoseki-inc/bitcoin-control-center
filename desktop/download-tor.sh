@@ -4,10 +4,48 @@ set -euo pipefail
 # Downloads Tor Expert Bundle binaries for macOS (aarch64) and Windows (x86_64)
 # and places them in the expected directories for electron-builder.
 #
-# Usage: ./download-tor.sh [VERSION]
+# Usage: ./download-tor.sh [--mac] [--win] [VERSION]
 #   VERSION defaults to the pinned release below if not specified.
 
-VERSION="${1:-15.0.18}"
+VERSION="15.0.18"
+VERSION_SET=false
+DOWNLOAD_MAC=true
+DOWNLOAD_WIN=true
+TARGET_SET=false
+for arg in "$@"; do
+  case "$arg" in
+    --mac)
+      if [[ "$TARGET_SET" == false ]]; then
+        DOWNLOAD_MAC=false
+        DOWNLOAD_WIN=false
+        TARGET_SET=true
+      fi
+      DOWNLOAD_MAC=true
+      ;;
+    --win)
+      if [[ "$TARGET_SET" == false ]]; then
+        DOWNLOAD_MAC=false
+        DOWNLOAD_WIN=false
+        TARGET_SET=true
+      fi
+      DOWNLOAD_WIN=true
+      ;;
+    -*)
+      echo "Unknown option: ${arg}" >&2
+      echo "Usage: ./download-tor.sh [--mac] [--win] [VERSION]" >&2
+      exit 1
+      ;;
+    *)
+      if [[ "$VERSION_SET" == true ]]; then
+        echo "Unexpected extra version argument: ${arg}" >&2
+        echo "Usage: ./download-tor.sh [--mac] [--win] [VERSION]" >&2
+        exit 1
+      fi
+      VERSION="$arg"
+      VERSION_SET=true
+      ;;
+  esac
+done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TOR_DIR="${SCRIPT_DIR}/tor"
 # Use the Tor Project's permanent archive. dist.torproject.org only retains the
@@ -62,71 +100,69 @@ echo "Downloading Tor Expert Bundle v${VERSION}..."
 echo "Temp directory: ${TEMP_DIR}"
 echo ""
 
-# --- macOS (aarch64) ---
+if [[ "$DOWNLOAD_MAC" == true ]]; then
+  MAC_ARCHIVE="tor-expert-bundle-macos-aarch64-${VERSION}.tar.gz"
+  MAC_URL="${DIST_BASE}/${MAC_ARCHIVE}"
+  MAC_DEST="${TOR_DIR}/mac"
 
-MAC_ARCHIVE="tor-expert-bundle-macos-aarch64-${VERSION}.tar.gz"
-MAC_URL="${DIST_BASE}/${MAC_ARCHIVE}"
-MAC_DEST="${TOR_DIR}/mac"
+  echo "==> Downloading macOS bundle: ${MAC_ARCHIVE}"
+  curl -fSL --progress-bar -o "${TEMP_DIR}/${MAC_ARCHIVE}" "${MAC_URL}"
+  echo "==> Verifying macOS bundle..."
+  verify_sha256 "${TEMP_DIR}/${MAC_ARCHIVE}" "$MAC_SHA256"
 
-echo "==> Downloading macOS bundle: ${MAC_ARCHIVE}"
-curl -fSL --progress-bar -o "${TEMP_DIR}/${MAC_ARCHIVE}" "${MAC_URL}"
-echo "==> Verifying macOS bundle..."
-verify_sha256 "${TEMP_DIR}/${MAC_ARCHIVE}" "$MAC_SHA256"
+  echo "==> Extracting macOS bundle..."
+  mkdir -p "${TEMP_DIR}/mac"
+  tar xzf "${TEMP_DIR}/${MAC_ARCHIVE}" -C "${TEMP_DIR}/mac"
 
-echo "==> Extracting macOS bundle..."
-mkdir -p "${TEMP_DIR}/mac"
-tar xzf "${TEMP_DIR}/${MAC_ARCHIVE}" -C "${TEMP_DIR}/mac"
+  echo "==> Installing macOS Tor binary and libraries..."
+  mkdir -p "${MAC_DEST}"
+  rm -rf "${MAC_DEST:?}"/*
 
-echo "==> Installing macOS Tor binary and libraries..."
-mkdir -p "${MAC_DEST}"
-rm -rf "${MAC_DEST:?}"/*
+  cp "${TEMP_DIR}/mac/tor/tor" "${MAC_DEST}/tor"
+  if ls "${TEMP_DIR}/mac/tor/"*.dylib 1>/dev/null 2>&1; then
+    cp "${TEMP_DIR}/mac/tor/"*.dylib "${MAC_DEST}/"
+  fi
 
-# The expert bundle extracts to tor/tor (binary) and tor/*.dylib (shared libs)
-cp "${TEMP_DIR}/mac/tor/tor" "${MAC_DEST}/tor"
-# Copy any dylibs that Tor depends on
-if ls "${TEMP_DIR}/mac/tor/"*.dylib 1>/dev/null 2>&1; then
-  cp "${TEMP_DIR}/mac/tor/"*.dylib "${MAC_DEST}/"
+  chmod +x "${MAC_DEST}/tor"
+  echo "   Installed to ${MAC_DEST}/"
 fi
 
-chmod +x "${MAC_DEST}/tor"
-echo "   Installed to ${MAC_DEST}/"
+if [[ "$DOWNLOAD_WIN" == true ]]; then
+  WIN_ARCHIVE="tor-expert-bundle-windows-x86_64-${VERSION}.tar.gz"
+  WIN_URL="${DIST_BASE}/${WIN_ARCHIVE}"
+  WIN_DEST="${TOR_DIR}/win"
 
-# --- Windows (x86_64) ---
+  echo ""
+  echo "==> Downloading Windows bundle: ${WIN_ARCHIVE}"
+  curl -fSL --progress-bar -o "${TEMP_DIR}/${WIN_ARCHIVE}" "${WIN_URL}"
+  echo "==> Verifying Windows bundle..."
+  verify_sha256 "${TEMP_DIR}/${WIN_ARCHIVE}" "$WIN_SHA256"
 
-WIN_ARCHIVE="tor-expert-bundle-windows-x86_64-${VERSION}.tar.gz"
-WIN_URL="${DIST_BASE}/${WIN_ARCHIVE}"
-WIN_DEST="${TOR_DIR}/win"
+  echo "==> Extracting Windows bundle..."
+  mkdir -p "${TEMP_DIR}/win"
+  tar xzf "${TEMP_DIR}/${WIN_ARCHIVE}" -C "${TEMP_DIR}/win"
 
-echo ""
-echo "==> Downloading Windows bundle: ${WIN_ARCHIVE}"
-curl -fSL --progress-bar -o "${TEMP_DIR}/${WIN_ARCHIVE}" "${WIN_URL}"
-echo "==> Verifying Windows bundle..."
-verify_sha256 "${TEMP_DIR}/${WIN_ARCHIVE}" "$WIN_SHA256"
+  echo "==> Installing Windows Tor binary and libraries..."
+  mkdir -p "${WIN_DEST}"
+  rm -rf "${WIN_DEST:?}"/*
 
-echo "==> Extracting Windows bundle..."
-mkdir -p "${TEMP_DIR}/win"
-tar xzf "${TEMP_DIR}/${WIN_ARCHIVE}" -C "${TEMP_DIR}/win"
+  cp "${TEMP_DIR}/win/tor/tor.exe" "${WIN_DEST}/tor.exe"
+  if ls "${TEMP_DIR}/win/tor/"*.dll 1>/dev/null 2>&1; then
+    cp "${TEMP_DIR}/win/tor/"*.dll "${WIN_DEST}/"
+  fi
 
-echo "==> Installing Windows Tor binary and libraries..."
-mkdir -p "${WIN_DEST}"
-rm -rf "${WIN_DEST:?}"/*
-
-# The expert bundle extracts to tor/tor.exe (binary) and tor/*.dll (shared libs)
-cp "${TEMP_DIR}/win/tor/tor.exe" "${WIN_DEST}/tor.exe"
-# Copy any DLLs that Tor depends on
-if ls "${TEMP_DIR}/win/tor/"*.dll 1>/dev/null 2>&1; then
-  cp "${TEMP_DIR}/win/tor/"*.dll "${WIN_DEST}/"
+  echo "   Installed to ${WIN_DEST}/"
 fi
-
-echo "   Installed to ${WIN_DEST}/"
-
-# --- Summary ---
 
 echo ""
 echo "Done! Tor v${VERSION} binaries installed:"
-echo ""
-echo "  macOS:   ${MAC_DEST}/"
-ls -lh "${MAC_DEST}/"
-echo ""
-echo "  Windows: ${WIN_DEST}/"
-ls -lh "${WIN_DEST}/"
+if [[ "$DOWNLOAD_MAC" == true ]]; then
+  echo ""
+  echo "  macOS:   ${MAC_DEST}/"
+  ls -lh "${MAC_DEST}/"
+fi
+if [[ "$DOWNLOAD_WIN" == true ]]; then
+  echo ""
+  echo "  Windows: ${WIN_DEST}/"
+  ls -lh "${WIN_DEST}/"
+fi

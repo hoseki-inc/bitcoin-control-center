@@ -19,7 +19,7 @@ const STANDARD_RECIPE_MAP = new Map<string, RecipeDriverFn>(Object.entries(STAND
 
 export const LEDGER_MAPPED_RECIPES = new Set(['add-ledger', 'hardware-test-page'])
 
-const DESKTOP_WEB_RECIPES = new Set([
+export const DESKTOP_WEB_RECIPES: ReadonlySet<string> = new Set([
   'settings-electrum',
   'settings-statement-source',
   'notices-dismiss',

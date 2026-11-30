@@ -5,14 +5,20 @@ import { join } from 'node:path'
 import { describe, it } from 'vitest'
 import {
   type GateOutcome,
+  KEEP_TOGETHER_RECIPES,
   MANUAL_CLI_TRANSCRIPT_RECIPES,
   REQUIRED_GATES,
   type RoundParityInput,
   type RunLedgerEntry,
+  SHARD_PARTITION_TARGETS,
   type UnitPassOutcome,
   buildRoundPlan,
+  countShardUnits,
   evaluateRoundParity,
+  isDesktopWebRun,
   loadMappedRecipeIds,
+  runsForShardTarget,
+  selectLaneShard,
   verifyManualCliTranscript,
 } from './round-parity'
 
@@ -165,6 +171,7 @@ function createPassingFixture(mappedRecipes: readonly string[]): PassingFixture 
         auditErrors: [],
         checkedPorts: 250,
         checkedPids: 160,
+        dockerAudit: 'checked',
         stage4aClean: true,
         stage4aDetail: '0 scratch, 0 procs, 0 containers, 0 listeners, 0 errors',
       },
@@ -517,5 +524,97 @@ describe('round-parity', () => {
       assert.equal(failedReport.verdict, 'FAIL')
       assert.match(failedReport.markdown, /# FAILED PARTIAL VERIFICATION RUN — NOT A FULL ROUND/)
     })
+  })
+
+  it('partitions every target across 1..atomicUnitCount with keep-together invariants and fail-closed validation', () => {
+    const mapped = loadMappedRecipeIds()
+    const planned = buildRoundPlan('shard-check', mapped)
+
+    const webAll = runsForShardTarget(planned, 'web')
+    const webPlain = runsForShardTarget(planned, 'web-plain')
+    const webDesktop = runsForShardTarget(planned, 'web-desktop')
+    assert.equal(webPlain.length, 47)
+    assert.equal(webDesktop.length, 8)
+    assert.equal(webPlain.length + webDesktop.length, webAll.length)
+    assert.equal(
+      webDesktop.every((item) => isDesktopWebRun(item)),
+      true,
+    )
+    assert.equal(
+      webPlain.every((item) => !isDesktopWebRun(item)),
+      true,
+    )
+
+    for (const target of SHARD_PARTITION_TARGETS) {
+      const expectedRuns = runsForShardTarget(planned, target)
+      const expectedTuples = expectedRuns
+        .map((item) => `${item.runId}|${item.recipe}|${item.variant}|${item.phase}`)
+        .sort((a, b) => a.localeCompare(b))
+      const unitCount = countShardUnits(planned, target)
+      assert.equal(unitCount > 0, true)
+
+      for (let total = 1; total <= unitCount; total += 1) {
+        const seenTuples = new Set<string>()
+        const recipeShards = new Map<string, Set<number>>()
+
+        for (let shardIndex = 1; shardIndex <= total; shardIndex += 1) {
+          const shard = selectLaneShard(planned, target, shardIndex, total)
+          const repeat = selectLaneShard(planned, target, shardIndex, total)
+          assert.deepEqual(repeat, shard)
+          assert.equal(shard.length > 0, true)
+
+          for (let i = 0; i < shard.length; i += 1) {
+            const item = shard[i]
+            assert.ok(item !== undefined)
+            assert.equal(item.runId, `shard-check-w${item.index}`)
+            if (i > 0) {
+              const prev = shard[i - 1]
+              assert.ok(prev !== undefined)
+              assert.equal(prev.index < item.index, true)
+            }
+            const tuple = `${item.runId}|${item.recipe}|${item.variant}|${item.phase}`
+            assert.equal(seenTuples.has(tuple), false, `Duplicate ${tuple} in ${target} ${shardIndex}/${total}`)
+            seenTuples.add(tuple)
+
+            if (KEEP_TOGETHER_RECIPES.has(item.recipe)) {
+              const shards = recipeShards.get(item.recipe) ?? new Set<number>()
+              shards.add(shardIndex)
+              recipeShards.set(item.recipe, shards)
+            }
+          }
+        }
+
+        assert.deepEqual(
+          [...seenTuples].sort((a, b) => a.localeCompare(b)),
+          expectedTuples,
+        )
+        for (const [recipe, shards] of recipeShards.entries()) {
+          assert.equal(shards.size, 1, `Keep-together recipe ${recipe} split across ${target} (${total} shards)`)
+        }
+      }
+
+      assert.throws(() => selectLaneShard(planned, target, 1, unitCount + 1))
+    }
+
+    const electronShards = [1, 2, 3, 4].map((index) =>
+      selectLaneShard(planned, 'electron', index, 4).map((item) => item.recipe),
+    )
+    assert.deepEqual(electronShards, [
+      ['notices-release', 'notices-release', 'notices-release'],
+      ['packaged-smoke', 'packaged-smoke', 'packaged-smoke'],
+      ['desktop-shell', 'settings-electrum-tor', 'desktop-shell', 'desktop-shell'],
+      ['onboarding-server-tor', 'statement-pdf-download'],
+    ])
+
+    assert.throws(() => selectLaneShard(planned, 'web', 0, 4))
+    assert.throws(() => selectLaneShard(planned, 'web', 5, 4))
+    assert.throws(() => selectLaneShard(planned, 'web', 1, 0))
+    assert.throws(() => selectLaneShard(planned, 'web', 1, -1))
+    assert.throws(() => selectLaneShard(planned, 'web', 1, 1.5))
+    assert.throws(() => selectLaneShard(planned, 'web', 1.5, 4))
+    assert.throws(() => selectLaneShard(planned, 'web', Number.NaN, 4))
+    assert.throws(() => selectLaneShard(planned, 'web', 1, Number.NaN))
+    assert.throws(() => selectLaneShard(planned, 'web', 1, Number.MAX_SAFE_INTEGER + 1))
+    assert.throws(() => selectLaneShard(planned, 'unknown', 1, 1))
   })
 })

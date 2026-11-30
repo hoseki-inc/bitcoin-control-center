@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, hostname, tmpdir } from 'node:os'
@@ -23,6 +24,7 @@ import {
   type CreateContainerSpec,
   type DockerCommandRunner,
   type DockerDaemon,
+  EVIDENCE_ROOT,
   type EmulatorState,
   EmulatorStateSchema,
   LEDGER_MODELS,
@@ -36,11 +38,14 @@ import {
   buildStamp,
   captureDockerDaemon,
   cleanupRunResources,
+  clearPersistedContainerJournals,
+  containerJournalObservationPath,
   createTrackedContainer,
   forgetContainer,
   forgetLedgerBridges,
   groupState,
   inspectContainer,
+  inspectContainerJournals,
   invalidMessage,
   isLoopbackUrlForPort,
   isPathInside,
@@ -56,6 +61,7 @@ import {
   readContainers,
   readContainersFile,
   readIntentsFile,
+  readPersistedContainerJournals,
   readProcesses,
   readRunState,
   recordContainer,
@@ -1132,6 +1138,167 @@ describe('container tracking and cleanup', () => {
       // It still stops what run.json names and removes what containers.json names.
       assert.deepEqual(stopped, [1001, 1003])
       assert.deepEqual(readContainers(paths), [])
+    })
+  })
+
+  it('distinguishes a dangling journal symlink from a genuinely absent optional journal', async () => {
+    await withRun('verify-dangling-journal-', 'dangling-journal-run', async (paths, root) => {
+      assert.deepEqual(readContainersFile(paths), { status: 'missing' })
+      assert.deepEqual(inspectContainerJournals(paths), { hadContainerActivity: false, errors: [] })
+
+      symlinkSync(join(paths.runDir, 'missing-target.json'), paths.containersFile)
+      const dangling = readContainersFile(paths)
+      assert.equal(dangling.status, 'invalid')
+      const inspected = inspectContainerJournals(paths)
+      assert.equal(inspected.hadContainerActivity, false)
+      assert.equal(
+        inspected.errors.some((err) => err.includes('containers.json does not parse')),
+        true,
+      )
+
+      const summary = await cleanupRunResources(paths, noopCleanup(root))
+      assert.equal(summary.ok, false)
+      assert.equal(summary.removedRunDir, false)
+      assert.equal(existsSync(paths.runDir), true)
+    })
+  })
+
+  it('preserves container activity across repeat cleanup even after containers.json is drained', async () => {
+    await withRun('verify-repeat-journal-', 'repeat-journal-run', async (paths, root) => {
+      await recordContainer(paths, container('emulator:ledger', CID_LEDGER))
+      await recordContainer(paths, container('emulator:coldcard', CID_COLDCARD))
+
+      const first = await cleanupRunResources(paths, {
+        ...noopCleanup(root),
+        removeContainer: (containerId) =>
+          containerId === CID_LEDGER
+            ? { containerId, removed: true, detail: `removed ${containerId}` }
+            : { containerId, removed: false, detail: `failed ${containerId}` },
+      })
+      assert.equal(first.ok, false)
+      assert.equal(readPersistedContainerJournals(paths).hadContainerActivity, true)
+
+      const second = await cleanupRunResources(paths, {
+        ...noopCleanup(root),
+        removeContainer: (containerId) => ({ containerId, removed: true, detail: `removed ${containerId}` }),
+      })
+      assert.equal(second.ok, true)
+      assert.equal(second.removedRunDir, true)
+      assert.equal(readPersistedContainerJournals(paths).hadContainerActivity, true)
+    })
+  })
+
+  it('scopes persisted container journal observations to lockDir without writing to EVIDENCE_ROOT', async () => {
+    const sharedRunId = `isolated-obs-${Math.random().toString(36).slice(2, 8)}`
+    const evidenceDir = join(EVIDENCE_ROOT, sharedRunId)
+    assert.equal(existsSync(evidenceDir), false)
+    await withRun('verify-obs-a-', sharedRunId, async (pathsA, rootA) => {
+      await withRun('verify-obs-b-', sharedRunId, async (pathsB, rootB) => {
+        await recordContainer(pathsA, container('emulator:ledger', CID_LEDGER))
+
+        const summaryA = await cleanupRunResources(pathsA, {
+          stopProcess: async () => ({ state: 'stopped' }),
+          removeContainer: (containerId) => ({ containerId, removed: true, detail: `removed ${containerId}` }),
+          log: () => {},
+        })
+        assert.equal(summaryA.ok, true)
+        assert.equal(summaryA.removedRunDir, true)
+
+        const summaryB = await cleanupRunResources(pathsB, {
+          stopProcess: async () => ({ state: 'stopped' }),
+          removeContainer: (containerId) => ({ containerId, removed: true, detail: `removed ${containerId}` }),
+          log: () => {},
+        })
+        assert.equal(summaryB.ok, true)
+        assert.equal(summaryB.removedRunDir, true)
+
+        assert.equal(existsSync(evidenceDir), false)
+        assert.equal(isPathInside(containerJournalObservationPath(pathsA), rootA), true)
+        assert.equal(isPathInside(containerJournalObservationPath(pathsB), rootB), true)
+        assert.equal(readPersistedContainerJournals(pathsA).hadContainerActivity, true)
+        assert.equal(readPersistedContainerJournals(pathsB).hadContainerActivity, false)
+        assert.equal(existsSync(containerJournalObservationPath(pathsB)), false)
+
+        clearPersistedContainerJournals(pathsA)
+        assert.equal(existsSync(containerJournalObservationPath(pathsA)), false)
+      })
+    })
+    assert.equal(existsSync(evidenceDir), false)
+  })
+
+  it('preserves source journals on a failed observation write so retry still records activity after all containers are removed', async () => {
+    await withRun('verify-obs-write-fail-', 'obs-write-fail-run', async (paths, root) => {
+      await recordContainer(paths, container('emulator:ledger', CID_LEDGER))
+      const removedContainers = new Set<string>()
+      const removeOnce = (containerId: string): ContainerRemoveResult => {
+        const alreadyRemoved = removedContainers.has(containerId)
+        removedContainers.add(containerId)
+        return {
+          containerId,
+          removed: true,
+          detail: alreadyRemoved ? `container ${containerId} already absent` : `removed ${containerId}`,
+        }
+      }
+
+      let failWrite = true
+      const first = await cleanupRunResources(paths, {
+        ...noopCleanup(root),
+        removeContainer: removeOnce,
+        writeObservation: (file, observation) => {
+          if (failWrite) {
+            failWrite = false
+            const err: NodeJS.ErrnoException = new Error('ENOSPC: no space left on device')
+            err.code = 'ENOSPC'
+            throw err
+          }
+          writeJson(file, observation)
+        },
+      })
+      assert.equal(first.ok, false)
+      assert.equal(first.removedRunDir, false)
+      assert.equal(removedContainers.has(CID_LEDGER), true)
+      assert.equal(readContainers(paths).length, 1)
+      assert.equal(readPersistedContainerJournals(paths).hadContainerActivity, false)
+
+      const second = await cleanupRunResources(paths, {
+        ...noopCleanup(root),
+        removeContainer: removeOnce,
+      })
+      assert.equal(second.ok, true)
+      assert.equal(second.removedRunDir, true)
+      assert.equal(existsSync(paths.runDir), false)
+      assert.equal(readPersistedContainerJournals(paths).hadContainerActivity, true)
+    })
+  })
+
+  it('uses a bounded observation filename so long run IDs clean up with containers and with empty scratch', async () => {
+    const longWithContainer = 'a'.repeat(215)
+    await withRun('verify-long-id-c-', longWithContainer, async (paths, root) => {
+      await recordContainer(paths, container('emulator:ledger', CID_LEDGER))
+      const summary = await cleanupRunResources(paths, {
+        ...noopCleanup(root),
+        removeContainer: (containerId) => ({ containerId, removed: true, detail: `removed ${containerId}` }),
+      })
+      assert.equal(summary.ok, true)
+      assert.equal(summary.removedRunDir, true)
+      assert.equal(existsSync(paths.runDir), false)
+      assert.equal(isPathInside(containerJournalObservationPath(paths), root), true)
+      assert.equal(basename(containerJournalObservationPath(paths)).length <= 128, true)
+      assert.equal(readPersistedContainerJournals(paths).hadContainerActivity, true)
+      clearPersistedContainerJournals(paths)
+      assert.equal(existsSync(containerJournalObservationPath(paths)), false)
+    })
+
+    const longEmpty = 'b'.repeat(228)
+    await withRun('verify-long-id-e-', longEmpty, async (paths, root) => {
+      const summary = await cleanupRunResources(paths, noopCleanup(root))
+      assert.equal(summary.ok, true)
+      assert.equal(summary.removedRunDir, true)
+      assert.equal(existsSync(paths.runDir), false)
+      assert.equal(isPathInside(containerJournalObservationPath(paths), root), true)
+      assert.equal(basename(containerJournalObservationPath(paths)).length <= 128, true)
+      assert.deepEqual(readPersistedContainerJournals(paths), { hadContainerActivity: false, errors: [] })
+      assert.equal(existsSync(containerJournalObservationPath(paths)), false)
     })
   })
 
