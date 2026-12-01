@@ -280,6 +280,7 @@ export interface DriveObserver {
   readonly mayInput: (forPrompt: boolean) => string | null
   readonly handoff: (snap: number, purpose: AttemptPurpose, isPrompt: boolean) => boolean
   readonly stillAttributable: () => string | null
+  readonly stillBound?: () => string | null
   readonly reply: () => TerminalReply | null
 }
 
@@ -542,23 +543,23 @@ async function runDrive(
     before: Screen,
     action: DeviceAction,
     attempt: TapAttempt,
-    skipUnknown: boolean,
   ): Promise<Screen | UncertainOutcome> => {
+    const stillBound = observer.stillBound ?? observer.stillAttributable
     const beforeKey = JSON.stringify(before.texts)
     const deadline = Date.now() + stepTimeoutMs
     for (;;) {
-      const preErr = observer.stillAttributable()
+      const preErr = stillBound()
       if (preErr !== null) {
         return uncertain(preErr, attempt)
       }
       const screen = classifyScreen(model, await api.screen())
       lastScreen = screen
-      const postErr = observer.stillAttributable()
+      const postErr = stillBound()
       if (postErr !== null) {
         return uncertain(postErr, attempt)
       }
       const changed = JSON.stringify(screen.texts) !== beforeKey
-      if (changed && (!skipUnknown || screen.kind !== 'unknown')) {
+      if (changed && screen.kind !== 'unknown') {
         return screen
       }
       if (Date.now() >= deadline) {
@@ -646,7 +647,7 @@ async function runDrive(
           await shotIf(observer.stillAttributable() === null),
         )
       }
-      const next = await waitChange(screen, action, attempt, mode.kind === 'single')
+      const next = await waitChange(screen, action, attempt)
       if ('tapsSent' in next) {
         return next
       }

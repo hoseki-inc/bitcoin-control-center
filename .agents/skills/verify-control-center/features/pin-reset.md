@@ -18,7 +18,7 @@ Preconditions: a run launched with `helpers/verify launch --pin`, in a tab that 
 
 - **Open**: on `Enter your PIN`, click `Forgot PIN?`. `Reset your PIN` reads `Your accounts and history stay as they are.`
 - **Steps**: three steps: `Open the umbrelOS terminal (Settings, Advanced settings).`, `Run this command:` with `sudo docker exec bitcoin-control-center_web_1 node /app/dist/cli.js reset-pin` and a `Copy command` button, and `Restart Bitcoin Control Center, then set a new PIN right away.`
-- **Copy**: click `Copy command`. A `Copy` tooltip shows.
+- **Copy**: click `Copy command`. A `Copied` tooltip shows.
 - **Back**: click `Back`. `Enter your PIN` shows again.
 - **Stored proof**: `helpers/verify query --sql "SELECT failed_attempts, pin_set_at, pin_hash IS NOT NULL AS has_pin FROM profiles"` into `stored.json`: the PIN is unchanged.
 

@@ -121,6 +121,15 @@ async function waitChildClose(
   })
 }
 
+async function waitForBridgeDriveIdle(runId: string): Promise<void> {
+  const paths = runPaths(runId)
+  const record = readJsonFile(BridgeRecordSchema, bridgeRecordFile(paths))
+  if (record.status !== 'ok') {
+    throw new Error(`Missing bridge record for ${runId}`)
+  }
+  await bridgeControl(record.value, 15_000).screenshot()
+}
+
 async function readBridgeStatusMode(runId: string, log: (line: string) => void): Promise<string> {
   const paths = runPaths(runId)
   const record = readJsonFile(BridgeRecordSchema, bridgeRecordFile(paths))
@@ -1065,8 +1074,9 @@ export async function runManualExercise(ctx: LedgerExerciseContext, model: 'flex
   assert.equal(navOutcome.timedOut, false)
   assert.equal(navOutcome.code === 130 || navOutcome.signal === 'SIGINT', true)
   assert.notEqual(changedScreen, initialScreen)
-  await wait(600)
+  await waitForBridgeDriveIdle(runId)
   const stoppedScreen = JSON.stringify(await readSpeculosScreen(healthUrl))
+  assert.notEqual(stoppedScreen, '[]')
   await wait(2_000)
   const laterScreen = JSON.stringify(await readSpeculosScreen(healthUrl))
   assert.equal(stoppedScreen, laterScreen)

@@ -1052,8 +1052,9 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       }
       const { button } = pressed
       const latch = { flipped: false }
-      const stillAttributable = (): string | null => {
-        const err = invalid(false)
+      const exchangeError = (): string | null => {
+        acceptedOwner ??= queue.owner
+        const err = bridgeOk(acceptedGen, true, acceptedOwner)
         if (err !== null) {
           return err
         }
@@ -1069,6 +1070,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
           ? 'the prompt is no longer owned by its page'
           : null
       }
+      const stillAttributable = (): string | null => (clientGone ? 'the control client disconnected' : exchangeError())
       const observer: DriveObserver = {
         snapshot: () => {
           acceptedOwner ??= queue.owner
@@ -1103,6 +1105,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
           return true
         },
         stillAttributable,
+        stillBound: exchangeError,
         reply: () => witness?.ex?.reply ?? null,
       }
       const token = Symbol('manual-drive')
