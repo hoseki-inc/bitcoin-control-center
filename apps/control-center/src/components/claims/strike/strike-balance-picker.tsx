@@ -19,7 +19,7 @@ export interface StrikeSelection {
 
 export const STRIKE_PICKER_TITLE = 'Choose what counts toward your balance'
 export const STRIKE_PICKER_DESCRIPTION =
-  'Strike lets you split your bitcoin into Stacks, separate balances inside one account. Select the ones you would like to include in your balance.'
+  'Strike splits your bitcoin between a main balance and any Stacks you create. Choose which ones count toward your balance in Control Center.'
 
 function rowKey(row: StrikeBalanceRow): string {
   return `${row.kind}:${row.name}`
@@ -99,7 +99,7 @@ export function StrikeBalancePicker({
                 Balances
               </Text>
             </Th>
-            <Th px={0} isNumeric>
+            <Th px={0} isNumeric w="1%">
               <Text textStyle="overline/sm" fontWeight={600} color="neutral.600">
                 Bitcoin
               </Text>
@@ -111,7 +111,7 @@ export function StrikeBalancePicker({
             const id = `strike_balance_${rowKey(row)}`
             return (
               <Tr key={rowKey(row)}>
-                <Td px={0}>
+                <Td px={0} maxW={0}>
                   <HStack>
                     <Checkbox
                       id={id}
@@ -120,18 +120,35 @@ export function StrikeBalancePicker({
                         choice.toggle(row)
                       }}
                     />
-                    <Text as="label" htmlFor={id} textStyle="text/sm" fontWeight="medium" color="neutral.600">
+                    <Text
+                      as="label"
+                      htmlFor={id}
+                      title={row.kind === 'main' ? undefined : row.name}
+                      textStyle="text/sm"
+                      fontWeight="medium"
+                      color="neutral.600"
+                      minW={0}
+                      isTruncated
+                    >
                       {row.kind === 'main' ? 'Bitcoin balance' : row.name}
                     </Text>
                     {row.kind === 'stack' && (
-                      <HStack gap={1} color="neutral.500" bg="neutral.100" borderRadius="full" px={2} py="1px">
+                      <HStack
+                        flexShrink={0}
+                        gap={1}
+                        color="neutral.500"
+                        bg="neutral.100"
+                        borderRadius="full"
+                        px={2}
+                        py="1px"
+                      >
                         <LayersIcon size={12} aria-hidden />
                         <Text textStyle="text/xs">Stack</Text>
                       </HStack>
                     )}
                   </HStack>
                 </Td>
-                <Td px={0} isNumeric>
+                <Td px={0} isNumeric w="1%">
                   <Text textStyle="text/sm" fontWeight="medium" whiteSpace="nowrap">
                     <BitcoinAmount btc={toBtc(row.balanceSats)} />
                   </Text>
@@ -147,12 +164,12 @@ export function StrikeBalancePicker({
                 Included
               </Text>
             </Th>
-            <Th px={0} isNumeric>
+            <Th px={0} isNumeric w="1%" whiteSpace="nowrap">
               <Text textTransform="none" textStyle="text/md" fontWeight="medium" color="neutral.900">
-                <BitcoinAmount btc={toBtc(includedTotal)} />{' '}
-                <Text as="span" color="neutral.500" fontWeight="regular">
-                  of <BitcoinAmount btc={toBtc(total)} />
-                </Text>
+                <BitcoinAmount btc={toBtc(includedTotal)} />
+              </Text>
+              <Text textTransform="none" textStyle="text/sm" color="neutral.500">
+                of <BitcoinAmount btc={toBtc(total)} />
               </Text>
             </Th>
           </Tr>
