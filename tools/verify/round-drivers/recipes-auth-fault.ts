@@ -92,6 +92,7 @@ export const AUTH_FAULT_RECIPES = {
     await a.ck('Open signed-out page', 'Enter your PIN')
     const before = await a.q(0, 'before')
     await a.c('Forgot PIN?')
+    await a.T('Enter your PIN').waitFor({ state: 'hidden' })
     await a.ck(
       'Open recovery instructions',
       'Reset your PIN',
@@ -100,9 +101,10 @@ export const AUTH_FAULT_RECIPES = {
       /sudo docker exec bitcoin-control-center_web_1 node \/app\/dist\/cli\.js reset-pin/,
       /Restart Bitcoin Control Center/,
     )
-    await a.c('Copy command')
-    await a.ck('Copy recovery command', /Copy/)
+    await a.B('Copy command').click()
+    await a.ck('Copy recovery command', a.R('tooltip', 'Copied'))
     await a.c('Back')
+    await a.T('Reset your PIN').waitFor({ state: 'hidden' })
     await a.ck('Return to PIN', 'Enter your PIN')
     assert.deepEqual(await a.q(0, 'after'), before)
   },

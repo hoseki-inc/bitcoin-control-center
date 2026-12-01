@@ -2767,6 +2767,118 @@ describe('bridge driving', { timeout: 30_000 }, () => {
     }
   })
 
+  it('settles an acked navigation tap through delayed and blank redraw frames after client abort, and aborts immediately on detach', async () => {
+    await withPromptingBridge('manual', async ({ device, drive, controlBase, token, control }) => {
+      device.tapMs = 15
+      const session = await openSession(drive)
+      const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+      await until(() => device.shown(), 'prompt')
+      const origScreen = device.screen.bind(device)
+      const holds: ResultHold[] = []
+      let postTapReads = 0
+      let landed = false
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+          device.screen = async () => {
+            postTapReads += 1
+            if (postTapReads === 1) {
+              await origScreen()
+              return MESSAGE_PAGES[0] ?? []
+            }
+            if (postTapReads === 2) {
+              return []
+            }
+            landed = true
+            device.screen = origScreen
+            return origScreen()
+          }
+        }
+      }
+      const req = request(`${controlBase}/press`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      })
+      req.on('error', () => {})
+      const reqClosed = new Promise<void>((done) => {
+        req.once('close', done)
+      })
+      req.end('{}')
+      await until(() => holds.length > 0, 'first nav tap armed delayed redraw')
+      const [hold] = holds
+      assert.ok(hold !== undefined)
+      await hold.reached
+      req.destroy()
+      await reqClosed
+      await control.status()
+      await control.status()
+      hold.release()
+      await control.screenshot()
+      assert.equal(landed, true)
+      assert.deepEqual(
+        (await device.screen()).map((e) => e.text),
+        ['Path', "84'/0'/0'/0/0", 'Reject'],
+      )
+      assert.deepEqual(device.presses, ['next'])
+      assert.equal(device.screenshots, 1)
+      device.releasePendingApdu('6985')
+      await pending.answer
+    })
+
+    await withPromptingBridge(
+      'manual',
+      async ({ device, drive, controlBase, token, control }) => {
+        device.tapMs = 15
+        const session = await openSession(drive)
+        const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
+        await until(() => device.shown(), 'prompt')
+        const origScreen = device.screen.bind(device)
+        const holds: ResultHold[] = []
+        let frozen = false
+        device.onPress = (label) => {
+          if (label === 'next' && holds.length === 0) {
+            holds.push(device.holdNextScreen())
+            frozen = true
+            device.screen = async () => {
+              if (frozen) {
+                await origScreen()
+                return MESSAGE_PAGES[0] ?? []
+              }
+              return origScreen()
+            }
+          }
+        }
+        const req = request(`${controlBase}/press`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        })
+        req.on('error', () => {})
+        const reqClosed = new Promise<void>((done) => {
+          req.once('close', done)
+        })
+        req.end('{}')
+        await until(() => holds.length > 0, 'nav tap armed frozen redraw')
+        const [hold] = holds
+        assert.ok(hold !== undefined)
+        await hold.reached
+        req.destroy()
+        await reqClosed
+        await control.status()
+        await control.status()
+        const started = Date.now()
+        hold.release()
+        await control.disconnect()
+        await control.screenshot()
+        assert.equal(Date.now() - started < 2_500, true)
+        frozen = false
+        assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
+        await until(() => device.presses.includes('Yes, reject'), 'watcher rejects after detach')
+        assert.equal(device.presses.filter((p) => p === 'next').length, 1)
+      },
+      { stepTimeoutMs: 5_000 },
+    )
+  })
+
   it('skips stale abandoned-reject dismissal across detach/replug (gen 2->3) and does not quarantine when replug cancels a pre-decision watcher read', async () => {
     await withPromptingBridge('manual', async ({ bridge, device, drive, control }) => {
       const session = await openSession(drive)
