@@ -2825,22 +2825,29 @@ describe('bridge driving', { timeout: 30_000 }, () => {
       await pending.answer
     })
 
+    let queuedDrives = 0
     await withPromptingBridge(
       'manual',
-      async ({ device, drive, controlBase, token, control }) => {
+      async ({ bridge, device, drive, controlBase, token, control }) => {
         device.tapMs = 15
         const session = await openSession(drive)
         const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
         await until(() => device.shown(), 'prompt')
         const origScreen = device.screen.bind(device)
+        const origScreenshot = device.screenshot.bind(device)
         const holds: ResultHold[] = []
+        let hold2: ResultHold | null = null
         let frozen = false
+        let postTapReads = 0
+        let readsAtBarrier = -1
+        let pressesAtBarrier: string[] = []
         device.onPress = (label) => {
           if (label === 'next' && holds.length === 0) {
             holds.push(device.holdNextScreen())
             frozen = true
             device.screen = async () => {
               if (frozen) {
+                postTapReads += 1
                 await origScreen()
                 return MESSAGE_PAGES[0] ?? []
               }
@@ -2857,25 +2864,49 @@ describe('bridge driving', { timeout: 30_000 }, () => {
           req.once('close', done)
         })
         req.end('{}')
-        await until(() => holds.length > 0, 'nav tap armed frozen redraw')
-        const [hold] = holds
-        assert.ok(hold !== undefined)
-        await hold.reached
-        req.destroy()
-        await reqClosed
-        await control.status()
-        await control.status()
-        const started = Date.now()
-        hold.release()
-        await control.disconnect()
-        await control.screenshot()
-        assert.equal(Date.now() - started < 2_500, true)
-        frozen = false
+        try {
+          await until(() => holds.length > 0, 'nav tap armed frozen redraw')
+          const [hold1] = holds
+          assert.ok(hold1 !== undefined)
+          await hold1.reached
+          req.destroy()
+          await reqClosed
+          await control.status()
+          await control.status()
+          hold2 = device.holdNextScreen()
+          hold1.release()
+          await hold2.reached
+          device.screenshot = async () => {
+            readsAtBarrier = postTapReads
+            pressesAtBarrier = [...device.presses]
+            frozen = false
+            device.screen = origScreen
+            device.screenshot = origScreenshot
+            return origScreenshot()
+          }
+          const shotP = control.screenshot()
+          await until(() => queuedDrives >= 2, 'screenshot queued behind manual press')
+          await control.disconnect()
+          hold2.release()
+          await shotP
+        } finally {
+          holds[0]?.release()
+          hold2?.release()
+        }
+        assert.equal(readsAtBarrier, 2)
+        assert.deepEqual(pressesAtBarrier, ['next'])
+        assert.equal(device.screenshots, 1)
         assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
         await until(() => device.presses.includes('Yes, reject'), 'watcher rejects after detach')
         assert.equal(device.presses.filter((p) => p === 'next').length, 1)
+        assert.equal(bridge.queue.quarantineStatus(), null)
       },
-      { stepTimeoutMs: 5_000 },
+      {
+        stepTimeoutMs: 60_000,
+        onDriveQueued: () => {
+          queuedDrives += 1
+        },
+      },
     )
   })
 
