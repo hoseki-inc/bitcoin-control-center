@@ -1,0 +1,368 @@
+import { type IncomingMessage, type ServerResponse, createServer } from 'node:http'
+import { parseUnknown } from '@hoseki/packages/result/lib/parse'
+import { WebSocketServer } from 'ws'
+import { z } from 'zod'
+import { type BridgeRecord, HELPER, type TrezorModel, wait } from '../run'
+import {
+  bundleBrowserShim,
+  closeServers,
+  injectScriptTag,
+  isSameOriginLoopback,
+  listenLoopback,
+  loopbackHost,
+  parseStrictJson,
+  proxyToTarget,
+  readBody,
+  reply,
+  startTokenControlServer,
+} from './bridge-core'
+import { TREZOR_SHIM_FILE, TREZOR_WS_ROUTE } from './connect-ws-shim'
+import { BRIDGE_MODES, type BridgeMode } from './ledger-bridge'
+import {
+  TREZOR_BUTTONS,
+  type TrezorAgentApi,
+  type TrezorDriveOptions,
+  type TrezorDriveOutcome,
+  classifyTrezorScreen,
+  driveTrezorPrompt,
+  pressTrezorOnce,
+  trezorAgentApi,
+} from './trezor-driver'
+import { TREZOR_PICK_ACCOUNT_TYPES, type TrezorPickDecision, type TrezorSuite, createTrezorSuite } from './trezor-suite'
+
+export { TREZOR_SHIM_FILE, TREZOR_WS_ROUTE }
+
+const RESTART_HINT = `restart it with ${HELPER} emulator stop --device trezor, then ${HELPER} emulator start --device trezor --bridge`
+
+const TrezorButtonBodySchema = z.object({ button: z.enum(TREZOR_BUTTONS).optional() }).strict()
+const TrezorPickBodySchema = z.union([
+  z.object({ cancel: z.literal(true) }).strict(),
+  z
+    .object({
+      cancel: z.literal(false).optional(),
+      accountType: z.enum(TREZOR_PICK_ACCOUNT_TYPES),
+      index: z.number().int().nonnegative().optional(),
+    })
+    .strict(),
+])
+
+const SuiteCallLogEntrySchema = z.object({
+  id: z.string(),
+  method: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  success: z.boolean().nullable(),
+  errorCode: z.string().optional(),
+})
+
+const TrezorBridgeStatusSchema = z.object({
+  model: z.string(),
+  mode: z.enum(BRIDGE_MODES),
+  inFlight: z.string().nullable(),
+  awaitingPick: z.boolean(),
+  calls: z.array(SuiteCallLogEntrySchema),
+})
+export type TrezorBridgeStatus = z.infer<typeof TrezorBridgeStatusSchema>
+
+const TrezorScreenSchema = z.object({
+  kind: z.enum(['idle', 'review', 'confirm', 'unknown']),
+  layoutType: z.string(),
+  mainComponent: z.string(),
+  components: z.array(z.string()),
+  buttonRequestCode: z.string().nullable().optional(),
+  texts: z.array(z.string()),
+})
+
+const TrezorDriveOutcomeSchema: z.ZodType<TrezorDriveOutcome> = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('decided'),
+    action: z.enum(['approve', 'reject']),
+    steps: z.number(),
+    ended: TrezorScreenSchema,
+    trace: z.array(z.string()),
+  }),
+  z.object({
+    kind: z.literal('stepped'),
+    button: z.enum(TREZOR_BUTTONS),
+    ended: TrezorScreenSchema,
+    trace: z.array(z.string()),
+  }),
+  z.object({
+    kind: z.literal('stopped'),
+    detail: z.string(),
+    ended: TrezorScreenSchema.nullable(),
+    trace: z.array(z.string()),
+    screenshot: z.string().nullable(),
+  }),
+])
+
+export function injectTrezorShim(html: string): string {
+  return injectScriptTag(html, TREZOR_SHIM_FILE, 'head-start')
+}
+
+export async function bundleTrezorShim(): Promise<string> {
+  return bundleBrowserShim(
+    "import { installConnectWsShim } from './connect-ws-shim'\ninstallConnectWsShim(globalThis)\n",
+    'connect-ws-shim-entry.ts',
+  )
+}
+
+export interface TrezorBridgeOptions {
+  target: string
+  agentUrl: string
+  agentToken: string
+  model: TrezorModel
+  mode: BridgeMode
+  token: string
+  shim: string
+  api?: TrezorAgentApi
+  pollMs?: number
+  driveOptions?: TrezorDriveOptions
+  log?: (line: string) => void
+}
+
+export interface TrezorBridge {
+  drivePort: number
+  controlPort: number
+  suite: TrezorSuite
+  mode: () => BridgeMode
+  close: () => Promise<void>
+}
+
+export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<TrezorBridge> {
+  const log = options.log ?? console.log
+  const api = options.api ?? trezorAgentApi(options.agentUrl, options.agentToken)
+  const { model } = options
+  const pollMs = options.pollMs ?? 150
+  const target = new URL(options.target)
+  let latchedManual = options.mode === 'manual'
+  const state = { closed: false }
+  let promptCallsInFlight = 0
+  const currentMode = (): BridgeMode => (latchedManual ? 'manual' : 'auto')
+
+  let driving: Promise<unknown> = Promise.resolve()
+  const drive = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = driving.then(fn, fn)
+    driving = run.catch(() => undefined)
+    return run
+  }
+
+  const watchAutoApprove = async (): Promise<void> => {
+    while (!state.closed && promptCallsInFlight > 0) {
+      if (currentMode() === 'auto') {
+        await drive(async () => {
+          if (state.closed || promptCallsInFlight === 0 || currentMode() !== 'auto') {
+            return
+          }
+          const screen = await api.screen().catch(() => null)
+          if (screen === null || currentMode() !== 'auto') {
+            return
+          }
+          const classified = classifyTrezorScreen(screen)
+          if (classified.kind === 'review' || classified.kind === 'confirm') {
+            const outcome = await driveTrezorPrompt(api, 'approve', options.driveOptions)
+            const summary = outcome.kind === 'decided' ? 'ok' : outcome.kind === 'stepped' ? 'stepped' : outcome.detail
+            log(`auto-approved Trezor prompt: ${summary}`)
+          }
+        })
+      }
+      await wait(pollMs)
+    }
+  }
+
+  const suite = createTrezorSuite({
+    api,
+    mode: currentMode,
+    onPromptCallStart: () => {
+      promptCallsInFlight += 1
+      if (promptCallsInFlight === 1) {
+        void watchAutoApprove()
+      }
+    },
+    onPromptCallEnd: () => {
+      promptCallsInFlight = Math.max(0, promptCallsInFlight - 1)
+    },
+    log,
+  })
+
+  const statusPayload = (): TrezorBridgeStatus => ({
+    model,
+    mode: currentMode(),
+    inFlight: suite.inFlightMethod(),
+    awaitingPick: suite.awaitingPick(),
+    calls: [...suite.callLog()],
+  })
+
+  let drivePort = 0
+  const driveServer = createServer((req, res) => {
+    const path = new URL(req.url ?? '/', 'http://bridge').pathname
+    if (path === TREZOR_SHIM_FILE) {
+      if (loopbackHost(req, drivePort) === null) {
+        reply(res, 403, 'cross-origin requests are not allowed')
+        return
+      }
+      reply(res, 200, options.shim, 'text/javascript; charset=utf-8')
+      return
+    }
+    proxyToTarget(target, req, res, injectTrezorShim)
+  })
+
+  const wss = new WebSocketServer({ noServer: true })
+  let socketSeq = 0
+  wss.on('connection', (ws) => {
+    socketSeq += 1
+    const socketId = `trezor-ws-${socketSeq}`
+    ws.on('message', (data) => {
+      const text = Buffer.isBuffer(data)
+        ? data.toString('utf8')
+        : Array.isArray(data)
+          ? Buffer.concat(data).toString('utf8')
+          : Buffer.from(data).toString('utf8')
+      void suite.handleMessage(text, socketId).then((response) => {
+        if (response !== null && ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify(response))
+        }
+      })
+    })
+    ws.on('close', () => {
+      void suite.handleDisconnect(socketId)
+    })
+  })
+
+  driveServer.on('upgrade', (req, socket, head) => {
+    const path = new URL(req.url ?? '/', 'http://bridge').pathname
+    if (path !== TREZOR_WS_ROUTE || !isSameOriginLoopback(req, drivePort)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+      return
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req)
+    })
+  })
+
+  const controlRoute = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const path = new URL(req.url ?? '/', 'http://bridge').pathname
+    if (path === '/status' && req.method === 'GET') {
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
+    if (path === '/screenshot' && req.method === 'GET') {
+      const png = await drive(async () => api.screenshot())
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(png)
+      return
+    }
+    if (path === '/pick' && req.method === 'POST') {
+      const parsed = parseStrictJson(TrezorPickBodySchema, await readBody(req))
+      if (parsed === null) {
+        reply(res, 400, 'expected {"accountType":"normal|segwit|legacy","index"?:0} or {"cancel":true}')
+        return
+      }
+      const submitted = suite.submitPick(parsed)
+      if (!submitted.ok) {
+        reply(res, 409, submitted.detail)
+        return
+      }
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
+    if ((path === '/press' || path === '/reject') && req.method === 'POST') {
+      const rawBody = await readBody(req)
+      const parsed = rawBody.trim() === '' ? {} : parseStrictJson(TrezorButtonBodySchema, rawBody)
+      if (parsed === null) {
+        reply(res, 400, `expected {"button"?: "${TREZOR_BUTTONS.join('|')}"}`)
+        return
+      }
+      const wasAuto = !latchedManual
+      latchedManual = true
+      if (wasAuto) {
+        log('a manual press or reject turned Trezor auto-approve off')
+      }
+      const outcome = await drive(async (): Promise<TrezorDriveOutcome> => {
+        if (path === '/reject') {
+          return driveTrezorPrompt(api, 'reject', options.driveOptions)
+        }
+        return parsed.button === undefined
+          ? driveTrezorPrompt(api, 'approve', options.driveOptions)
+          : pressTrezorOnce(api, parsed.button)
+      })
+      reply(res, 200, JSON.stringify(outcome), 'application/json')
+      return
+    }
+    reply(res, 404, 'unknown control route')
+  }
+
+  drivePort = await listenLoopback(driveServer)
+  const { server: controlServer, port: controlPort } = await startTokenControlServer({
+    token: options.token,
+    onRequest: controlRoute,
+  })
+
+  return {
+    drivePort,
+    controlPort,
+    suite,
+    mode: currentMode,
+    close: async () => {
+      state.closed = true
+      for (const client of wss.clients) {
+        client.terminate()
+      }
+      wss.close()
+      await closeServers([driveServer, controlServer])
+    },
+  }
+}
+
+export interface TrezorBridgeControl {
+  status: () => Promise<TrezorBridgeStatus>
+  press: (button?: string) => Promise<TrezorDriveOutcome>
+  reject: () => Promise<TrezorDriveOutcome>
+  pick: (decision: TrezorPickDecision) => Promise<TrezorBridgeStatus>
+  screenshot: () => Promise<Buffer>
+}
+
+export function trezorBridgeControl(record: BridgeRecord, timeoutMs = 120_000): TrezorBridgeControl {
+  const call = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    const response = await fetch(`http://127.0.0.1:${record.controlPort}${path}`, {
+      ...init,
+      headers: { authorization: `Bearer ${record.token}`, 'content-type': 'application/json' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!response.ok) {
+      throw new Error(`the Trezor bridge's control API answered HTTP ${response.status}: ${await response.text()}`)
+    }
+    return response
+  }
+
+  const parseStatus = async (response: Response, route: string): Promise<TrezorBridgeStatus> => {
+    const parsed = parseUnknown(TrezorBridgeStatusSchema, await response.json())
+    if (parsed.isErr()) {
+      throw new Error(`the Trezor bridge answered ${route} with an incompatible status shape; ${RESTART_HINT}`)
+    }
+    return parsed.unwrap()
+  }
+
+  const parseOutcome = async (response: Response, route: string): Promise<TrezorDriveOutcome> => {
+    const parsed = parseUnknown(TrezorDriveOutcomeSchema, await response.json())
+    if (parsed.isErr()) {
+      throw new Error(`the Trezor bridge answered ${route} with an invalid drive outcome`)
+    }
+    return parsed.unwrap()
+  }
+
+  return {
+    status: async () => parseStatus(await call('/status'), '/status'),
+    press: async (button) =>
+      parseOutcome(
+        await call('/press', { method: 'POST', body: JSON.stringify(button === undefined ? {} : { button }) }),
+        '/press',
+      ),
+    reject: async () => parseOutcome(await call('/reject', { method: 'POST', body: '{}' }), '/reject'),
+    pick: async (decision) =>
+      parseStatus(await call('/pick', { method: 'POST', body: JSON.stringify(decision) }), '/pick'),
+    screenshot: async () => Buffer.from(await (await call('/screenshot')).arrayBuffer()),
+  }
+}

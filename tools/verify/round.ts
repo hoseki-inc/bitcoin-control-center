@@ -14,6 +14,7 @@ const { values } = readArgs({
   out: { type: 'string' },
   'web-concurrency': { type: 'string' },
   'ledger-concurrency': { type: 'string' },
+  'trezor-concurrency': { type: 'string' },
   'electron-concurrency': { type: 'string' },
   compare: { type: 'string' },
   only: { type: 'string' },
@@ -59,6 +60,8 @@ const laneCapsInfo = resolveLaneConcurrency(detectHostLaneCaps(), {
   electron: parseOptionalPositiveInt(values['electron-concurrency'], '--electron-concurrency'),
 })
 const { web: webConcurrency, ledger: ledgerConcurrency, electron: electronConcurrency } = laneCapsInfo.resolved
+const trezorConcurrency =
+  parseOptionalPositiveInt(values['trezor-concurrency'], '--trezor-concurrency') ?? ledgerConcurrency
 const onlyRecipes =
   values.only === undefined
     ? undefined
@@ -74,6 +77,7 @@ try {
     outDir,
     webConcurrency,
     ledgerConcurrency,
+    trezorConcurrency,
     electronConcurrency,
     laneCapsInfo,
     compareBaselinePath: values.compare === undefined ? undefined : resolve(values.compare),

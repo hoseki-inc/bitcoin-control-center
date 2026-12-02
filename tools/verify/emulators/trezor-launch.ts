@@ -7,12 +7,13 @@ import {
   captureDockerDaemon,
   trezorEmuCacheDir,
 } from '../run'
-import { releaseTrezor, reserveTrezor, startTrezorEmulator } from './trezor'
+import { type TrezorBridgeRequest, releaseTrezor, reserveTrezor, startTrezorEmulator } from './trezor'
 import { ensureTrezorEmu, ensureTrezorRuntimeImage, trezorDockerArch } from './trezor-image'
 
 export interface TrezorLaunch {
   model: TrezorModel
   seed: EmulatorSeedName
+  bridge?: TrezorBridgeRequest
   log?: (line: string) => void
 }
 
@@ -57,6 +58,7 @@ export async function startTrezor(paths: RunPaths, launch: TrezorLaunch): Promis
         daemon: daemon.unwrap(),
         imageRef: image.unwrap(),
         binaryPath: binary.unwrap(),
+        bridge: launch.bridge,
       },
       { reservation },
     )

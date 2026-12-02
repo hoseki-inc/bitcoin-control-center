@@ -1,36 +1,49 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Err, Ok, type Result } from '@hoseki/packages/result'
 import { EMULATOR_DERIVATION_PATHS, EMULATOR_SEEDS } from '../emulator-seeds'
 import { withLock } from '../lock'
+import { ChildEnv, startGroup } from '../process'
 import {
+  BridgeRecordSchema,
   type DockerCommandRunner,
   type DockerDaemon,
   type EmulatorSeedName,
   type EmulatorState,
   HELPER,
+  REPO_ROOT,
+  type RecordedProcess,
   type RunPaths,
   type TrezorAgentRecord,
   TrezorAgentRecordSchema,
   type TrezorModel,
   createTrackedContainer,
+  forgetLedgerBridges,
   invalidMessage,
+  isOurProcess,
   ownStartedAt,
   ownsReservation,
   processIdentity,
+  processStartTime,
   readContainersFile,
   readIntentsFile,
   readJsonFile,
   readReservation,
   readRunState,
+  recordProcess,
   removeContainer,
   reservationOwnerAlive,
   runDocker,
+  stopOwnGroup,
+  stopProcess,
   trezorAgentRecordFile,
+  trezorBridgeRecordFile,
+  wait,
   withRunLock,
   writeJson,
 } from '../run'
+import type { BridgeMode } from './ledger-bridge'
 import {
   type TrezorAgentApi,
   type TrezorHealth,
@@ -48,6 +61,8 @@ const AGENT_PORT = '5050'
 export const CONTAINER_TREZOR_ELF = '/trezor/emulator'
 const CONTAINER_TOKEN_FILE = '/trezor/agent-token'
 const BOOT_TIMEOUT_MS = 60_000
+const BRIDGE_READY_MS = 30_000
+const TSX = join(REPO_ROOT, 'node_modules/.bin/tsx')
 const RESERVATION = 'emulator:trezor'
 const DRIVE_LOCK_TIMEOUT_MS = 15 * 60_000
 
@@ -262,6 +277,11 @@ export async function verifyTrezorSeed(api: TrezorAgentApi, seed: EmulatorSeedNa
   return Ok(undefined)
 }
 
+export interface TrezorBridgeRequest {
+  target: string
+  mode: BridgeMode
+}
+
 export interface TrezorStart {
   model: TrezorModel
   seed: EmulatorSeedName
@@ -271,6 +291,107 @@ export interface TrezorStart {
   binaryPath: string
   expectedSha256?: string
   label?: string
+  bridge?: TrezorBridgeRequest
+}
+
+type TrezorBridgeState = NonNullable<EmulatorState['bridge']>
+
+async function waitTrezorBridgeReady(
+  paths: RunPaths,
+  bridgeProcess: RecordedProcess,
+  mode: BridgeMode,
+): Promise<Result<TrezorBridgeState, string>> {
+  const { pid } = bridgeProcess
+  for (const deadline = Date.now() + BRIDGE_READY_MS; Date.now() < deadline;) {
+    const record = readJsonFile(BridgeRecordSchema, trezorBridgeRecordFile(paths))
+    if (record.status === 'ok' && record.value.pid === pid) {
+      return Ok({
+        ...bridgeProcess,
+        port: record.value.drivePort,
+        url: `http://127.0.0.1:${record.value.drivePort}`,
+        controlPort: record.value.controlPort,
+        mode,
+      })
+    }
+    if (!isOurProcess(bridgeProcess)) {
+      break
+    }
+    await wait(200)
+  }
+  return Err(`it did not come up; see ${join(paths.logsDir, 'trezor-bridge.log')}`)
+}
+
+export async function launchTrezorBridge(
+  paths: RunPaths,
+  request: TrezorBridgeRequest & { model: TrezorModel; agentUrl: string },
+): Promise<Result<TrezorBridgeState, string>> {
+  mkdirSync(paths.logsDir, { recursive: true })
+  const log = openSync(join(paths.logsDir, 'trezor-bridge.log'), 'a')
+  const { pid } = startGroup(
+    TSX,
+    [
+      '--tsconfig',
+      'tools/verify/tsconfig.json',
+      'tools/verify/emulators/trezor-bridge-daemon.ts',
+      '--run',
+      paths.runId,
+      '--model',
+      request.model,
+      '--agent',
+      request.agentUrl,
+      '--target',
+      request.target,
+      '--mode',
+      request.mode,
+    ],
+    { cwd: REPO_ROOT, env: ChildEnv.with(), log },
+  )
+  closeSync(log)
+  if (pid === undefined) {
+    return Err('the Trezor bridge did not start')
+  }
+  let knownBridge: RecordedProcess | null = null
+  let journaled = false
+  const giveUp = async (detail: string): Promise<Result<TrezorBridgeState, string>> => {
+    if (knownBridge !== null) {
+      const outcome = await stopProcess(knownBridge)
+      if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+        return Err(
+          `${detail}; bridge (PID ${pid}) could not be confirmed stopped (${outcome.detail}), so ${trezorBridgeRecordFile(paths)} is kept`,
+        )
+      }
+    } else {
+      const stopped = await stopOwnGroup(pid)
+      if (stopped.isErr()) {
+        return Err(
+          `${detail}; its process group ${pid} could not be confirmed stopped (${stopped.unwrapErr()}), so ${trezorBridgeRecordFile(paths)} is kept`,
+        )
+      }
+    }
+    rmSync(trezorBridgeRecordFile(paths), { force: true })
+    if (journaled && knownBridge !== null) {
+      await forgetLedgerBridges(paths, [knownBridge]).catch(() => undefined)
+    }
+    return Err(detail)
+  }
+  let startedAt = processStartTime(pid)
+  for (let tries = 1; startedAt === null && tries < 10; tries += 1) {
+    await wait(50)
+    startedAt = processStartTime(pid)
+  }
+  if (startedAt === null) {
+    return giveUp('the Trezor bridge did not start: its start time could not be read')
+  }
+  knownBridge = { name: 'trezor-bridge', pid, startedAt }
+  let ready: Result<TrezorBridgeState, string>
+  try {
+    await recordProcess(paths, knownBridge)
+    journaled = true
+    ready = await waitTrezorBridgeReady(paths, knownBridge, request.mode)
+  } catch (error) {
+    ready = Err(error instanceof Error ? error.message : String(error))
+  }
+  return ready.isOk() ? Ok(ready.unwrap()) : giveUp(`the Trezor bridge did not start: ${ready.unwrapErr()}`)
 }
 
 export interface TrezorStartDeps {
@@ -350,8 +471,19 @@ async function startReserved(
   const containerId = created.unwrap()
   let wroteAgentRecord = false
   let registeredInRunState = false
+  let bridgeState: EmulatorState['bridge']
 
   const rollback = async (reason: string): Promise<Result<EmulatorState, string>> => {
+    if (bridgeState !== undefined) {
+      const outcome = await stopProcess(bridgeState)
+      if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+        return Err(
+          `${reason}; could not confirm Trezor bridge (PID ${bridgeState.pid}) stopped (${outcome.detail}), so ${trezorBridgeRecordFile(paths)} and container ${containerId} are kept`,
+        )
+      }
+      rmSync(trezorBridgeRecordFile(paths), { force: true })
+      await forgetLedgerBridges(paths, [bridgeState]).catch(() => undefined)
+    }
     const removal = removeContainer(containerId, start.daemon, docker)
     if (!removal.removed) {
       return Err(`${reason}; ${removal.detail}; it stays recorded, so run ${HELPER} cleanup`)
@@ -435,6 +567,20 @@ async function startReserved(
     }
 
     const agentRecord: TrezorAgentRecord = { containerId, apiPort, token, daemon: start.daemon }
+    if (start.bridge !== undefined) {
+      writeRecord(paths, agentRecord)
+      wroteAgentRecord = true
+      const startedBridge = await launchTrezorBridge(paths, {
+        ...start.bridge,
+        model: start.model,
+        agentUrl: baseUrl,
+      })
+      if (startedBridge.isErr()) {
+        return await rollback(startedBridge.unwrapErr())
+      }
+      bridgeState = startedBridge.unwrap()
+    }
+
     const entry: EmulatorState = {
       device: 'trezor',
       model: start.model,
@@ -443,6 +589,9 @@ async function startReserved(
       daemon: start.daemon,
       apiPort,
       healthUrl: `${baseUrl}/health`,
+    }
+    if (bridgeState !== undefined) {
+      entry.bridge = bridgeState
     }
 
     await commitLock(paths, (tracking) => {
@@ -456,8 +605,10 @@ async function startReserved(
       if ((state.value.emulators ?? []).some((e) => e.device === 'trezor')) {
         throw new Error(`Run ${paths.runId} already has a Trezor emulator registered`)
       }
-      writeRecord(paths, agentRecord)
-      wroteAgentRecord = true
+      if (!wroteAgentRecord) {
+        writeRecord(paths, agentRecord)
+        wroteAgentRecord = true
+      }
       tracking.writeRunState({ ...state.value, emulators: [...(state.value.emulators ?? []), entry] })
       registeredInRunState = true
       tracking.writeReservation(null)

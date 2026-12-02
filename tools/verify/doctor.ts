@@ -7,6 +7,7 @@ import { countAccounts, sentinelClient, signIn } from './client'
 import { SHIM_FILE, bridgeControl } from './emulators/ledger-bridge'
 import { classifyScreen, screenFromEvents } from './emulators/ledger-driver'
 import { probeTrezorHealth } from './emulators/trezor'
+import { TREZOR_SHIM_FILE, trezorBridgeControl } from './emulators/trezor-bridge'
 import { TrezorHealthSchema } from './emulators/trezor-driver'
 import {
   type EmulatorProbe,
@@ -48,6 +49,7 @@ import {
   trackContainers,
   trackHelperStats,
   trezorAgentRecordFile,
+  trezorBridgeRecordFile,
 } from './run'
 
 const recordHelperStats = trackHelperStats('doctor')
@@ -336,6 +338,54 @@ async function probeBridge(
   return problems
 }
 
+async function probeTrezorBridge(
+  bridge: NonNullable<EmulatorState['bridge']>,
+  listenersByPort: ReadonlyMap<number, readonly number[]>,
+  groupsByPid: ReadonlyMap<number, number>,
+): Promise<string[]> {
+  const problems: string[] = []
+  const record = readJsonFile(BridgeRecordSchema, trezorBridgeRecordFile(paths))
+  if (!portOwnershipFromSnapshot(bridge.controlPort, bridge.pid, listenersByPort, groupsByPid).owned) {
+    problems.push(`bridge control port ${bridge.controlPort} is not the Trezor bridge's`)
+  } else if (
+    record.status !== 'ok' ||
+    record.value.pid !== bridge.pid ||
+    record.value.controlPort !== bridge.controlPort
+  ) {
+    problems.push(`${trezorBridgeRecordFile(paths)} is missing or names another Trezor bridge`)
+  } else if (!portOwnedBy(bridge.controlPort, bridge.pid)) {
+    problems.push(`bridge control port ${bridge.controlPort} is no longer the Trezor bridge's`)
+  } else {
+    try {
+      const status = await trezorBridgeControl(record.value, 3_000).status()
+      if (status.awaitingPick) {
+        problems.push(
+          `the Trezor bridge is waiting for an account pick; answer with ${HELPER} emulator pick --device trezor`,
+        )
+      }
+      if (status.inFlight !== null) {
+        problems.push(
+          `a Trezor Suite call (${status.inFlight}) is in flight; inspect with ${HELPER} emulator status --device trezor`,
+        )
+      }
+    } catch (error) {
+      problems.push(`Trezor bridge control API: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  try {
+    const shim = await fetch(`${bridge.url}${TREZOR_SHIM_FILE}`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(3_000),
+    })
+    if (!shim.ok || !(await shim.text()).includes('__bccVerifyTrezor')) {
+      problems.push(`the Trezor drive proxy does not serve the Connect WS shim (HTTP ${shim.status})`)
+    }
+  } catch (error) {
+    problems.push(`the Trezor drive proxy did not answer: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  return problems
+}
+
 async function checkEmulators(
   state: RunState | null,
   listenersByPort: ReadonlyMap<number, readonly number[]>,
@@ -406,7 +456,9 @@ async function checkEmulators(
       bridgePortHolders: bridgePortCheck?.holders ?? [],
       bridgeProblems:
         emulator.bridge !== undefined && bridgeAlive === true
-          ? await probeBridge(emulator.bridge, listenersByPort, groupsByPid)
+          ? emulator.device === 'trezor'
+            ? await probeTrezorBridge(emulator.bridge, listenersByPort, groupsByPid)
+            : await probeBridge(emulator.bridge, listenersByPort, groupsByPid)
           : [],
     })
   }

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
-import { LEDGER_MAPPED_RECIPES, launchSpecForMappedRecipe } from './round-drivers/registry'
+import { LEDGER_MAPPED_RECIPES, TREZOR_MAPPED_RECIPES, launchSpecForMappedRecipe } from './round-drivers/registry'
 import { readRecipes } from './rules'
 import type { EmulatorDevice } from './run'
 
@@ -20,7 +20,7 @@ export type GateName = 'format' | 'oxlint' | 'lint' | 'check' | 'routes' | 'test
 
 export const REQUIRED_GATES: readonly GateName[] = ['format', 'oxlint', 'lint', 'check', 'routes', 'test']
 
-export type RoundLane = 'web' | 'ledger' | 'electron'
+export type RoundLane = 'web' | 'ledger' | 'trezor' | 'electron'
 
 export type RoundPhaseKind = 'touched' | 'manual' | 'failure' | 'smoke' | 'regression' | 'shutdown'
 
@@ -130,6 +130,8 @@ export interface LeftoversAuditResult {
   checkedPids: number
   stage4aClean?: boolean
   stage4aDetail?: string
+  decoyPort21335Connections?: number
+  decoyPort21335Note?: string
 }
 
 export interface RoundStampPair {
@@ -153,6 +155,7 @@ export interface RoundExecutionMeta {
   concurrency: {
     web: number
     ledger: number
+    trezor?: number
     electron: number
   }
 }
@@ -248,7 +251,10 @@ export function loadMappedRecipeIds(): string[] {
   if (invalid.length > 0) {
     throw new Error(invalid.map((entry) => `${entry.id}: ${entry.problem ?? 'invalid'}`).join('\n'))
   }
-  return [...recipes.keys()].sort((a, b) => a.localeCompare(b))
+  return [...recipes.values()]
+    .filter((entry) => entry.driver !== 'agent')
+    .map((entry) => entry.id)
+    .sort((a, b) => a.localeCompare(b))
 }
 
 const PRIORITY_WEIGHTS = {
@@ -267,6 +273,7 @@ const PRIORITY_WEIGHTS = {
   'portfolio-history': 43,
   'portfolio-monthly': 43,
   'hardware-test-page': 42,
+  'hardware-test-page-trezor': 42,
   'notices-release': 41,
   'settings-electrum-tor': 41,
   'statement-pdf-download': 40,
@@ -300,6 +307,9 @@ const PRIORITY_MAP = new Map<string, number>(Object.entries(PRIORITY_WEIGHTS))
 export function laneForRecipe(recipe: string): RoundLane {
   if (LEDGER_MAPPED_RECIPES.has(recipe) || LEDGER_EXTRA_RECIPES.has(recipe)) {
     return 'ledger'
+  }
+  if (TREZOR_MAPPED_RECIPES.has(recipe)) {
+    return 'trezor'
   }
   if (
     recipe === 'packaged-smoke' ||
@@ -822,6 +832,21 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
       'clean',
       input.leftovers.stage4aClean,
       `Stage 4a interim leftovers audit failed: ${input.leftovers.stage4aDetail ?? 'dirty'}`,
+    )
+  }
+
+  if (input.leftovers.decoyPort21335Connections !== undefined) {
+    const decoyOk = input.leftovers.decoyPort21335Connections === 0
+    addRow(
+      'Isolation',
+      'Suite Desktop port 21335 decoy',
+      '0 connections',
+      input.leftovers.decoyPort21335Note !== undefined
+        ? `${input.leftovers.decoyPort21335Connections} connections (${input.leftovers.decoyPort21335Note})`
+        : `${input.leftovers.decoyPort21335Connections} connections`,
+      '0 connections',
+      decoyOk,
+      `Port 21335 decoy received ${input.leftovers.decoyPort21335Connections} connection(s); a browser tab leaked past the Trezor WS shim`,
     )
   }
 

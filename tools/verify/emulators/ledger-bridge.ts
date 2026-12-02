@@ -7,7 +7,6 @@ import {
   answered,
   bundleBrowserShim,
   closeServers,
-  createTokenControlServer,
   injectScriptTag,
   isSameOriginLoopback,
   listenLoopback,
@@ -16,6 +15,7 @@ import {
   proxyToTarget,
   readBody,
   reply,
+  startTokenControlServer,
 } from './bridge-core'
 import {
   type AttemptPurpose,
@@ -491,7 +491,6 @@ export function speculosApdu(baseUrl: string, timeoutMs = APDU_TIMEOUT_MS): (apd
   }
 }
 
-/** The page with the shim's script tag before `</head>`, else before `</body>`, else at the end. */
 export function injectShim(html: string): string {
   return injectScriptTag(html, SHIM_FILE)
 }
@@ -708,7 +707,6 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   }
 
   let drivePort = 0
-  let controlPort = 0
 
   const ledgerRoute = async (req: IncomingMessage, res: ServerResponse, path: string): Promise<void> => {
     if (!isSameOriginLoopback(req, drivePort)) {
@@ -991,14 +989,11 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     reply(res, 404, 'unknown control route')
   }
 
-  const controlServer = createTokenControlServer({
+  drivePort = await listenLoopback(driveServer)
+  const { server: controlServer, port: controlPort } = await startTokenControlServer({
     token: options.token,
-    port: () => controlPort,
     onRequest: controlRoute,
   })
-
-  drivePort = await listenLoopback(driveServer)
-  controlPort = await listenLoopback(controlServer)
   return {
     drivePort,
     controlPort,

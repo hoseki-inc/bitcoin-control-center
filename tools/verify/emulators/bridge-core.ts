@@ -9,11 +9,6 @@ import { REPO_ROOT, boundPort } from '../run'
 
 export type ScriptInjectPosition = 'head-end' | 'head-start'
 
-/**
- * Inserts a `<script src="..."></script>` tag into an HTML document (idempotently).
- * `'head-end'` inserts before `</head>`, else before `</body>`, else at the end.
- * `'head-start'` inserts immediately after `<head...>`, falling back to `'head-end'`.
- */
 export function injectScriptTag(html: string, scriptPath: string, position: ScriptInjectPosition = 'head-end'): string {
   const tag = `<script src="${scriptPath}"></script>`
   if (html.includes(tag)) {
@@ -21,10 +16,11 @@ export function injectScriptTag(html: string, scriptPath: string, position: Scri
   }
   if (position === 'head-start') {
     const headOpen = /<head(?:\s[^>]*)?>/i.exec(html)
-    if (headOpen !== null) {
-      const insertAt = headOpen.index + headOpen[0].length
-      return `${html.slice(0, insertAt)}${tag}${html.slice(insertAt)}`
+    if (headOpen === null) {
+      throw new Error(`Refusing HTML without <head> for head-start script injection (${scriptPath})`)
     }
+    const insertAt = headOpen.index + headOpen[0].length
+    return `${html.slice(0, insertAt)}${tag}${html.slice(insertAt)}`
   }
   const at = /<\/head>/i.exec(html) ?? /<\/body>/i.exec(html)
   return at === null ? `${html}${tag}` : `${html.slice(0, at.index)}${tag}${html.slice(at.index)}`
@@ -47,7 +43,6 @@ function decodeBody(body: Buffer, encoding: string | undefined): Buffer | null {
   }
 }
 
-/** Header name and value pairs from Node's flat `rawHeaders`. */
 function headerPairs(raw: readonly string[]): Array<[string, string]> {
   const pairs: Array<[string, string]> = []
   for (let index = 0; index + 1 < raw.length; index += 2) {
@@ -56,7 +51,6 @@ function headerPairs(raw: readonly string[]): Array<[string, string]> {
   return pairs
 }
 
-/** Forwards one request to Sentinel and its answer back unchanged, except that an HTML page passes through `transformHtml`. */
 export function proxyToTarget(
   target: URL,
   req: IncomingMessage,
@@ -98,7 +92,14 @@ export function proxyToTarget(
           res.end(raw)
           return
         }
-        const body = Buffer.from(transformHtml(page.toString('utf8')))
+        let transformed: string
+        try {
+          transformed = transformHtml(page.toString('utf8'))
+        } catch (error) {
+          reply(res, 502, error instanceof Error ? error.message : String(error))
+          return
+        }
+        const body = Buffer.from(transformed)
         const kept = headerPairs(answer.rawHeaders).filter(
           ([name]) => !/^(?:content-length|content-encoding|transfer-encoding)$/i.test(name),
         )
@@ -178,15 +179,20 @@ export function isSameOriginLoopback(req: Pick<IncomingMessage, 'headers'>, port
 
 export interface TokenControlServerOptions {
   token: string
-  port: () => number
   onRequest: (req: IncomingMessage, res: ServerResponse) => Promise<void>
 }
 
-export function createTokenControlServer(options: TokenControlServerOptions): Server {
+export interface StartedTokenControlServer {
+  server: Server
+  port: number
+}
+
+export async function startTokenControlServer(options: TokenControlServerOptions): Promise<StartedTokenControlServer> {
   const expectedAuth = Buffer.from(`Bearer ${options.token}`)
-  return createServer((req, res) => {
+  let boundControlPort = 0
+  const server = createServer((req, res) => {
     const auth = Buffer.from(req.headers.authorization ?? '')
-    if (req.headers.origin !== undefined || loopbackHost(req, options.port()) === null) {
+    if (req.headers.origin !== undefined || loopbackHost(req, boundControlPort) === null) {
       reply(res, 403, 'the control API is not for web pages')
       return
     }
@@ -196,6 +202,8 @@ export function createTokenControlServer(options: TokenControlServerOptions): Se
     }
     void answered(res, 500, async () => options.onRequest(req, res))
   })
+  boundControlPort = await listenLoopback(server)
+  return { server, port: boundControlPort }
 }
 
 export async function listenLoopback(server: Server): Promise<number> {

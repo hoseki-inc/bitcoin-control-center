@@ -583,6 +583,11 @@ export function bridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'ledger-bridge.json')
 }
 
+/** Where the Trezor bridge writes its ports and token, readable only by this user. */
+export function trezorBridgeRecordFile(paths: RunPaths): string {
+  return join(paths.runDir, 'trezor-bridge.json')
+}
+
 /** Where a Trezor emulator's container token and API port are stored, readable only by this user. */
 export function trezorAgentRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-agent.json')
@@ -683,7 +688,9 @@ function trackingFor(paths: RunPaths): TrackingHandle {
     },
     forgetLedgerBridges: (gone) => {
       const goneKeys = new Set(
-        gone.filter((entry) => entry.name === 'ledger-bridge').map((entry) => `${entry.pid}:${entry.startedAt}`),
+        gone
+          .filter((entry) => entry.name === 'ledger-bridge' || entry.name === 'trezor-bridge')
+          .map((entry) => `${entry.name}:${entry.pid}:${entry.startedAt}`),
       )
       if (goneKeys.size === 0) {
         return
@@ -694,7 +701,11 @@ function trackingFor(paths: RunPaths): TrackingHandle {
       }
       if (existing.status === 'ok') {
         const kept = existing.value.filter(
-          (entry) => !(entry.name === 'ledger-bridge' && goneKeys.has(`${entry.pid}:${entry.startedAt}`)),
+          (entry) =>
+            !(
+              (entry.name === 'ledger-bridge' || entry.name === 'trezor-bridge') &&
+              goneKeys.has(`${entry.name}:${entry.pid}:${entry.startedAt}`)
+            ),
         )
         if (kept.length !== existing.value.length) {
           write(paths.processesFile, kept)
@@ -2573,6 +2584,7 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
   const confirmedStopped: RecordedProcess[] = []
   const confirmedGoneBridges: RecordedProcess[] = []
   let ledgerBridgeUnresolved = false
+  let trezorBridgeUnresolved = false
   for (const recorded of processes) {
     const outcome = await stop(recorded)
     if (outcome.state === 'unknown' || outcome.state === 'still-running') {
@@ -2580,15 +2592,20 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
       if (recorded.name === 'ledger-bridge') {
         ledgerBridgeUnresolved = true
       }
+      if (recorded.name === 'trezor-bridge') {
+        trezorBridgeUnresolved = true
+      }
     } else {
       confirmedStopped.push(recorded)
-      if (recorded.name === 'ledger-bridge') {
+      if (recorded.name === 'ledger-bridge' || recorded.name === 'trezor-bridge') {
         confirmedGoneBridges.push(recorded)
       }
     }
   }
   const removal = removeRunContainers(paths, tracking, {
-    select: (name) => !ledgerBridgeUnresolved || name !== 'emulator:ledger',
+    select: (name) =>
+      (!ledgerBridgeUnresolved || name !== 'emulator:ledger') &&
+      (!trezorBridgeUnresolved || name !== 'emulator:trezor'),
     remove: deps.removeContainer ?? removeContainer,
     docker: deps.docker ?? runDocker,
     log,

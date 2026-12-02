@@ -7,12 +7,17 @@ import { readArgs } from './args'
 import { VERIFY_PIN, sentinelClient, signIn } from './client'
 import { type KeptBridge, bridgeModeNow } from './emulators/ledger'
 import { startLedger } from './emulators/ledger-launch'
+import { trezorBridgeControl } from './emulators/trezor-bridge'
+import { startTrezor } from './emulators/trezor-launch'
 import { describeBundle } from './evidence-record'
 import { withLock } from './lock'
 import { ChildEnv, runToLog, startGroup } from './process'
 import { type LiveLedger, launchDecision, webBuildEnv } from './rules'
 import {
+  BridgeRecordSchema,
   type BundleProvenance,
+  DEFAULT_TREZOR_MODEL,
+  DEFAULT_TREZOR_SEED,
   EMULATOR_SEED_NAMES,
   EVIDENCE_ROOT,
   FakesRecordSchema,
@@ -21,6 +26,7 @@ import {
   REPO_ROOT,
   type RecordedProcess,
   type RunState,
+  TREZOR_MODELS,
   boundPort,
   buildStampAsync,
   canonicalizePath,
@@ -44,6 +50,7 @@ import {
   servesWebApp,
   stopProcess,
   trackHelperStats,
+  trezorBridgeRecordFile,
   verifyCapableBundleProblem,
   wait,
   withRunLock,
@@ -78,6 +85,7 @@ const { values } = readArgs({
   'release-tag': { type: 'string' },
   emulator: { type: 'string' },
   'ledger-model': { type: 'string' },
+  'trezor-model': { type: 'string' },
   'emulator-seed': { type: 'string' },
   'auto-approve': { type: 'boolean' },
 })
@@ -91,7 +99,8 @@ const setupPinInUi = values['setup-pin-in-ui'] === true
 const releaseTag = values['release-tag']
 const emulator = values.emulator
 const ledgerModel = values['ledger-model'] ?? 'flex'
-const emulatorSeed = values['emulator-seed'] ?? 'primary'
+const trezorModelInput = values['trezor-model'] ?? DEFAULT_TREZOR_MODEL
+const emulatorSeed = values['emulator-seed'] ?? (emulator === 'trezor' ? DEFAULT_TREZOR_SEED : 'primary')
 const autoApprove = values['auto-approve'] === true
 
 if (electron && desktop) {
@@ -107,21 +116,33 @@ if (desktop && pin) {
 if ((appPath !== undefined || setupPinInUi || releaseTag !== undefined) && !electron) {
   fail('--app, --setup-pin-in-ui, and --release-tag require --electron.')
 }
-if (emulator !== undefined && emulator !== 'ledger') {
-  fail(`--emulator ${emulator} is not available; only --emulator ledger is.`)
+if (emulator !== undefined && emulator !== 'ledger' && emulator !== 'trezor') {
+  fail(`--emulator ${emulator} is not available; expected --emulator ledger or --emulator trezor.`)
 }
 if (
   emulator === undefined &&
-  (values['ledger-model'] !== undefined || values['emulator-seed'] !== undefined || autoApprove)
+  (values['ledger-model'] !== undefined ||
+    values['trezor-model'] !== undefined ||
+    values['emulator-seed'] !== undefined ||
+    autoApprove)
 ) {
-  fail('--ledger-model, --emulator-seed and --auto-approve require --emulator ledger.')
+  fail('--ledger-model, --trezor-model, --emulator-seed and --auto-approve require --emulator ledger|trezor.')
+}
+if (emulator === 'ledger' && values['trezor-model'] !== undefined) {
+  fail('--trezor-model requires --emulator trezor.')
+}
+if (emulator === 'trezor' && values['ledger-model'] !== undefined) {
+  fail('--ledger-model requires --emulator ledger.')
 }
 if (emulator !== undefined && electron) {
-  fail('--emulator does not combine with --electron yet: the packaged app reaches the Ledger in a later change.')
+  fail('--emulator does not combine with --electron yet: the packaged app reaches emulators in a later change.')
 }
 const model =
   LEDGER_MODELS.find((candidate) => candidate === ledgerModel) ??
   fail(`--ledger-model must be ${LEDGER_MODELS.join(' or ')}.`)
+const trezorModel =
+  TREZOR_MODELS.find((candidate) => candidate === trezorModelInput) ??
+  fail(`--trezor-model must be ${TREZOR_MODELS.join(', ')}.`)
 const seed =
   EMULATOR_SEED_NAMES.find((candidate) => candidate === emulatorSeed) ??
   fail(`--emulator-seed must be ${EMULATOR_SEED_NAMES.join(', ')}.`)
@@ -156,8 +177,35 @@ async function liveLedger(state: RunState): Promise<LiveLedger> {
   return 'mode' in now ? { ...live, mode: now.mode } : { ...live, mode: 'unknown', problem: now.problem }
 }
 
+/** The live run's Trezor, with its bridge's mode as the bridge reports it now. */
+async function liveTrezor(state: RunState): Promise<LiveLedger> {
+  const trezor = state.emulators?.find((entry) => entry.device === 'trezor')
+  if (trezor === undefined) {
+    return null
+  }
+  const { bridge } = trezor
+  const live = { model: trezor.model ?? 'unknown', seed: trezor.seed }
+  if (bridge === undefined) {
+    return { ...live, mode: null }
+  }
+  const record = readJsonFile(BridgeRecordSchema, trezorBridgeRecordFile(paths))
+  if (record.status !== 'ok' || record.value.pid !== bridge.pid || record.value.controlPort !== bridge.controlPort) {
+    return { ...live, mode: 'unknown', problem: 'bridge record missing or mismatched' }
+  }
+  const ownership = ownsProcessOnPort(bridge, bridge.controlPort)
+  if (!ownership.processOurs || !ownership.portOwned) {
+    return { ...live, mode: 'unknown', problem: 'bridge process does not hold its control port' }
+  }
+  try {
+    const status = await trezorBridgeControl(record.value, 3_000).status()
+    return { ...live, mode: status.mode }
+  } catch (error) {
+    return { ...live, mode: 'unknown', problem: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 const decisionInput: Parameters<typeof launchDecision>[0] = {
-  alive: alive === null ? null : { ...alive, ledger: await liveLedger(alive) },
+  alive: alive === null ? null : { ...alive, ledger: await liveLedger(alive), trezor: await liveTrezor(alive) },
   folderExists: existsSync(paths.runDir),
   evidenceExists: existsSync(join(EVIDENCE_ROOT, runId)),
   fresh,
@@ -170,11 +218,16 @@ const decisionInput: Parameters<typeof launchDecision>[0] = {
 if (emulator === 'ledger') {
   decisionInput.ledger = { model, seed, autoApprove }
 }
+if (emulator === 'trezor') {
+  decisionInput.trezor = { model: trezorModel, seed, autoApprove }
+}
 const decision = launchDecision(decisionInput)
 if (decision.action === 'running' && alive) {
-  const drive = alive.emulators?.find((entry) => entry.bridge !== undefined)?.bridge?.url
+  const driveEntry = alive.emulators?.find((entry) => entry.bridge !== undefined)
+  const drive = driveEntry?.bridge?.url
+  const deviceName = driveEntry?.device === 'trezor' ? 'Trezor' : 'Ledger'
   console.log(
-    `Run ${runId} is already running at ${alive.url}${alive.fresh ? ' (fresh: no seed)' : ''}${alive.electron ? ' (electron)' : ''}${alive.desktop ? ' (desktop)' : ''}${alive.pin ? ' (PIN)' : ''}${alive.setupPinInUi ? ' (PIN setup in UI)' : ''}${drive === undefined ? '' : `; open ${drive} to reach its Ledger`}`,
+    `Run ${runId} is already running at ${alive.url}${alive.fresh ? ' (fresh: no seed)' : ''}${alive.electron ? ' (electron)' : ''}${alive.desktop ? ' (desktop)' : ''}${alive.pin ? ' (PIN)' : ''}${alive.setupPinInUi ? ' (PIN setup in UI)' : ''}${drive === undefined ? '' : `; open ${drive} to reach its ${deviceName}`}`,
   )
   process.exit(0)
 }
@@ -207,6 +260,7 @@ async function stopEverything(message: string, keptBridge?: KeptBridge): Promise
       all.findIndex((other) => other.pid === entry.pid && other.startedAt === entry.startedAt) === index,
   )
   let unresolvedLedgerBridge = keptBridge !== undefined
+  let unresolvedTrezorBridge = false
   const keptBridgePids: number[] = []
   if (keptBridge !== undefined) {
     keptBridgePids.push(keptBridge.pid)
@@ -218,8 +272,12 @@ async function stopEverything(message: string, keptBridge?: KeptBridge): Promise
     const outcome = await stopProcess(recordedProcess)
     if (outcome.state === 'unknown' || outcome.state === 'still-running') {
       console.error(`${recordedProcess.name} (PID ${recordedProcess.pid}): ${outcome.detail}`)
-      if (recordedProcess.name === 'ledger-bridge') {
-        unresolvedLedgerBridge = true
+      if (recordedProcess.name === 'ledger-bridge' || recordedProcess.name === 'trezor-bridge') {
+        if (recordedProcess.name === 'ledger-bridge') {
+          unresolvedLedgerBridge = true
+        } else {
+          unresolvedTrezorBridge = true
+        }
         if (!keptBridgePids.includes(recordedProcess.pid)) {
           keptBridgePids.push(recordedProcess.pid)
         }
@@ -231,7 +289,9 @@ async function stopEverything(message: string, keptBridge?: KeptBridge): Promise
     try {
       const { errors } = await withRunLock(paths, (tracking) =>
         removeRunContainers(paths, tracking, {
-          select: (name) => !unresolvedLedgerBridge || name !== 'emulator:ledger',
+          select: (name) =>
+            (!unresolvedLedgerBridge || name !== 'emulator:ledger') &&
+            (!unresolvedTrezorBridge || name !== 'emulator:trezor'),
         }),
       )
       for (const error of errors) {
@@ -760,7 +820,7 @@ try {
     fakes: { ...fakesProcess, ...fakes },
   }
   await writeRunState(paths, state)
-  let ledger = ''
+  let emulatorSummary = ''
   if (emulator === 'ledger') {
     const ledgerStart = await startLedger(paths, {
       model,
@@ -773,12 +833,22 @@ try {
           ledgerStart.unwrapErr().bridgeKept,
         )
       : ledgerStart.unwrap()
-    ledger = `\n  ledger: ${model}, seed ${seed}, ${autoApprove ? 'auto-approve' : 'manual'}${bridge === undefined ? '' : `\n  open:  ${bridge.url} (reaches the Ledger; ${url} does not)`}`
+    emulatorSummary = `\n  ledger: ${model}, seed ${seed}, ${autoApprove ? 'auto-approve' : 'manual'}${bridge === undefined ? '' : `\n  open:  ${bridge.url} (reaches the Ledger; ${url} does not)`}`
+  } else if (emulator === 'trezor') {
+    const trezorStart = await startTrezor(paths, {
+      model: trezorModel,
+      seed,
+      bridge: { mode: autoApprove ? 'auto' : 'manual', target: url },
+    })
+    const { bridge } = trezorStart.isErr()
+      ? await abort(`The Trezor emulator did not start: ${trezorStart.unwrapErr()}`)
+      : trezorStart.unwrap()
+    emulatorSummary = `\n  trezor: ${trezorModel}, seed ${seed}, ${autoApprove ? 'auto-approve' : 'manual'}${bridge === undefined ? '' : `\n  open:  ${bridge.url} (reaches the Trezor; ${url} does not)`}`
   }
   console.log(`
 Run ${runId} is ready at ${url}${fresh ? ' (fresh: no seed)' : ''}${desktop ? ' (desktop)' : ''}${pin ? ` (PIN ${VERIFY_PIN})` : ''}
   data:  ${paths.dataDir}
-  logs:  ${paths.logsDir}${ledger}
+  logs:  ${paths.logsDir}${emulatorSummary}
 Next: ${fresh ? '' : `${HELPER} seed --run ${runId}\n      `}${HELPER} doctor --run ${runId}`)
 } catch (error) {
   await abort(`Launch failed: ${error instanceof Error ? error.message : String(error)}`)

@@ -9,7 +9,8 @@
     "electron": "Needs helpers/verify launch --electron: the packaged macOS Electron app with its own scratch data folder, driven over CDP (or helpers/verify smoke).",
     "packaged": "Needs helpers/verify launch --electron: a packaged macOS desktop build (use --release-tag <tag> for release-notice flows).",
     "ledger-emulator": "Needs helpers/verify launch --emulator ledger: a Speculos Ledger and its bridge (with emulator fault and disconnect for failures), driven from the bridge's drive URL.",
-    "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Trezor, Coldcard, multisig signing, or a Ledger in the packaged app.",
+    "trezor-emulator": "Needs helpers/verify launch --emulator trezor: a Trezor core emulator and its local Suite stand-in bridge, driven from the bridge's drive URL.",
+    "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Coldcard, multisig signing, or hardware wallets in the packaged app.",
     "camera": "Needs QR camera input.",
     "exchange-fake": "Needs a local fake of the exchange APIs; Sentinel calls the real hosts today.",
     "outside": "Reaches a real outside service. Check the link or request, never load it.",
@@ -142,15 +143,20 @@
             {
               "id": "trezor-details",
               "kind": "happy",
-              "does": "Show Trezor Device Details prints the Trezor's label and model as JSON"
+              "does": "Show Trezor Device Details prints the Trezor's label and model as JSON",
+              "needs": "trezor-emulator"
             },
             {
               "id": "trezor-error",
               "kind": "failure",
-              "does": "Prints an error when the Trezor cannot be read"
+              "does": "Prints an error when the Trezor cannot be read",
+              "needs": "trezor-emulator"
             }
           ],
-          "recipes": [{ "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] }]
+          "recipes": [
+            { "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] },
+            { "file": "hardware-test-page-trezor.md", "proves": ["trezor-details"], "driver": "scripted" }
+          ]
         }
       ]
     },

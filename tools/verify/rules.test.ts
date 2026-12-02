@@ -979,6 +979,41 @@ describe('parseEmulatorCommand', () => {
     assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'ledger', mode: 'locked' }).ok, false)
     assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor', seed: 'bogus' }).ok, false)
   })
+
+  it('parses Trezor --bridge/--auto-approve and emulator pick with account/index/cancel', () => {
+    assert.deepEqual(
+      parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor', bridge: true, autoApprove: true }),
+      {
+        ok: true,
+        command: { action: 'start', device: 'trezor', seed: 'secondary', model: 'safe5', bridge: 'auto' },
+      },
+    )
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'coldcard', bridge: true }).ok, false)
+    assert.deepEqual(
+      parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', account: 'segwit', index: '2' }),
+      {
+        ok: true,
+        command: { action: 'pick', device: 'trezor', cancel: false, accountType: 'segwit', index: 2 },
+      },
+    )
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', cancel: true }), {
+      ok: true,
+      command: { action: 'pick', device: 'trezor', cancel: true },
+    })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'ledger', account: 'normal' }).ok, false)
+    assert.equal(
+      parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', account: 'normal', cancel: true }).ok,
+      false,
+    )
+    assert.equal(
+      parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', account: 'normal', index: '-1' }).ok,
+      false,
+    )
+    assert.equal(
+      parseEmulatorCommand({ ...emptyInput, action: 'status', device: 'trezor', account: 'normal' }).ok,
+      false,
+    )
+  })
 })
 
 describe('emulator screenshot destination', () => {

@@ -5,6 +5,7 @@ import type { BridgeMode } from './emulators/ledger-bridge'
 import { LEDGER_BUTTONS, type LedgerButton } from './emulators/ledger-driver'
 import { LEDGER_FAULTS, type LedgerFault, isLedgerFault } from './emulators/ledger-fault'
 import { TREZOR_BUTTONS, type TrezorButton } from './emulators/trezor-driver'
+import { TREZOR_PICK_ACCOUNT_TYPES, type TrezorPickAccountType } from './emulators/trezor-suite'
 import { ChildEnv } from './process'
 import {
   type ContainerInspectResult,
@@ -37,7 +38,15 @@ const MapSchema = z.object({
         z.object({
           id: z.string(),
           subFeatures: z.array(z.object({ id: z.string() })),
-          recipes: z.array(z.object({ file: z.string(), proves: z.array(z.string()) })).optional(),
+          recipes: z
+            .array(
+              z.object({
+                file: z.string(),
+                proves: z.array(z.string()),
+                driver: z.enum(['scripted', 'agent']).optional(),
+              }),
+            )
+            .optional(),
         }),
       ),
     }),
@@ -49,6 +58,7 @@ export interface Recipe {
   id: string
   feature: string
   proves: string[]
+  driver?: 'scripted' | 'agent'
   /** Null when the recipe is sound; otherwise what is wrong with its map entry or file. */
   problem: string | null
 }
@@ -98,6 +108,7 @@ export function readRecipes(file = MAP_FILE, dir = FEATURES_DIR): Map<string, Re
         id: recipe.file.replace(/\.md$/, ''),
         feature: feature.id,
         proves: recipe.proves,
+        driver: recipe.driver ?? 'scripted',
         problem: recipeProblem(recipe.file, recipe.proves, subFeatures, dir),
       }))
     }),
@@ -320,6 +331,8 @@ export function launchDecision(run: {
     releaseTag?: string
     /** The run's Ledger, or null when it has none. */
     ledger?: LiveLedger
+    /** The run's Trezor, or null when it has none. */
+    trezor?: LiveLedger
   } | null
   folderExists: boolean
   evidenceExists: boolean
@@ -331,6 +344,8 @@ export function launchDecision(run: {
   releaseTag?: string
   /** What `--emulator ledger` asked for; undefined without the flag. */
   ledger?: LaunchLedger & { autoApprove: boolean }
+  /** What `--emulator trezor` asked for; undefined without the flag. */
+  trezor?: LaunchLedger & { autoApprove: boolean }
 }): LaunchDecision {
   if (run.alive !== null) {
     if (run.fresh && !run.alive.fresh) {
@@ -359,9 +374,15 @@ export function launchDecision(run: {
     if (run.releaseTag !== run.alive.releaseTag) {
       return { action: 'refuse', reason: 'is already running with a different --release-tag. Launch a new run ID.' }
     }
-    const ledgerProblem = run.ledger === undefined ? null : ledgerMismatch(run.ledger, run.alive.ledger ?? null)
+    const ledgerProblem =
+      run.ledger === undefined ? null : emulatorMismatch('Ledger', 'ledger', run.ledger, run.alive.ledger ?? null)
     if (ledgerProblem !== null) {
       return { action: 'refuse', reason: ledgerProblem }
+    }
+    const trezorProblem =
+      run.trezor === undefined ? null : emulatorMismatch('Trezor', 'trezor', run.trezor, run.alive.trezor ?? null)
+    if (trezorProblem !== null) {
+      return { action: 'refuse', reason: trezorProblem }
     }
     return { action: 'running' }
   }
@@ -374,26 +395,30 @@ export function launchDecision(run: {
   return { action: 'start' }
 }
 
-/** Why a live run's Ledger is not the one `--emulator ledger` asked for, or null when it is. */
-function ledgerMismatch(wanted: LaunchLedger & { autoApprove: boolean }, live: LiveLedger): string | null {
-  const asked = `the requested Ledger ${wanted.model} with seed ${wanted.seed}${wanted.autoApprove ? ' and --auto-approve' : ''}`
+/** Why a live run's emulator is not the one `--emulator <device>` asked for, or null when it is. */
+function emulatorMismatch(
+  label: 'Ledger' | 'Trezor',
+  device: 'ledger' | 'trezor',
+  wanted: LaunchLedger & { autoApprove: boolean },
+  live: LiveLedger,
+): string | null {
+  const asked = `the requested ${label} ${wanted.model} with seed ${wanted.seed}${wanted.autoApprove ? ' and --auto-approve' : ''}`
   const newRun = 'Launch a new run ID.'
   if (live === null) {
-    return `is already running with no Ledger, not ${asked}. ${newRun}`
+    return `is already running with no ${label}, not ${asked}. ${newRun}`
   }
   if (live.model !== wanted.model || live.seed !== wanted.seed) {
-    return `is already running a Ledger ${live.model} with seed ${live.seed}, not ${asked}. ${newRun}`
+    return `is already running a ${label} ${live.model} with seed ${live.seed}, not ${asked}. ${newRun}`
   }
-  // An explicit request needs a bridge the browser can reach: one that is missing or dead can't be opened.
-  const restart = `Stop the Ledger and start it again with emulator start --device ledger --bridge, or launch a new run ID.`
+  const restart = `Stop the ${label} and start it again with emulator start --device ${device} --bridge, or launch a new run ID.`
   if (live.mode === null) {
-    return `is already running a Ledger ${live.model} with seed ${live.seed} but no bridge, so the app can't reach it. ${restart}`
+    return `is already running a ${label} ${live.model} with seed ${live.seed} but no bridge, so the app can't reach it. ${restart}`
   }
   if (live.mode === 'unknown') {
-    return `is already running a Ledger ${live.model} with seed ${live.seed} whose bridge does not answer (${live.problem ?? 'no detail'}). ${restart}`
+    return `is already running a ${label} ${live.model} with seed ${live.seed} whose bridge does not answer (${live.problem ?? 'no detail'}). ${restart}`
   }
   if (wanted.autoApprove && live.mode !== 'auto') {
-    return `is already running its Ledger bridge in ${live.mode} mode, not ${asked}. ${newRun}`
+    return `is already running its ${label} bridge in ${live.mode} mode, not ${asked}. ${newRun}`
   }
   return null
 }
@@ -620,6 +645,7 @@ export const EMULATOR_ACTIONS = [
   'status',
   'press',
   'reject',
+  'pick',
   'screenshot',
   'disconnect',
   'fault',
@@ -637,6 +663,9 @@ export interface EmulatorCommandInput {
   autoApprove?: boolean | undefined
   recipe?: string | undefined
   step?: string | undefined
+  account?: string | undefined
+  index?: string | undefined
+  cancel?: boolean | undefined
 }
 
 export type EmulatorCommand =
@@ -654,6 +683,18 @@ export type EmulatorCommand =
   | { action: 'press'; device: 'trezor'; button: TrezorButton | undefined }
   | { action: 'press'; device: 'coldcard'; button: string | undefined }
   | { action: 'reject'; device: EmulatorDevice }
+  | {
+      action: 'pick'
+      device: 'trezor'
+      cancel: true
+    }
+  | {
+      action: 'pick'
+      device: 'trezor'
+      cancel: false
+      accountType: TrezorPickAccountType
+      index: number
+    }
   | { action: 'screenshot'; device: EmulatorDevice; recipe: string | undefined; step: string }
   | { action: 'disconnect'; device: EmulatorDevice }
   | { action: 'fault'; device: 'ledger'; mode: LedgerFault }
@@ -706,6 +747,9 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
   if ((input.recipe !== undefined || input.step !== undefined) && input.action !== 'screenshot') {
     return { ok: false, error: '--recipe and --step are only valid with emulator screenshot' }
   }
+  if ((input.account !== undefined || input.index !== undefined || input.cancel === true) && input.action !== 'pick') {
+    return { ok: false, error: '--account, --index and --cancel are only valid with emulator pick' }
+  }
 
   if (input.action === 'status') {
     if (input.device !== undefined && !isEmulatorDevice(input.device)) {
@@ -742,15 +786,16 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
         const bridge = input.bridge === true ? (input.autoApprove === true ? 'auto' : 'manual') : null
         return { ok: true, command: { action: 'start', device: 'ledger', seed, model, bridge } }
       }
-      if (input.bridge === true) {
-        return { ok: false, error: '--bridge is only for the Ledger' }
-      }
       if (input.device === 'trezor') {
         const model = input.model ?? DEFAULT_TREZOR_MODEL
         if (!isTrezorModel(model)) {
           return { ok: false, error: `Unknown Trezor --model ${model}. Expected: ${TREZOR_MODELS.join('|')}` }
         }
-        return { ok: true, command: { action: 'start', device: 'trezor', seed, model, bridge: null } }
+        const bridge = input.bridge === true ? (input.autoApprove === true ? 'auto' : 'manual') : null
+        return { ok: true, command: { action: 'start', device: 'trezor', seed, model, bridge } }
+      }
+      if (input.bridge === true) {
+        return { ok: false, error: '--bridge is only for Ledger and Trezor' }
       }
       return { ok: true, command: { action: 'start', device: input.device, seed, model: input.model, bridge: null } }
     }
@@ -790,6 +835,30 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
     }
     case 'reject':
       return { ok: true, command: { action: 'reject', device: input.device } }
+    case 'pick': {
+      if (input.device !== 'trezor') {
+        return { ok: false, error: 'emulator pick is only for --device trezor' }
+      }
+      if (input.cancel === true) {
+        if (input.account !== undefined || input.index !== undefined) {
+          return { ok: false, error: '--cancel cannot be combined with --account or --index' }
+        }
+        return { ok: true, command: { action: 'pick', device: 'trezor', cancel: true } }
+      }
+      const accountType = TREZOR_PICK_ACCOUNT_TYPES.find((candidate) => candidate === input.account)
+      if (accountType === undefined) {
+        return {
+          ok: false,
+          error: `emulator pick needs --account ${TREZOR_PICK_ACCOUNT_TYPES.join('|')} or --cancel`,
+        }
+      }
+      const rawIndex = input.index ?? '0'
+      const parsedIndex = Number(rawIndex)
+      if (!/^\d+$/.test(rawIndex) || !Number.isSafeInteger(parsedIndex)) {
+        return { ok: false, error: `--index must be a non-negative integer, got ${rawIndex}` }
+      }
+      return { ok: true, command: { action: 'pick', device: 'trezor', cancel: false, accountType, index: parsedIndex } }
+    }
     case 'disconnect':
       return { ok: true, command: { action: 'disconnect', device: input.device } }
     case 'fault': {

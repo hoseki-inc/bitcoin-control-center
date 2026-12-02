@@ -520,6 +520,9 @@ class EmulatorRuntime:
         with self.debug_lock:
             self.debug.press_no(wait=False)
             layout = self.debug.read_layout()
+            if MODEL_HINT == "T2T1" and layout.main_component() == "IconDialog":
+                self.debug.press_yes(wait=False)
+                layout = self.debug.read_layout()
             return {"ok": True, "screen": self._layout_dict(layout)}
 
     def shutdown(self) -> None:
@@ -579,7 +582,7 @@ def make_handler(rt: EmulatorRuntime) -> type[BaseHTTPRequestHandler]:
             elif isinstance(exc, TrezorFailure):
                 code_name = exc.code.name if hasattr(exc.code, "name") else str(exc.code)
                 self._send_json(400, {"error": exc.message or str(exc), "code": code_name})
-            elif isinstance(exc, ValueError):
+            elif isinstance(exc, (ValueError, KeyError)):
                 self._send_json(400, {"error": str(exc)})
             else:
                 self._send_json(500, {"error": str(exc)})

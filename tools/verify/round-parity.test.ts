@@ -672,4 +672,22 @@ describe('round-parity', () => {
       )
     })
   })
+
+  it('routes hardware-test-page-trezor to the trezor lane and fails if the port 21335 decoy logs a connection', () => {
+    const mapped = loadMappedRecipeIds()
+    assert.equal(mapped.includes('hardware-test-page-trezor'), true)
+    assert.equal(laneForRecipe('hardware-test-page-trezor'), 'trezor')
+    withPassingInput(mapped, (input) => {
+      input.leftovers.decoyPort21335Connections = 0
+      assert.equal(evaluateRoundParity(input).ok, true)
+
+      input.leftovers.decoyPort21335Connections = 1
+      const leaked = evaluateRoundParity(input)
+      assert.equal(leaked.ok, false)
+      assert.equal(
+        leaked.failures.some((line) => line.includes('Port 21335 decoy received 1 connection')),
+        true,
+      )
+    })
+  })
 })

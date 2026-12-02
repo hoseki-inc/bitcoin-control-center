@@ -11,6 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { type Server as TcpServer, createServer as createTcpServer } from 'node:net'
 import { loadavg, cpus as osCpus, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
@@ -56,7 +57,13 @@ import {
   runStaleProcessExercise,
   runUnconfirmedStopExercise,
 } from './round-drivers/recipes-ledger'
-import { LEDGER_MAPPED_RECIPES, getStandardDriver, launchSpecForMappedRecipe } from './round-drivers/registry'
+import { runHardwareTestPageTrezorRecipe } from './round-drivers/recipes-trezor'
+import {
+  LEDGER_MAPPED_RECIPES,
+  TREZOR_MAPPED_RECIPES,
+  getStandardDriver,
+  launchSpecForMappedRecipe,
+} from './round-drivers/registry'
 import {
   EXTRA_RECIPES_WITHOUT_HEALTHY_DOCTOR,
   type GateName,
@@ -193,7 +200,7 @@ const RunLedgerEntrySchema = z.object({
   recipe: z.string(),
   variant: z.string(),
   phase: z.enum(['touched', 'manual', 'failure', 'smoke', 'regression', 'shutdown']),
-  lane: z.enum(['web', 'ledger', 'electron']),
+  lane: z.enum(['web', 'ledger', 'trezor', 'electron']),
   result: z.enum(['Verified', 'Failed']),
   reason: z.string(),
   durationMs: z.number(),
@@ -300,6 +307,7 @@ export interface RoundOptions {
   outDir: string
   webConcurrency: number
   ledgerConcurrency: number
+  trezorConcurrency?: number
   electronConcurrency: number
   laneCapsInfo?: HostLaneCapsInfo
   compareBaselinePath?: string
@@ -323,6 +331,7 @@ export interface PhaseTiming {
 export interface RoundSummaryOptions {
   webConcurrency: number
   ledgerConcurrency: number
+  trezorConcurrency?: number
   electronConcurrency: number
   onlyRecipes?: readonly string[]
   skipGates: boolean
@@ -1786,6 +1795,7 @@ export const RECIPE_CEILING_MS = {
   'desktop-web-shutdown': DEFAULT_JOURNEY_CEILING_MS,
   'duplicate-launch': DEFAULT_JOURNEY_CEILING_MS,
   'hardware-test-page': DEFAULT_JOURNEY_CEILING_MS,
+  'hardware-test-page-trezor': DEFAULT_JOURNEY_CEILING_MS,
   'help-link': DEFAULT_JOURNEY_CEILING_MS,
   'home-empty-states': DEFAULT_JOURNEY_CEILING_MS,
   'home-no-price': DEFAULT_JOURNEY_CEILING_MS,
@@ -1948,7 +1958,7 @@ export async function launchManagedChromium(): Promise<ManagedBrowser> {
     handleSIGINT: false,
     handleSIGTERM: false,
     handleSIGHUP: false,
-    args: ['--disable-background-networking', '--no-first-run'],
+    args: ['--disable-background-networking', '--no-first-run', '--host-resolver-rules=MAP *.trezor.io ~NOTFOUND'],
   }
   if (executablePath !== undefined) {
     launchOptions.executablePath = executablePath
@@ -2372,6 +2382,42 @@ async function executePlannedRun(
             await runHelperChecked(['doctor', '--run', runId], helperOpts())
             doctorPassed = true
           }
+        } else if (TREZOR_MAPPED_RECIPES.has(recipe)) {
+          const launchFlags = [
+            'launch',
+            '--emulator',
+            'trezor',
+            '--trezor-model',
+            'safe5',
+            '--auto-approve',
+            '--run',
+            runId,
+          ]
+          const launchOut = await runHelperChecked(launchFlags, helperOpts())
+          log(launchOut.trim())
+          snapshotRun()
+          await runHelperChecked(['seed', '--run', runId], helperOpts())
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          await runHelperChecked(['evidence', 'start', '--run', runId], helperOpts())
+          const urlMatch = /open:\s*(http:\/\/\S+)/i.exec(launchOut)
+          const driveUrl = urlMatch?.[1]?.replace(/\/$/, '') ?? ''
+          const exCtx = {
+            runId,
+            driveUrl,
+            log,
+            sharedBrowser,
+            onSpawn,
+            onBrowser: tracker.onBrowser,
+            onBrowserClosed: tracker.onBrowserClosed,
+            onTrackRunState: snapshotRun,
+            onRecipeCompleted: disarm,
+            journeyBudget: { startedAtMs: journeyStartedAtMs, timeoutMs: runWatchdogMs },
+          }
+          if (recipe === 'hardware-test-page-trezor') {
+            await runHardwareTestPageTrezorRecipe(exCtx)
+          }
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          doctorPassed = true
         } else {
           const spec = launchSpecForMappedRecipe(recipe, appBundle)
           const launchArgs = ['launch', ...spec.flags, '--run', runId]
@@ -3076,9 +3122,15 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   if (hasInjection) {
     partialReasons.push('diagnostic --inject-* active')
   }
-  if (options.webConcurrency > 6 || options.ledgerConcurrency > 3 || options.electronConcurrency > 2) {
+  const trezorConcurrency = options.trezorConcurrency ?? options.ledgerConcurrency
+  if (
+    options.webConcurrency > 6 ||
+    options.ledgerConcurrency > 3 ||
+    trezorConcurrency > 3 ||
+    options.electronConcurrency > 2
+  ) {
     partialReasons.push(
-      `concurrency above defaults (web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, electron=${options.electronConcurrency})`,
+      `concurrency above defaults (web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency})`,
     )
   }
   if (options.allowPartial === true && partialReasons.length === 0) {
@@ -3095,6 +3147,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   const summaryOptions: RoundSummaryOptions = {
     webConcurrency: options.webConcurrency,
     ledgerConcurrency: options.ledgerConcurrency,
+    trezorConcurrency,
     electronConcurrency: options.electronConcurrency,
     onlyRecipes: options.onlyRecipes,
     skipGates: options.skipGates === true,
@@ -3467,6 +3520,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     }
 
     const stallProbe = createStallProbe()
+    let decoyConnections: number | undefined
+    let decoyNote: string | undefined
     const roundSpawnsBefore = processSpawnCount()
     if (!isAborted()) {
       const s4Start = utcNow()
@@ -3474,10 +3529,31 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       const appBundle = packageBuild?.appBundle ?? DEFAULT_APP_BUNDLE
       const webItems = selectedPlanned.filter((item) => item.lane === 'web')
       const ledgerItems = selectedPlanned.filter((item) => item.lane === 'ledger')
+      const trezorItems = selectedPlanned.filter((item) => item.lane === 'trezor')
       const electronItems = selectedPlanned.filter((item) => item.lane === 'electron')
       const smokeItems = electronItems.filter((item) => item.recipe === 'packaged-smoke')
       const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
       let smokePhaseTiming: PhaseTiming | undefined
+
+      let decoyServer: TcpServer | null = null
+      decoyConnections = 0
+      try {
+        const candidate = createTcpServer((socket) => {
+          decoyConnections = (decoyConnections ?? 0) + 1
+          socket.destroy()
+        })
+        await new Promise<void>((resolveBind, rejectBind) => {
+          candidate.once('error', rejectBind)
+          candidate.listen(21_335, '127.0.0.1', () => {
+            candidate.off('error', rejectBind)
+            resolveBind()
+          })
+        })
+        decoyServer = candidate
+      } catch (err) {
+        const code = err instanceof Error && 'code' in err ? String(err.code) : 'unknown'
+        decoyNote = `port 21335 unavailable on host (${code})`
+      }
 
       stallProbe.start()
       try {
@@ -3501,6 +3577,21 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             'ledger',
             ledgerItems,
             options.ledgerConcurrency,
+            options,
+            appBundle,
+            startCodeBuild.tree,
+            startedRunIds,
+            allPorts,
+            allPids,
+            abortRef,
+            tracker,
+            mappedSet,
+            stallProbe,
+          ),
+          runLanePool(
+            'trezor',
+            trezorItems,
+            trezorConcurrency,
             options,
             appBundle,
             startCodeBuild.tree,
@@ -3544,7 +3635,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           }),
         ])
         phaseTimings.push({
-          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, electron=${options.electronConcurrency})`,
+          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + trezorItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency})`,
           durationMs: Date.now() - s4T0,
           startedAt: s4Start,
           finishedAt: utcNow(),
@@ -3554,6 +3645,13 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         }
       } finally {
         stallProbe.stop()
+        if (decoyServer !== null) {
+          await new Promise<void>((done) => {
+            decoyServer.close(() => {
+              done()
+            })
+          })
+        }
       }
     }
 
@@ -3618,8 +3716,15 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       concurrency: {
         web: options.webConcurrency,
         ledger: options.ledgerConcurrency,
+        trezor: trezorConcurrency,
         electron: options.electronConcurrency,
       },
+    }
+    if (decoyConnections !== undefined) {
+      leftovers.decoyPort21335Connections = decoyConnections
+    }
+    if (decoyNote !== undefined) {
+      leftovers.decoyPort21335Note = decoyNote
     }
 
     const isSelectedScope = options.onlyRecipes !== undefined
