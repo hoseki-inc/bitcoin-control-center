@@ -950,17 +950,31 @@ describe('control port', { timeout: 20_000 }, () => {
     }
 
     await withPromptingBridge('manual', async ({ device, drive, control }) => {
-      device.tapMs = 120
+      device.tapMs = 15
       const session = await openSession(drive)
       const pending = postApdu(drive, session, 'e11000000100')
       await until(() => device.shown(), 'prompt shown')
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
       const manualApprove = control.press()
-      await until(() => device.presses.includes('next'), 'first navigation step')
+      await until(() => holds.length > 0, 'first navigation step armed hold')
+      const [holdAfterFirstNav] = holds
+      assert.ok(holdAfterFirstNav !== undefined)
+      await holdAfterFirstNav.reached
       const disc = await control.disconnect()
       assert.equal(disc.attached, false)
+      holdAfterFirstNav.release()
       const stopped = await manualApprove
       assert.equal(stopped.kind, 'uncertain')
-      assert.ok(stopped.tapsSent >= 1 && stopped.tapsSent <= 2)
+      assert.equal(
+        stopped.tapsSent,
+        1,
+        `expected exactly 1 tap sent before disconnect, got tapsSent=${String(stopped.tapsSent)}`,
+      )
       assert.deepEqual(stopped.last, { purpose: 'navigate', ack: 'acked' })
       assert.deepEqual(await pending.answer, { status: 409, text: 'the Ledger was disconnected' })
       await until(() => device.presses.includes('Yes, reject'), 'background reject runs once')
@@ -1688,12 +1702,23 @@ describe('bridge driving', { timeout: 30_000 }, () => {
   })
 
   it('calls off an auto approval whose page leaves mid-drive, and rejects the prompt instead', async () => {
-    await withPromptingBridge('auto', async ({ device, drive }) => {
-      device.tapMs = 150
+    await withPromptingBridge('auto', async ({ bridge, device, drive }) => {
+      device.tapMs = 15
       const session = await openSession(drive)
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
       const left = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
-      await until(() => device.presses.includes('next'), 'the auto drive to start')
+      await until(() => holds.length > 0, 'the auto drive to start')
+      const [holdAfterFirstNav] = holds
+      assert.ok(holdAfterFirstNav !== undefined)
+      await holdAfterFirstNav.reached
       left.drop()
+      await until(() => bridge.queue.current()?.aborted === true, 'bridge observed page abort')
+      holdAfterFirstNav.release()
       await until(() => device.presses.includes('Yes, reject'), 'the reject')
       assert.equal(device.presses.includes('Hold to sign'), false)
       assert.equal(device.presses.filter((press) => press === 'Yes, reject').length, 1)
@@ -1702,11 +1727,23 @@ describe('bridge driving', { timeout: 30_000 }, () => {
 
   it('compatibility control: lets a manual reject during an auto drive win, never approving, and acts on that prompt', async () => {
     await withPromptingBridge('auto', async ({ bridge, device, drive, control }) => {
-      device.tapMs = 150
+      device.tapMs = 15
       const session = await openSession(drive)
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
       const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
-      await until(() => device.presses.includes('next'), 'the auto drive to start')
-      const rejected = await control.reject()
+      await until(() => holds.length > 0, 'the auto drive to start')
+      const [holdAfterFirstNav] = holds
+      assert.ok(holdAfterFirstNav !== undefined)
+      await holdAfterFirstNav.reached
+      const manualReject = control.reject()
+      await until(() => bridge.mode() === 'manual', 'manual reject admitted')
+      holdAfterFirstNav.release()
+      const rejected = await manualReject
       assert.equal(rejected.kind, 'decided')
       assert.deepEqual(await pending.answer, { status: 200, text: '6985' })
       assert.equal(device.presses.includes('Hold to sign'), false)
@@ -3016,9 +3053,16 @@ describe('bridge driving', { timeout: 30_000 }, () => {
     await withPromptingBridge('auto', async ({ bridge, device, drive, control }) => {
       device.tapMs = 15
       const session = await openSession(drive)
+      const holds: ResultHold[] = []
+      device.onPress = (label) => {
+        if (label === 'next' && holds.length === 0) {
+          holds.push(device.holdNextScreen())
+        }
+      }
       const pending = postApdu(drive, session, SIGN_MESSAGE_OPCODE)
-      await until(() => device.presses.includes('next'), 'watcher navigated to final screen')
-      const holdFinalRead = device.holdNextScreen()
+      await until(() => holds.length > 0, 'watcher navigated to final screen')
+      const [holdFinalRead] = holds
+      assert.ok(holdFinalRead !== undefined)
       await holdFinalRead.reached
       const manualReject = control.reject()
       await until(() => bridge.mode() === 'manual', 'manual reject admitted')
