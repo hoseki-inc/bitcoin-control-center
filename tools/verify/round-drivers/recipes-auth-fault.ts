@@ -4,6 +4,59 @@ import { join } from 'node:path'
 import { VERIFY_PIN } from '../client'
 import { FEATURES_DIR, type RecipeDriverApi, type RecipeDriverFn, fakeUsdSpot } from './context'
 
+export const PIN_LOCKOUT_MESSAGE_PATTERN = /Too many wrong PINs\. Try again in (?:(\d+) seconds?|(\d+):(\d{2}))\./
+
+export function parsePinLockoutCountdownSeconds(text: string): number | null {
+  const match = PIN_LOCKOUT_MESSAGE_PATTERN.exec(text)
+  if (match === null) {
+    return null
+  }
+  if (match[1] !== undefined) {
+    return Number(match[1])
+  }
+  if (match[2] !== undefined && match[3] !== undefined) {
+    return Number(match[2]) * 60 + Number(match[3])
+  }
+  return null
+}
+
+export function assertActivePinLockoutCountdown(text: string, maxSeconds: number): number {
+  const seconds = parsePinLockoutCountdownSeconds(text)
+  assert.ok(
+    seconds !== null && seconds >= 1 && seconds <= maxSeconds,
+    `Expected active PIN lockout countdown in 1..${maxSeconds}s, got: ${text}`,
+  )
+  return seconds
+}
+
+export interface PersistedPinLockoutCheck {
+  nextAttemptAt: number | null | undefined
+  beforeSubmitMs: number
+  afterSubmitMs: number
+  expectedDelayMs: number
+  toleranceMs?: number
+  label: string
+}
+
+export function assertPersistedPinLockoutWindow(check: PersistedPinLockoutCheck): number {
+  const { nextAttemptAt, beforeSubmitMs, afterSubmitMs, expectedDelayMs, toleranceMs = 1_500, label } = check
+  assert.ok(
+    nextAttemptAt !== null && nextAttemptAt !== undefined && Number.isFinite(nextAttemptAt),
+    `${label}: expected numeric next_attempt_at, got ${String(nextAttemptAt)}`,
+  )
+  assert.ok(
+    afterSubmitMs >= beforeSubmitMs,
+    `${label}: afterSubmitMs (${afterSubmitMs}) < beforeSubmitMs (${beforeSubmitMs})`,
+  )
+  const minDeadline = beforeSubmitMs + expectedDelayMs - toleranceMs
+  const maxDeadline = afterSubmitMs + expectedDelayMs + toleranceMs
+  assert.ok(
+    nextAttemptAt >= minDeadline && nextAttemptAt <= maxDeadline,
+    `${label}: persisted next_attempt_at=${nextAttemptAt} outside expected ${expectedDelayMs}ms window [${minDeadline}, ${maxDeadline}]`,
+  )
+  return nextAttemptAt
+}
+
 function isNumberCell(value: string | number | boolean | null | undefined): value is number {
   return typeof value === 'number'
 }
@@ -116,20 +169,53 @@ export const AUTH_FAULT_RECIPES = {
       /Wrong PIN\. Try again/,
       /2 more tries/,
       /1 more try/,
-      /Too many wrong PINs.*(29|30) seconds/,
     ]
     for (const [index, expected] of expectations.entries()) {
       await a.enterPin(`11111${index + 1}`)
       await a.ck(`Wrong entry ${index + 1}`, expected)
     }
-    assert.equal((await a.q(0, 'lockout'))[0]?.['failed_attempts'], 5)
+    const beforeFifthMs = Date.now()
+    await a.enterPin('111115')
+    const fifthLockoutLoc = a.T(PIN_LOCKOUT_MESSAGE_PATTERN).first()
+    await a.seen(fifthLockoutLoc)
+    const afterFifthMs = Date.now()
+    assertActivePinLockoutCountdown(await fifthLockoutLoc.innerText(), 30)
+    await a.snap('Wrong entry 5')
+    const fifthLockout = (await a.q(0, 'lockout'))[0]
+    assert.ok(fifthLockout !== undefined)
+    assert.equal(fifthLockout['failed_attempts'], 5)
+    assertPersistedPinLockoutWindow({
+      nextAttemptAt: isNumberCell(fifthLockout['next_attempt_at']) ? fifthLockout['next_attempt_at'] : null,
+      beforeSubmitMs: beforeFifthMs,
+      afterSubmitMs: afterFifthMs,
+      expectedDelayMs: 30_000,
+      label: '5th wrong PIN lockout',
+    })
     await a.seen(/You can enter your PIN again/, 36_000)
+    const beforeSixthMs = Date.now()
     await a.enterPin('111116')
-    await a.ck('Sixth wrong PIN doubles wait', /Too many wrong PINs.*(59|60) seconds/)
+    const sixthLockoutLoc = a.T(PIN_LOCKOUT_MESSAGE_PATTERN).first()
+    await a.seen(sixthLockoutLoc)
+    const afterSixthMs = Date.now()
+    assertActivePinLockoutCountdown(await sixthLockoutLoc.innerText(), 60)
+    await a.snap('Sixth wrong PIN doubles wait')
+    const sixthLockout = (await a.q(0, 'lockout-6'))[0]
+    assert.ok(sixthLockout !== undefined)
+    assert.equal(sixthLockout['failed_attempts'], 6)
+    assertPersistedPinLockoutWindow({
+      nextAttemptAt: isNumberCell(sixthLockout['next_attempt_at']) ? sixthLockout['next_attempt_at'] : null,
+      beforeSubmitMs: beforeSixthMs,
+      afterSubmitMs: afterSixthMs,
+      expectedDelayMs: 60_000,
+      label: '6th wrong PIN lockout',
+    })
     await a.seen(/You can enter your PIN again/, 66_000)
     await a.enterPin(VERIFY_PIN)
     await a.ck('Sign in after timeout', a.B('Lock'), '1.79999000 BTC')
-    assert.equal((await a.q(0, 'unlocked'))[0]?.['failed_attempts'], 0)
+    const unlockedRow = (await a.q(0, 'unlocked'))[0]
+    assert.ok(unlockedRow !== undefined)
+    assert.equal(unlockedRow['failed_attempts'], 0)
+    assert.equal(unlockedRow['next_attempt_at'], null)
     await a.nav('/accounts')
     await a.enterPin(VERIFY_PIN)
     await a.seen('1 Verified')
@@ -168,12 +254,13 @@ export const AUTH_FAULT_RECIPES = {
       ['135792', 'Confirm your new PIN'],
       ['135799', /didn.t match/],
       ['135792', 'Confirm your new PIN'],
-      ['135792', /PIN accepted/],
     ]
     for (const [digits, expected] of changeSteps) {
       await a.enterPin(digits)
       await a.ck('Submit PIN and observe next screen', expected)
     }
+    await a.during(async () => a.enterPin('135792'), /PIN accepted/)
+    await a.ck('Submit PIN and observe next screen', a.B('Change PIN'))
     const changed = (await a.q(0, 'changed'))[0]
     assert.ok(changed !== undefined)
     assert.equal(changed['failed_attempts'], 0)
@@ -191,14 +278,17 @@ export const AUTH_FAULT_RECIPES = {
     const restoreSteps: ReadonlyArray<readonly [string, string | RegExp]> = [
       ['135792', 'Choose a new PIN'],
       [VERIFY_PIN, 'Confirm your new PIN'],
-      [VERIFY_PIN, /PIN accepted/],
     ]
     for (const [digits, expected] of restoreSteps) {
       await a.enterPin(digits)
       await a.ck('Restore original PIN', expected)
     }
+    await a.during(async () => a.enterPin(VERIFY_PIN), /PIN accepted/)
+    await a.ck('Restore original PIN', a.B('Change PIN'))
     const restored = (await a.q(0, 'restored'))[0]
-    assert.notEqual(restored?.['pin_set_at'], changed['pin_set_at'])
+    assert.ok(restored !== undefined)
+    assert.equal(restored['failed_attempts'], 0)
+    assert.notEqual(restored['pin_set_at'], changed['pin_set_at'])
     await a.v('doctor')
     const tab = await a.ctx.newPage()
     await tab.goto(`${a.state.url}/home`)

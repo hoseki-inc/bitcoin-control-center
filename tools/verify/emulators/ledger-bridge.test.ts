@@ -1144,7 +1144,10 @@ describe('bridge APDU path', { timeout: 20_000 }, () => {
 
 /** PIDs of a run's bridge daemons still running, found by the run ID on their command line. */
 function bridgeDaemons(runId: string): string[] {
-  return runCommandResult('pgrep', ['-f', `ledger-bridge-daemon.ts --run ${runId} `], { env: ChildEnv.with() })
+  return runCommandResult('pgrep', ['-f', `ledger-bridge-daemon.ts --run ${runId} `], {
+    env: ChildEnv.with(),
+    timeoutMs: 15_000,
+  })
     .stdout.split('\n')
     .filter(Boolean)
 }
@@ -1269,7 +1272,7 @@ describe.concurrent('launchBridge', { timeout: 60_000 }, () => {
       const stop = runCommandResult(
         join(REPO_ROOT, HELPER),
         ['emulator', 'stop', '--device', 'ledger', '--run', paths.runId],
-        { cwd: REPO_ROOT, env: ChildEnv.with() },
+        { cwd: REPO_ROOT, env: ChildEnv.with(), timeoutMs: 30_000 },
       )
       assert.equal(stop.status, 0, `${stop.stdout}${stop.stderr}`)
       assert.match(stop.stdout, new RegExp(`ledger-bridge: stopped PID ${bridge.pid}`))
@@ -1293,7 +1296,7 @@ describe.concurrent('launchBridge', { timeout: 60_000 }, () => {
       const stop = runCommandResult(
         join(REPO_ROOT, HELPER),
         ['emulator', 'stop', '--device', 'ledger', '--run', paths.runId],
-        { cwd: REPO_ROOT, env: ChildEnv.with() },
+        { cwd: REPO_ROOT, env: ChildEnv.with(), timeoutMs: 30_000 },
       )
       assert.equal(stop.status, 0, `${stop.stdout}${stop.stderr}`)
       assert.match(stop.stdout, new RegExp(`ledger-bridge: stopped PID ${bridge.pid}`))
@@ -3072,7 +3075,7 @@ describe.concurrent('stopRecordedGroups', { timeout: 30_000 }, () => {
         const stop = runCommandResult(
           join(REPO_ROOT, HELPER),
           ['emulator', 'stop', '--device', 'ledger', '--run', paths.runId],
-          { cwd: REPO_ROOT, env: ChildEnv.with() },
+          { cwd: REPO_ROOT, env: ChildEnv.with(), timeoutMs: 30_000 },
         )
         assert.equal(stop.status, 0, `${stop.stdout}${stop.stderr}`)
         assert.doesNotMatch(stop.stdout, /not running/)
@@ -3128,7 +3131,7 @@ describe.concurrent('bridgeModeNow', { timeout: 20_000 }, () => {
           token,
         })
         const owned = { ...bridge, pid: leader, port: real.drivePort, controlPort: real.controlPort }
-        assert.deepEqual(await bridgeModeNow(paths, owned), { mode: 'manual' })
+        assert.deepEqual(await bridgeModeNow(paths, owned, 15_000), { mode: 'manual' })
       })
     } finally {
       await close(impostor.server)

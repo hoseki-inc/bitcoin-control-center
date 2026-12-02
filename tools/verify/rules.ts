@@ -4,10 +4,13 @@ import { z } from 'zod'
 import type { BridgeMode } from './emulators/ledger-bridge'
 import { LEDGER_BUTTONS, type LedgerButton } from './emulators/ledger-driver'
 import { LEDGER_FAULTS, type LedgerFault, isLedgerFault } from './emulators/ledger-fault'
+import { TREZOR_BUTTONS, type TrezorButton } from './emulators/trezor-driver'
 import { ChildEnv } from './process'
 import {
   type ContainerInspectResult,
   DEFAULT_LEDGER_MODEL,
+  DEFAULT_TREZOR_MODEL,
+  DEFAULT_TREZOR_SEED,
   EMULATOR_DEVICES,
   EMULATOR_SEED_NAMES,
   type EmulatorDevice,
@@ -20,6 +23,8 @@ import {
   type LedgerModel,
   REPO_ROOT,
   type RunState,
+  TREZOR_MODELS,
+  type TrezorModel,
   readJsonFile,
 } from './run'
 
@@ -536,17 +541,26 @@ export function checkEmulatorsRule(
   extraContainers: readonly ExtraContainerProbe[],
   containersInvalidFile: string | null = null,
   pendingCreates: readonly string[] = [],
+  pendingStarts: readonly string[] = [],
 ): [boolean, string] {
   if (containersInvalidFile !== null) {
     return [false, `${containersInvalidFile} does not parse`]
   }
-  if (probes.length === 0 && extraContainers.length === 0 && pendingCreates.length === 0) {
+  if (
+    probes.length === 0 &&
+    extraContainers.length === 0 &&
+    pendingCreates.length === 0 &&
+    pendingStarts.length === 0
+  ) {
     return [true, 'none']
   }
 
-  const issues: string[] = pendingCreates.map(
-    (name) => `${name}: a container create is in progress or was interrupted; stop the device or clean up`,
-  )
+  const issues: string[] = [
+    ...pendingCreates.map(
+      (name) => `${name}: a container create is in progress or was interrupted; stop the device or clean up`,
+    ),
+    ...pendingStarts,
+  ]
   const okSummaries: string[] = []
 
   for (const probe of probes) {
@@ -636,7 +650,9 @@ export type EmulatorCommand =
     }
   | { action: 'stop'; device: EmulatorDevice }
   | { action: 'status'; device: EmulatorDevice | undefined }
-  | { action: 'press'; device: EmulatorDevice; button: LedgerButton | undefined }
+  | { action: 'press'; device: 'ledger'; button: LedgerButton | undefined }
+  | { action: 'press'; device: 'trezor'; button: TrezorButton | undefined }
+  | { action: 'press'; device: 'coldcard'; button: string | undefined }
   | { action: 'reject'; device: EmulatorDevice }
   | { action: 'screenshot'; device: EmulatorDevice; recipe: string | undefined; step: string }
   | { action: 'disconnect'; device: EmulatorDevice }
@@ -656,6 +672,9 @@ const isEmulatorSeedName = (value: string | undefined): value is EmulatorSeedNam
 
 const isLedgerModel = (value: string | undefined): value is LedgerModel =>
   LEDGER_MODELS.some((model) => model === value)
+
+const isTrezorModel = (value: string | undefined): value is TrezorModel =>
+  TREZOR_MODELS.some((model) => model === value)
 
 /** Validates `helpers/verify emulator <action> [flags]` arguments and applies locked defaults (Ledger model: flex). */
 export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulatorCommand {
@@ -710,7 +729,8 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
 
   switch (input.action) {
     case 'start': {
-      const seed = input.seed ?? 'primary'
+      const defaultSeed: EmulatorSeedName = input.device === 'trezor' ? DEFAULT_TREZOR_SEED : 'primary'
+      const seed = input.seed ?? defaultSeed
       if (!isEmulatorSeedName(seed)) {
         return { ok: false, error: `Unknown --seed ${seed}. Expected: ${EMULATOR_SEED_NAMES.join('|')}` }
       }
@@ -725,19 +745,38 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
       if (input.bridge === true) {
         return { ok: false, error: '--bridge is only for the Ledger' }
       }
+      if (input.device === 'trezor') {
+        const model = input.model ?? DEFAULT_TREZOR_MODEL
+        if (!isTrezorModel(model)) {
+          return { ok: false, error: `Unknown Trezor --model ${model}. Expected: ${TREZOR_MODELS.join('|')}` }
+        }
+        return { ok: true, command: { action: 'start', device: 'trezor', seed, model, bridge: null } }
+      }
       return { ok: true, command: { action: 'start', device: input.device, seed, model: input.model, bridge: null } }
     }
     case 'stop':
       return { ok: true, command: { action: 'stop', device: input.device } }
     case 'press': {
       const { button } = input
-      if (button === undefined) {
-        return { ok: true, command: { action: 'press', device: input.device, button: undefined } }
+      if (input.device === 'ledger') {
+        if (button === undefined) {
+          return { ok: true, command: { action: 'press', device: 'ledger', button: undefined } }
+        }
+        const known = LEDGER_BUTTONS.find((candidate) => candidate === button)
+        return known === undefined
+          ? { ok: false, error: `Unknown --button ${button}. Expected: ${LEDGER_BUTTONS.join('|')}` }
+          : { ok: true, command: { action: 'press', device: 'ledger', button: known } }
       }
-      const known = LEDGER_BUTTONS.find((candidate) => candidate === button)
-      return known === undefined
-        ? { ok: false, error: `Unknown --button ${button}. Expected: ${LEDGER_BUTTONS.join('|')}` }
-        : { ok: true, command: { action: 'press', device: input.device, button: known } }
+      if (input.device === 'trezor') {
+        if (button === undefined) {
+          return { ok: true, command: { action: 'press', device: 'trezor', button: undefined } }
+        }
+        const known = TREZOR_BUTTONS.find((candidate) => candidate === button)
+        return known === undefined
+          ? { ok: false, error: `Unknown Trezor --button ${button}. Expected: ${TREZOR_BUTTONS.join('|')}` }
+          : { ok: true, command: { action: 'press', device: 'trezor', button: known } }
+      }
+      return { ok: true, command: { action: 'press', device: 'coldcard', button } }
     }
     case 'screenshot': {
       const step = input.step ?? 'screen'
@@ -797,8 +836,8 @@ export function sortEvidence(files: readonly string[]): string[] {
   return [...files].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
 }
 
-/** The next `NN-ledger-<step>.png` after the numbered files already in a folder, counting past 99 as 100. */
-export function nextShotName(files: readonly string[], step: string): string {
+/** The next `NN-<device>-<step>.png` after the numbered files already in a folder, counting past 99 as 100. */
+export function nextShotName(files: readonly string[], step: string, device: EmulatorDevice = 'ledger'): string {
   const last = Math.max(0, ...files.map((file) => Number(/^(\d+)-/.exec(file)?.[1] ?? 0)))
-  return `${String(last + 1).padStart(2, '0')}-ledger-${step}.png`
+  return `${String(last + 1).padStart(2, '0')}-${device}-${step}.png`
 }

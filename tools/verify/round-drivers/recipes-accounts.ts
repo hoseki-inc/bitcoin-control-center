@@ -30,13 +30,19 @@ async function trackWallet(
   keyText: string,
   scriptType: string,
   advanced = false,
+  toastMarker?: string | RegExp,
 ): Promise<void> {
   await a.nav(advanced ? '/accounts/verify/advanced' : '/accounts/verify/track')
   await a.I(/^Display name/i).fill(displayName)
   await a.I(advanced ? /Account descriptor or extended public key/i : 'xpub or Descriptor').fill(keyText)
   await a.t(scriptType)
   await a.snap(`Set name and script type ${displayName}`)
-  await a.c(advanced ? 'Add Account' : 'Track Wallet')
+  const submitLabel = advanced ? 'Add Account' : 'Track Wallet'
+  if (toastMarker !== undefined) {
+    await a.during(async () => a.B(submitLabel).click(), toastMarker)
+  } else {
+    await a.c(submitLabel)
+  }
 }
 
 async function clickLastButton(a: RecipeDriverApi, name: string): Promise<void> {
@@ -61,9 +67,9 @@ export const ACCOUNTS_RECIPES = {
     await a.c('Archive Account')
     await a.c('Archive')
     await a.url('/accounts')
-    await trackWallet(a, 'Verify Archive Again', key, 'Nested SegWit (P2SH)', true)
+    await trackWallet(a, 'Verify Archive Again', key, 'Nested SegWit (P2SH)', true, /This account is archived/)
     await a.url('/accounts#archived')
-    await a.ck('Existing archived wallet redirects', /This account is archived/, 'Verify Archive Me')
+    await a.ck('Existing archived wallet redirects', 'Verify Archive Me')
     const archived = await a.q(0, 'archived')
     assert.equal(
       archived.some((row) => row['display_name'] === 'Verify Archive Me' && row['archived'] === 1),
@@ -71,8 +77,8 @@ export const ACCOUNTS_RECIPES = {
     )
     await a.c('Delete Permanently')
     await a.ck('Read permanent deletion confirmation', /Delete Account Permanently/)
-    await clickLastButton(a, 'Delete Permanently')
-    await a.ck('Confirm deletion', '1.79999000 BTC', /account deleted/i)
+    await a.during(async () => clickLastButton(a, 'Delete Permanently'), /account deleted/i)
+    await a.ck('Confirm deletion', '1.79999000 BTC')
     assert.equal((await a.q(0, 'after')).length, 3)
     const snapSql = (a.queries[1] ?? '').replace('<id>', accountId)
     assert.equal((await a.q(1, 'snapshots', snapSql))[0]?.['snapshots'], 0)
@@ -101,8 +107,8 @@ export const ACCOUNTS_RECIPES = {
     await a.c('Archive')
     await a.c(/Archived \(1\)/)
     await a.c('Delete Permanently')
-    await clickLastButton(a, 'Delete Permanently')
-    await a.ck('Delete recovered wallet', '1.79999000 BTC', /account deleted/i)
+    await a.during(async () => clickLastButton(a, 'Delete Permanently'), /account deleted/i)
+    await a.ck('Delete recovered wallet', '1.79999000 BTC')
   },
 
   'pending-claim-resume': async (a) => {
@@ -166,8 +172,15 @@ export const ACCOUNTS_RECIPES = {
     await a.ck('Select legacy script', 'Single-sig, Legacy (P2PKH)')
     await a.c('Track Wallet')
     await a.ck('Track legacy zero-balance wallet', 'Verify Track Legacy', '0.00000000 BTC')
-    await trackWallet(a, 'Verify Duplicate', extractRecipeKey(a, 'Track an existing wallet'), 'Native SegWit (P2WPKH)')
-    await a.ck('Reuse existing wallet', 'Verify Watch Segwit', '1.00000000 BTC', /already in Control Center/)
+    await trackWallet(
+      a,
+      'Verify Duplicate',
+      extractRecipeKey(a, 'Track an existing wallet'),
+      'Native SegWit (P2WPKH)',
+      false,
+      /already in Control Center/,
+    )
+    await a.ck('Reuse existing wallet', 'Verify Watch Segwit', '1.00000000 BTC')
     await openAddGroup(a, 'Manually Sign')
     const pendingKey = extractRecipeKey(a, 'Make a pending account')
     await a.I(/Display name/i).fill('Verify Pending Track')
@@ -177,8 +190,15 @@ export const ACCOUNTS_RECIPES = {
     await a.url(/\/signing$/)
     await a.l('Accounts')
     await a.ck('Pending wallet listed', '1 Pending')
-    await trackWallet(a, 'Verify Pending Tracked', pendingKey, 'Nested SegWit (P2SH)')
-    await a.ck('Track existing pending wallet', 'Verify Pending Track', '0.10000000 BTC', /already in Control Center/)
+    await trackWallet(
+      a,
+      'Verify Pending Tracked',
+      pendingKey,
+      'Nested SegWit (P2SH)',
+      false,
+      /already in Control Center/,
+    )
+    await a.ck('Track existing pending wallet', 'Verify Pending Track', '0.10000000 BTC')
     await a.l('Accounts')
     await a.ck('Check distinct cards', a.L(/unverified Verify Track Legacy/i), a.L(/unverified Verify Pending Track/i))
     const rows = await a.q()
@@ -241,12 +261,15 @@ export const ACCOUNTS_RECIPES = {
     await a.c('View Bitkey')
     await a.ck('Open Bitkey account', 'Verify Bitkey', '2 of 3', a.B('Archive Account'), a.B('Rename'))
     assert.equal(await a.B(/^(Verify|Prove|Continue)/).count(), 0)
+    const existingAccountPath = new URL(a.page.url()).pathname
+    assert.match(existingAccountPath, /^\/accounts\/[^/]+$/)
     await a.nav('/accounts/verify/bitkey?step=import')
     await a.val(input, '')
     await input.fill(complete)
     await a.c('Continue')
-    await a.c('Add Bitkey')
-    await a.ck('Recognize duplicate', /This Bitkey is already connected/, 'Verify Bitkey')
+    await a.during(async () => a.B('Add Bitkey').click(), /This Bitkey is already connected/)
+    await a.url(existingAccountPath)
+    await a.ck('Recognize duplicate', 'Verify Bitkey')
     await a.l('Accounts')
     await a.ck('One watch-only Bitkey card', a.L(/unverified.*Verify Bitkey/i))
     const rows = await a.q()
@@ -262,7 +285,7 @@ export const ACCOUNTS_RECIPES = {
     const descMatch = /wsh\(sortedmulti.*?#asdthwfj/.exec(a.recipeText)
     assert.ok(descMatch !== null)
     const descriptor = descMatch[0]
-    const enter = async (repeat: boolean): Promise<void> => {
+    const enter = async (repeat: boolean, toastMarker?: string | RegExp): Promise<void> => {
       await a.c('Next')
       await a.ck('Open descriptor upload', /Upload Your Multisig Descriptor/)
       await a.t(/Paste Your Multisig Descriptor/)
@@ -285,7 +308,11 @@ export const ACCOUNTS_RECIPES = {
         await a.disabled(a.B('Next'))
       }
       await name.fill(repeat ? 'Verify Multisig Again' : 'Verify Multisig')
-      await a.c('Next')
+      if (toastMarker !== undefined) {
+        await a.during(async () => a.B('Next').click(), toastMarker)
+      } else {
+        await a.c('Next')
+      }
     }
     await openAddGroup(a, 'Multisig')
     await a.ck('Open multisig introduction', 'Connect Your Multisig Wallet', a.L('Back'))
@@ -309,9 +336,9 @@ export const ACCOUNTS_RECIPES = {
     await a.c('Archive')
     await a.url('/accounts')
     await a.nav('/multisig/create')
-    await enter(true)
+    await enter(true, /This account is archived/)
     await a.url('/accounts#archived')
-    await a.ck('Reject archived duplicate', /This account is archived/)
+    await a.snap('Reject archived duplicate')
     await a.c('Restore')
     await a.l(/Verify Multisig Again/)
     await a.c('Abandon')
@@ -365,8 +392,8 @@ export const ACCOUNTS_RECIPES = {
     await a.disabled(a.B('Update'))
     await a.snap('Require updated balance date')
     await field('As of Date').fill('2026-04-01')
-    await a.c('Update')
-    await a.ck('Update balance', '0.60000000 BTC', 'April 1st, 2026', /Balance updated/)
+    await a.during(async () => a.B('Update').click(), /Balance updated/)
+    await a.ck('Update balance', '0.60000000 BTC', 'April 1st, 2026')
     const txBefore = await a.q(0, 'before invalid tx')
     const txSnapshotsBefore = await a.q(1, 'before invalid tx snapshots')
     await a.t('Add this amount to balance')
@@ -412,8 +439,8 @@ export const ACCOUNTS_RECIPES = {
     await a.c('Delete')
     await a.ck('Confirm transaction deletion', /Delete this transaction/)
     await a.t(/Subtract 0\.2 BTC from the balance/)
-    await clickLastButton(a, 'Delete')
-    await a.ck('Delete buy and subtract amount', '0.60000000 BTC', /Transaction deleted/)
+    await a.during(async () => clickLastButton(a, 'Delete'), /Transaction deleted/)
+    await a.ck('Delete buy and subtract amount', '0.60000000 BTC')
     await a.l('Accounts')
     await a.ck('Inspect manual account card', a.L(/Verify Cold Storage.*0\.60000000/))
     await a.l(/Verify Cold Storage/)
@@ -476,10 +503,10 @@ export const ACCOUNTS_RECIPES = {
     )
     await etf.selectOption('GBTC')
     await shares.fill('10')
-    await a.c('Add')
-    await a.ck('Add GBTC', /Holding added/, new RegExp(cBtc))
-    await a.R('row', /FBTC/).getByRole('button', { name: 'Remove' }).click()
-    await a.ck('Remove FBTC', /Holding removed/, new RegExp(dBtc))
+    await a.during(async () => a.B('Add').click(), /Holding added/)
+    await a.ck('Add GBTC', new RegExp(cBtc))
+    await a.during(async () => a.R('row', /FBTC/).getByRole('button', { name: 'Remove' }).click(), /Holding removed/)
+    await a.ck('Remove FBTC', new RegExp(dBtc))
     await a.l('Accounts')
     await a.ck('Compare brokerage card', a.L(new RegExp(`Verify Brokerage.*${dBtc}`)))
     await a.l(/Verify Brokerage/)

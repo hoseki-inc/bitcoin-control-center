@@ -1,4 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
@@ -7,7 +16,7 @@ import { z } from 'zod'
 import { readArgs } from './args'
 import { VERIFY_PIN, sentinelClient, signIn } from './client'
 import { extractPdfText, pdfTextIncludes } from './pdf-text'
-import { ChildEnv, runAsync, verifyHelperEnv } from './process'
+import { ChildEnv, runAsync, verifyCliHelperEnv } from './process'
 import { type TorMode, classifyTorOutcome } from './rules'
 import {
   EVIDENCE_ROOT,
@@ -23,6 +32,7 @@ import {
   readRunState,
   requireJsonFile,
   runPaths,
+  trackHelperStats,
   verifyCapableBundleProblem,
   wait,
 } from './run'
@@ -36,8 +46,11 @@ import {
   parseLsofOpenFiles,
   parseScopedUsdAmount,
   parseVerifyDownloadEvent,
+  reloadAfterInitialLoad,
+  runTorBootstrapWithRetry,
   smokeRunProblem,
   snapshotDir,
+  summarizeTorDataDir,
   verifyCleanShutdownLog,
   verifyFolderUntouched,
   waitForCondition,
@@ -48,7 +61,8 @@ const VERIFY_BIN = join(REPO_ROOT, HELPER)
 const LAUNCH_TIMEOUT_MS = 15 * 60_000
 const HELPER_TIMEOUT_MS = 180_000
 const UI_TIMEOUT_MS = 30_000
-const TOR_ONLINE_TIMEOUT_MS = 120_000
+const TOR_ONLINE_TIMEOUT_MS = 125_000
+const TOR_RETRY_TIMEOUT_MS = 60_000
 const TOR_OFFLINE_WAIT_AFTER_SOCKS_MS = 30_000
 const SEEDED_TOTAL_BTC = 1.79999
 const SEEDED_ACCOUNT_COUNT = 3
@@ -92,7 +106,9 @@ const runId = values.run ?? newRunId()
 const appPath = values.app === undefined ? undefined : resolve(values.app)
 const keep = values.keep === true
 
+const recordHelperStats = trackHelperStats('smoke')
 const paths = runPaths(runId)
+recordHelperStats(paths.runId)
 const evidenceDir = join(EVIDENCE_ROOT, runId)
 
 const existingRunProblem = smokeRunProblem({
@@ -126,7 +142,7 @@ async function openFilesInDirs(leaderPid: number, dirs: string[]): Promise<strin
 async function runHelper(args: string[], timeoutMs = HELPER_TIMEOUT_MS): Promise<{ ok: boolean; output: string }> {
   const result = await runAsync(VERIFY_BIN, args, {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv(),
+    env: verifyCliHelperEnv(),
     timeoutMs,
   })
   const output = [result.stdout.trim(), result.stderr.trim()].filter((part) => part.length > 0).join('\n')
@@ -297,6 +313,8 @@ interface SmokeContext {
   launched: boolean
   cleanedUp: boolean
   orchestrationError: string | null
+  torRetried: boolean
+  torDiagnostics: string | null
   beforeDesktopSnapshot: DirSnapshot | null
   beforeDesktopDevSnapshot: DirSnapshot | null
 }
@@ -308,6 +326,8 @@ const ctx: SmokeContext = {
   launched: false,
   cleanedUp: false,
   orchestrationError: null,
+  torRetried: false,
+  torDiagnostics: null,
   beforeDesktopSnapshot: null,
   beforeDesktopDevSnapshot: null,
 }
@@ -398,7 +418,7 @@ try {
         attachPage(existingPage)
       }
     }
-    await page.reload({ waitUntil: 'domcontentloaded' })
+    await reloadAfterInitialLoad(page, UI_TIMEOUT_MS)
 
     const client = sentinelClient(runState.url)
 
@@ -742,42 +762,25 @@ try {
           await page.locator('label[for="connection-tor"]').click()
         }
 
-        interface TorSnapshot {
-          state: 'stopped' | 'starting' | 'ready' | 'failed' | 'unavailable'
-          message?: string
-          socksReady?: boolean
-          progress?: number
-        }
-        const startTime = Date.now()
-        let socksReadyAt: number | null = null
-        let lastTor: TorSnapshot = { state: 'stopped' }
+        const torDataDir = join(userDataDir, 'tor-data')
+        const bootstrap = await runTorBootstrapWithRetry({
+          torMode,
+          pollStatus: async () => (await client.portalProve.settings.electrumStatus.query()).tor,
+          clearTorDataDir: () => {
+            rmSync(torDataDir, { recursive: true, force: true })
+          },
+          triggerStartTor: async () => {
+            await client.portalProve.settings.startTor.mutate()
+          },
+          inspectTorDataDir: () => summarizeTorDataDir(torDataDir),
+          initialTimeoutMs: TOR_ONLINE_TIMEOUT_MS,
+          retryTimeoutMs: TOR_RETRY_TIMEOUT_MS,
+          offlineWaitAfterSocksMs: TOR_OFFLINE_WAIT_AFTER_SOCKS_MS,
+        })
+        ctx.torRetried = bootstrap.retried
+        ctx.torDiagnostics = bootstrap.diagnosticSummary
 
-        for (;;) {
-          const status = await client.portalProve.settings.electrumStatus.query()
-          const tor = status.tor
-          lastTor = tor
-          if (tor.socksReady === true && socksReadyAt === null) {
-            socksReadyAt = Date.now()
-          }
-          if (tor.state === 'ready' || tor.state === 'failed' || tor.state === 'unavailable') {
-            break
-          }
-          const elapsed = Date.now() - startTime
-          if (elapsed >= TOR_ONLINE_TIMEOUT_MS) {
-            break
-          }
-          if (
-            torMode === 'allow-offline' &&
-            socksReadyAt !== null &&
-            Date.now() - socksReadyAt >= TOR_OFFLINE_WAIT_AFTER_SOCKS_MS
-          ) {
-            break
-          }
-          await wait(1_000)
-        }
-
-        const torDataExists = existsSync(join(userDataDir, 'tor-data'))
-        const outcome = classifyTorOutcome(torMode, lastTor, torDataExists)
+        const outcome = classifyTorOutcome(torMode, bootstrap.finalSnapshot, bootstrap.torDataExists)
         const shot = await capture(page, '07-settings-tor.png')
 
         if (await torCheckbox.isChecked()) {
@@ -785,11 +788,12 @@ try {
         }
 
         if (outcome.status === 'failed') {
-          throw new Error(outcome.detail)
+          throw new Error(`${outcome.detail} [${bootstrap.diagnosticSummary}]`)
         }
+        const retryNote = bootstrap.retried ? ` after 1 bootstrap retry [${bootstrap.diagnosticSummary}]` : ''
         return {
           status: outcome.status === 'offline-unverified' ? 'offline-unverified' : 'pass',
-          detail: outcome.detail,
+          detail: `${outcome.detail}${retryNote}`,
           screenshot: shot,
         }
       })
@@ -981,6 +985,8 @@ try {
     failureReasons: verdict.reasons,
     orchestrationError: ctx.orchestrationError,
     torMode,
+    torRetried: ctx.torRetried,
+    torDiagnostics: ctx.torDiagnostics,
     versions: ctx.versions,
     build: ctx.state?.build ?? null,
     keep,

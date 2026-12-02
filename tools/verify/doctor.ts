@@ -1,10 +1,13 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { readArgs } from './args'
 import { countAccounts, sentinelClient, signIn } from './client'
 import { SHIM_FILE, bridgeControl } from './emulators/ledger-bridge'
 import { classifyScreen, screenFromEvents } from './emulators/ledger-driver'
+import { probeTrezorHealth } from './emulators/trezor'
+import { TrezorHealthSchema } from './emulators/trezor-driver'
 import {
   type EmulatorProbe,
   type ExtraContainerProbe,
@@ -15,11 +18,13 @@ import {
 } from './rules'
 import {
   BridgeRecordSchema,
+  type DockerDaemon,
   type EmulatorState,
   HELPER,
   type RunState,
+  TrezorAgentRecordSchema,
   bridgeRecordFile,
-  buildStamp,
+  buildStampAsync,
   inspectTracked,
   invalidMessage,
   isLoopbackUrlForPort,
@@ -33,17 +38,19 @@ import {
   readContainersFile,
   readIntentsFile,
   readJsonFile,
+  readReservation,
   readRunState,
   readSeedMarker,
+  reservationOwnerAlive,
   runPaths,
   selectRunId,
   servesWebApp,
   trackContainers,
+  trackHelperStats,
+  trezorAgentRecordFile,
 } from './run'
 
-// Read-only: is this run worth driving? Every check runs, then the exit code is 1 if any failed.
-// Usage: helpers/verify doctor [--run <id>] [--save <attempt folder>]
-// --save also writes the output to the folder's next free doctor-<n>.log, so a later doctor never replaces a failed one.
+const recordHelperStats = trackHelperStats('doctor')
 
 interface Check {
   name: string
@@ -53,6 +60,7 @@ interface Check {
 
 const args = readArgs({ run: { type: 'string' }, save: { type: 'string' } }).values
 const paths = runPaths(selectRunId(args.run))
+recordHelperStats(paths.runId)
 const checks: Check[] = []
 const check = (name: string, ok: boolean, detail: string): void => {
   checks.push({ name, ok, detail })
@@ -67,11 +75,11 @@ const attempt = async (name: string, run: () => Promise<[boolean, string]>): Pro
 }
 
 /** Process, port, isolation and build checks. True when the run's processes own their ports, so its URL is safe to call. */
-function checkProcesses(
+async function checkProcesses(
   state: RunState,
   listenersByPort: ReadonlyMap<number, readonly number[]>,
   groupsByPid: ReadonlyMap<number, number>,
-): boolean {
+): Promise<boolean> {
   const { sentinel, fakes } = state
   const alive = (ok: boolean, pid: number): string => (ok ? `PID ${pid}` : `PID ${pid} is not this run's process`)
   const sentinelOurs = isOurProcess(sentinel)
@@ -115,7 +123,7 @@ function checkProcesses(
     )
   }
 
-  const current = buildStamp()
+  const current = await buildStampAsync()
   const sameBuild = current.commit === state.build.commit && current.tree === state.build.tree
   check(
     'build',
@@ -207,8 +215,11 @@ async function checkApp(state: RunState): Promise<void> {
   })
 }
 
-/** Fetches a running emulator's health URL; for a Ledger, its answer must be a screen, and the idle one. */
-async function probeHealth(emulator: EmulatorState): Promise<{ ok: boolean; detail: string; summary?: string }> {
+/** Fetches a running emulator's health URL; for Ledger and Trezor, verifies idle screen (and in-container ELF hash for Trezor). */
+async function probeHealth(
+  emulator: EmulatorState,
+  daemon: DockerDaemon | undefined,
+): Promise<{ ok: boolean; detail: string; summary?: string }> {
   if (!isLoopbackUrlForPort(emulator.healthUrl, emulator.apiPort, ['http:'])) {
     return {
       ok: false,
@@ -220,7 +231,17 @@ async function probeHealth(emulator: EmulatorState): Promise<{ ok: boolean; deta
     if (response.status >= 300 && response.status < 400) {
       return { ok: false, detail: `HTTP ${response.status} (redirect rejected)` }
     }
-    if (!response.ok || emulator.device !== 'ledger') {
+    if (!response.ok) {
+      return { ok: false, detail: `HTTP ${response.status}` }
+    }
+    if (emulator.device === 'trezor') {
+      const parsed = parseUnknown(TrezorHealthSchema, await response.json())
+      if (parsed.isErr()) {
+        return { ok: false, detail: 'Trezor agent /health returned invalid JSON' }
+      }
+      return probeTrezorHealth(paths, emulator, daemon, parsed.unwrap())
+    }
+    if (emulator.device !== 'ledger') {
       return { ok: response.ok, detail: `HTTP ${response.status}` }
     }
     const model = emulator.model === 'nanosp' || emulator.model === 'flex' ? emulator.model : null
@@ -322,26 +343,50 @@ async function checkEmulators(
 ): Promise<void> {
   const containersFile = readContainersFile(paths)
   const intentsFile = readIntentsFile(paths)
-  if (containersFile.status === 'invalid' || intentsFile.status === 'invalid') {
-    const [ok, detail] = checkEmulatorsRule(
-      [],
-      [],
-      containersFile.status === 'invalid' ? containersFile.file : paths.intentsFile,
-    )
+  const reservationFile = readReservation(paths)
+  const trezorAgentFile = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+  if (containersFile.status === 'invalid') {
+    const [ok, detail] = checkEmulatorsRule([], [], containersFile.file)
+    check('emulators', ok, detail)
+    return
+  }
+  if (intentsFile.status === 'invalid') {
+    const [ok, detail] = checkEmulatorsRule([], [], paths.intentsFile)
+    check('emulators', ok, detail)
+    return
+  }
+  if (reservationFile.status === 'invalid') {
+    const [ok, detail] = checkEmulatorsRule([], [], reservationFile.file)
+    check('emulators', ok, detail)
+    return
+  }
+  if (trezorAgentFile.status === 'invalid') {
+    const [ok, detail] = checkEmulatorsRule([], [], trezorAgentFile.file)
     check('emulators', ok, detail)
     return
   }
   const pending = intentsFile.status === 'ok' ? intentsFile.value.map((intent) => intent.name) : []
+  const pendingStarts =
+    reservationFile.status === 'ok'
+      ? [
+          `${reservationFile.value.name}: start ${reservationOwnerAlive(reservationFile.value) ? 'in progress' : 'interrupted'} (PID ${reservationFile.value.pid}); stop the device or clean up`,
+        ]
+      : []
   const recordedContainers = containersFile.status === 'ok' ? containersFile.value : []
   const emulators = state?.emulators ?? []
-  const tracked = trackContainers(recordedContainers, emulators)
+  const tracked = trackContainers(
+    recordedContainers,
+    emulators,
+    trezorAgentFile.status === 'ok' ? trezorAgentFile.value : null,
+  )
 
   const probes: EmulatorProbe[] = []
   for (const emulator of emulators) {
-    const containerState = inspectTracked(emulator.containerId, tracked.get(emulator.containerId))
+    const entry = tracked.get(emulator.containerId)
+    const containerState = inspectTracked(emulator.containerId, entry)
     const health =
       containerState.state === 'running'
-        ? await probeHealth(emulator)
+        ? await probeHealth(emulator, entry?.daemon ?? emulator.daemon)
         : { ok: false, detail: 'skipped (container is not running)' }
 
     const bridgeAlive = emulator.bridge !== undefined ? isOurProcess(emulator.bridge) : null
@@ -367,15 +412,15 @@ async function checkEmulators(
   }
 
   const coveredIds = new Set(emulators.map((emulator) => emulator.containerId))
-  const extraContainers: ExtraContainerProbe[] = recordedContainers
-    .filter((recorded) => !coveredIds.has(recorded.containerId))
-    .map((recorded) => ({
-      name: recorded.name,
-      containerId: recorded.containerId,
-      containerState: inspectTracked(recorded.containerId, tracked.get(recorded.containerId)),
+  const extraContainers: ExtraContainerProbe[] = [...tracked.values()]
+    .filter((entry) => !coveredIds.has(entry.containerId))
+    .map((entry) => ({
+      name: entry.name,
+      containerId: entry.containerId,
+      containerState: inspectTracked(entry.containerId, entry),
     }))
 
-  const [ok, detail] = checkEmulatorsRule(probes, extraContainers, null, pending)
+  const [ok, detail] = checkEmulatorsRule(probes, extraContainers, null, pending, pendingStarts)
   check('emulators', ok, detail)
 }
 
@@ -411,7 +456,7 @@ if (state.status === 'missing') {
     true,
     `${state.value.runId} launched ${state.value.launchedAt}${state.value.fresh ? ' (fresh)' : ''}${state.value.electron ? ' (electron)' : ''}${state.value.desktop ? ' (desktop)' : ''}${state.value.pin ? ' (PIN)' : ''}`,
   )
-  if (checkProcesses(state.value, listenersByPort, groupsByPid)) {
+  if (await checkProcesses(state.value, listenersByPort, groupsByPid)) {
     await checkApp(state.value)
   } else {
     check('app', false, "skipped: this run doesn't own its processes and ports, so its URL may be another server")

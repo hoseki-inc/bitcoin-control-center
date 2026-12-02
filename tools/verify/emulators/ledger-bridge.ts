@@ -1,10 +1,11 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { type IncomingMessage, type Server, type ServerResponse, createServer, request } from 'node:http'
+import { join } from 'node:path'
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { build } from 'esbuild'
 import { z } from 'zod'
-import { type BridgeRecord, HELPER, type LedgerModel, boundPort, wait } from '../run'
+import { type BridgeRecord, HELPER, type LedgerModel, REPO_ROOT, boundPort, wait } from '../run'
 import {
   type AttemptPurpose,
   type Decision,
@@ -1180,7 +1181,7 @@ export async function bundleShim(): Promise<string> {
   const result = await build({
     stdin: {
       contents: "import { installWebHidShim } from './webhid-shim'\ninstallWebHidShim(globalThis)\n",
-      resolveDir: import.meta.dirname,
+      resolveDir: join(REPO_ROOT, 'tools', 'verify', 'emulators'),
       sourcefile: 'webhid-shim-entry.ts',
       loader: 'ts',
     },

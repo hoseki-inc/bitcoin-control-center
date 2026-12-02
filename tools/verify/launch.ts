@@ -28,6 +28,7 @@ import {
   invalidMessage,
   isOurProcess,
   newRunId,
+  ownsProcessOnPort,
   portLeaseDir,
   portOwnedBy,
   processIdentity,
@@ -42,12 +43,15 @@ import {
   runPaths,
   servesWebApp,
   stopProcess,
+  trackHelperStats,
   verifyCapableBundleProblem,
   wait,
   withRunLock,
   writeRunState,
 } from './run'
 import { prepareSentinelBuild, prepareWebBuild, sentinelEsbuildArgs } from './web-build-cache'
+
+const recordHelperStats = trackHelperStats('launch')
 
 // Starts Control Center for verification: the web app built into the run folder, served by Sentinel from source
 // on a free port, against the local fakes on an empty data folder. Never touches `pnpm dev` or its data.
@@ -132,6 +136,7 @@ if (electron && appPath !== undefined) {
 }
 
 const paths = runPaths(runId)
+recordHelperStats(paths.runId)
 
 const existing = requireJsonFile(readRunState(paths))
 const alive = existing && isOurProcess(existing.sentinel) && isOurProcess(existing.fakes) ? existing : null
@@ -396,6 +401,7 @@ if (electron) {
         cwd: REPO_ROOT,
         env: ChildEnv.with(),
         log: desktopBuildLog,
+        timeoutMs: 600_000,
       })
     } catch {
       await abort(`The macOS Electron app did not build. See ${join(paths.logsDir, 'desktop-build.log')}`)
@@ -411,7 +417,12 @@ if (electron) {
   const copiedApp = join(paths.appDir, 'Bitcoin Control Center.app')
   const copyLog = openSync(join(paths.logsDir, 'desktop-copy.log'), 'a')
   try {
-    runToLog('ditto', [sourceApp, copiedApp], { cwd: REPO_ROOT, env: ChildEnv.with(), log: copyLog })
+    runToLog('ditto', [sourceApp, copiedApp], {
+      cwd: REPO_ROOT,
+      env: ChildEnv.with(),
+      log: copyLog,
+      timeoutMs: 120_000,
+    })
   } catch {
     await abort(`Could not copy ${sourceApp} into ${copiedApp}. See ${join(paths.logsDir, 'desktop-copy.log')}`)
   }
@@ -575,6 +586,7 @@ try {
         cwd: join(REPO_ROOT, 'apps/control-center'),
         env: webBuildEnv(desktop),
         log: buildLog,
+        timeoutMs: 300_000,
       })
     },
     verifyStamp: async () => buildStampAsync(),
@@ -602,6 +614,7 @@ if (existsSync(ESBUILD)) {
           cwd: join(REPO_ROOT, 'apps/api-sentinel'),
           env: ChildEnv.with(),
           log: sentinelBuildLog,
+          timeoutMs: 120_000,
         })
         cpSync(join(REPO_ROOT, 'apps/api-sentinel/drizzle'), join(stagingDir, 'drizzle'), { recursive: true })
       },
@@ -711,7 +724,8 @@ try {
   }
   const activeSentinel: RecordedProcess = sentinelProcess
   const sentinelAlive = async (): Promise<void> => {
-    if (!isOurProcess(activeSentinel) || !portOwnedBy(port, activeSentinel.pid)) {
+    const sentinelOwnership = ownsProcessOnPort(activeSentinel, port)
+    if (!sentinelOwnership.processOurs || !sentinelOwnership.portOwned) {
       await abort(`Sentinel stopped or lost ownership of port ${port}. See ${join(paths.logsDir, 'sentinel.log')}`)
     }
   }

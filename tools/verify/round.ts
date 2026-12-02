@@ -124,6 +124,12 @@ if (summary.live !== null) {
   )
 }
 console.log(`\nParity report: ${resolve(summary.outDir, 'parity.md')}`)
+if (summary.pendingCoverage.length > 0) {
+  console.log('\nPending coverage (not counted as PASS):')
+  for (const item of summary.pendingCoverage) {
+    console.log(`  - PENDING: ${item}`)
+  }
+}
 if (!parity.ok) {
   console.error('\nParity / round failures:')
   for (const failure of parity.failures) {

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
+  appendFileSync,
   closeSync,
   cpSync,
   existsSync,
@@ -22,20 +23,29 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
 import { type ProcessIdentity, withLock } from './lock'
 import {
+  AUDIT_COMMAND_TIMEOUT_MS,
   ChildEnv,
   type CommandResult,
   type DockerSelection,
   type DockerTarget,
+  PROBE_COMMAND_TIMEOUT_MS,
   callerDockerSelection,
   dockerChildEnv,
   dockerChildEnvFor,
+  processSpawnCount,
   runAsync,
   runCommand,
   runCommandResult,
   verifyCacheDirOverride,
+  verifyRepoRootOverride,
 } from './process'
 
-export const REPO_ROOT = resolve(import.meta.dirname, '../..')
+export function resolveRepoRoot(override: string | undefined, moduleDir: string): string {
+  const trimmed = override?.trim()
+  return trimmed !== undefined && trimmed !== '' ? resolve(trimmed) : resolve(moduleDir, '../..')
+}
+
+export const REPO_ROOT = resolveRepoRoot(verifyRepoRootOverride(), import.meta.dirname)
 const CHECKOUT_KEY = createHash('sha256').update(REPO_ROOT).digest('hex').slice(0, 8)
 /** Scratch state for this checkout's runs. Other worktrees get their own folder, so they never see these runs. */
 const RUNS_ROOT = join(tmpdir(), 'bcc-verify', CHECKOUT_KEY)
@@ -57,6 +67,11 @@ export type EmulatorSeedName = (typeof EMULATOR_SEED_NAMES)[number]
 export const LEDGER_MODELS = ['flex', 'nanosp'] as const
 export type LedgerModel = (typeof LEDGER_MODELS)[number]
 export const DEFAULT_LEDGER_MODEL: LedgerModel = 'flex'
+
+export const TREZOR_MODELS = ['safe5', 'safe3', 'modelt'] as const
+export type TrezorModel = (typeof TREZOR_MODELS)[number]
+export const DEFAULT_TREZOR_MODEL: TrezorModel = 'safe5'
+export const DEFAULT_TREZOR_SEED: EmulatorSeedName = 'secondary'
 
 const CONTAINER_ID_RE = /^[0-9a-f]{64}$/
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -162,6 +177,7 @@ const ReservationSchema = z.object({
   pid: z.number().int().positive(),
   startedAt: z.string().min(1),
   reservedAt: z.string(),
+  ownerId: z.string().min(1).optional(),
 })
 export type Reservation = z.infer<typeof ReservationSchema>
 
@@ -174,6 +190,15 @@ export const BridgeRecordSchema = z.object({
   token: z.string().regex(/^[0-9a-f]{64}$/),
 })
 export type BridgeRecord = z.infer<typeof BridgeRecordSchema>
+
+/** Per-container bearer token and port for a run's Trezor emulator agent, stored mode 0600 in the run folder. */
+export const TrezorAgentRecordSchema = z.object({
+  containerId: ContainerIdSchema,
+  apiPort: z.number().int().positive(),
+  token: z.string().regex(/^[0-9a-f]{64}$/),
+  daemon: DockerDaemonSchema.optional(),
+})
+export type TrezorAgentRecord = z.infer<typeof TrezorAgentRecordSchema>
 
 export const EmulatorStateSchema = z
   .object({
@@ -200,6 +225,13 @@ export const EmulatorStateSchema = z
         code: z.ZodIssueCode.custom,
         path: ['model'],
         message: `A Ledger emulator's model must be one of ${LEDGER_MODELS.join(', ')}`,
+      })
+    }
+    if (value.device === 'trezor' && !TREZOR_MODELS.some((model) => model === value.model)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['model'],
+        message: `A Trezor emulator's model must be one of ${TREZOR_MODELS.join(', ')}`,
       })
     }
     if (!isLoopbackUrlForPort(value.healthUrl, value.apiPort, ['http:'])) {
@@ -352,6 +384,17 @@ export function ledgerElfCacheDir(override = verifyCacheDirOverride()): string {
     throw new Error(`BCC_VERIFY_CACHE_DIR must be an absolute path (got: ${trimmed})`)
   }
   return join(resolve(trimmed), 'ledger-elfs')
+}
+
+export function trezorEmuCacheDir(override = verifyCacheDirOverride()): string {
+  const trimmed = override?.trim()
+  if (trimmed === undefined || trimmed === '') {
+    return join(homedir(), '.cache', 'bitcoin-control-center', 'trezor-emus')
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`BCC_VERIFY_CACHE_DIR must be an absolute path (got: ${trimmed})`)
+  }
+  return join(resolve(trimmed), 'trezor-emus')
 }
 
 export function webBuildCacheDir(override = verifyCacheDirOverride()): string {
@@ -538,6 +581,11 @@ export function reservationFile(paths: RunPaths): string {
 /** Where the Ledger bridge writes its ports and token, readable only by this user. */
 export function bridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'ledger-bridge.json')
+}
+
+/** Where a Trezor emulator's container token and API port are stored, readable only by this user. */
+export function trezorAgentRecordFile(paths: RunPaths): string {
+  return join(paths.runDir, 'trezor-agent.json')
 }
 
 export function readReservation(paths: RunPaths): JsonFile<Reservation> {
@@ -784,14 +832,15 @@ type JsonRecord =
   | Faults
   | Reservation
   | BridgeRecord
+  | TrezorAgentRecord
   | z.infer<typeof FakesRecordSchema>
 
 /** Writes through a sibling temp file and a rename, so readers see the old file or the new one, never half of one. */
-export function writeJson(file: string, value: JsonRecord): void {
+export function writeJson(file: string, value: JsonRecord, mode?: number): void {
   mkdirSync(dirname(file), { recursive: true })
   const tempFile = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    writeFileSync(tempFile, `${JSON.stringify(value, null, 2)}\n`)
+    writeFileSync(tempFile, `${JSON.stringify(value, null, 2)}\n`, mode !== undefined ? { mode } : undefined)
     renameSync(tempFile, file)
   } catch (error) {
     try {
@@ -804,7 +853,7 @@ export function writeJson(file: string, value: JsonRecord): void {
 }
 
 function git(root: string, args: string[]): string {
-  return runCommand('git', args, { cwd: root, env: ChildEnv.with() })
+  return runCommand('git', args, { cwd: root, env: ChildEnv.with(), timeoutMs: AUDIT_COMMAND_TIMEOUT_MS })
 }
 
 /** The skill's own docs can change during a run; the code under test cannot. */
@@ -829,22 +878,29 @@ export function buildStamp(root = REPO_ROOT): RunState['build'] {
 }
 
 async function gitAsync(root: string, args: string[]): Promise<string> {
-  const result = await runAsync('git', args, { cwd: root, env: ChildEnv.with(), detached: false })
-  if (result.code !== 0 || result.signal !== null) {
+  const result = await runAsync('git', args, {
+    cwd: root,
+    env: ChildEnv.with(),
+    detached: false,
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
+  })
+  if (result.timedOut || result.code !== 0 || result.signal !== null) {
     throw new Error(
-      result.stderr.trim() || `git ${args[0] ?? ''} exited ${String(result.code ?? result.signal ?? 'unknown')}`,
+      result.stderr.trim() ||
+        `git ${args[0] ?? ''} ${result.timedOut ? 'timed out' : `exited ${String(result.code ?? result.signal ?? 'unknown')}`}`,
     )
   }
   return result.stdout
 }
 
 export async function buildStampAsync(root = REPO_ROOT): Promise<RunState['build']> {
-  const commit = (await gitAsync(root, ['rev-parse', 'HEAD'])).trim()
-  const diff = await gitAsync(root, ['diff', 'HEAD', '--binary', ...CODE_ONLY])
-  const untracked = (await gitAsync(root, ['ls-files', '--others', '--exclude-standard', '-z', ...CODE_ONLY]))
-    .split('\0')
-    .filter(Boolean)
-    .sort()
+  const [commitRaw, diff, untrackedRaw] = await Promise.all([
+    gitAsync(root, ['rev-parse', 'HEAD']),
+    gitAsync(root, ['diff', 'HEAD', '--binary', ...CODE_ONLY]),
+    gitAsync(root, ['ls-files', '--others', '--exclude-standard', '-z', ...CODE_ONLY]),
+  ])
+  const commit = commitRaw.trim()
+  const untracked = untrackedRaw.split('\0').filter(Boolean).sort()
   const hash = createHash('sha256').update(diff)
   for (const file of untracked) {
     hash.update(file).update(readFileSync(join(root, file)))
@@ -860,17 +916,26 @@ export interface RoundTreeStamp {
 }
 
 export function roundTreeStamp(root = REPO_ROOT): RoundTreeStamp {
-  const commitRes = runCommandResult('git', ['rev-parse', 'HEAD'], { cwd: root, env: ChildEnv.with() })
+  const commitRes = runCommandResult('git', ['rev-parse', 'HEAD'], {
+    cwd: root,
+    env: ChildEnv.with(),
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
+  })
   if (commitRes.error !== null || commitRes.status !== 0) {
     throw new Error(`git rev-parse HEAD failed: ${commitRes.error ?? commitRes.stderr.trim()}`)
   }
-  const diffRes = runCommandResult('git', ['diff', 'HEAD', '--binary'], { cwd: root, env: ChildEnv.with() })
+  const diffRes = runCommandResult('git', ['diff', 'HEAD', '--binary'], {
+    cwd: root,
+    env: ChildEnv.with(),
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
+  })
   if (diffRes.error !== null || diffRes.status !== 0) {
     throw new Error(`git diff HEAD --binary failed: ${diffRes.error ?? diffRes.stderr.trim()}`)
   }
   const untrackedRes = runCommandResult('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
     cwd: root,
     env: ChildEnv.with(),
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
   })
   if (untrackedRes.error !== null || untrackedRes.status !== 0) {
     throw new Error(`git ls-files --others failed: ${untrackedRes.error ?? untrackedRes.stderr.trim()}`)
@@ -878,6 +943,7 @@ export function roundTreeStamp(root = REPO_ROOT): RoundTreeStamp {
   const statusRes = runCommandResult('git', ['status', '--porcelain=v1', '-uall'], {
     cwd: root,
     env: ChildEnv.with(),
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
   })
   if (statusRes.error !== null || statusRes.status !== 0) {
     throw new Error(`git status failed: ${statusRes.error ?? statusRes.stderr.trim()}`)
@@ -910,6 +976,7 @@ export function processStartTime(pid: number): string | null {
     // `ps` prints the start time in local time and locale; fix both so every caller compares the same string.
     const started = runCommand('ps', ['-o', 'lstart=', '-p', String(pid)], {
       env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+      timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
     }).trim()
     return started === '' ? null : started
   } catch {
@@ -941,6 +1008,7 @@ export function processIdentity(pid: number, deps: ProcessIdentityDeps = {}): Pr
     ((target: number) =>
       runCommandResult('ps', ['-o', 'lstart=', '-p', String(target)], {
         env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+        timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
       }))
   const checkAlive = (): ProcessIdentity | null => {
     try {
@@ -979,58 +1047,123 @@ export function isOurProcess(recorded: RecordedProcess): boolean {
 
 function lines(command: string, args: string[]): number[] {
   try {
-    return runCommand(command, args, { env: ChildEnv.with() }).split('\n').filter(Boolean).map(Number)
+    return runCommand(command, args, { env: ChildEnv.with(), timeoutMs: PROBE_COMMAND_TIMEOUT_MS })
+      .split('\n')
+      .filter(Boolean)
+      .map(Number)
   } catch {
     return []
   }
 }
 
-/** PIDs listening on a TCP port. */
-export function listeners(port: number): number[] {
-  return lines('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
-}
+const NETSTAT_PORT_SUFFIX = /\.(\d+)$/
+const NETSTAT_PROCESS_PID_SUFFIX = /:([1-9]\d*)$/
 
-function parseLsofListeners(stdout: string): Map<number, number[]> {
+export function parseNetstatListeners(stdout: string): Result<Map<number, number[]>, string> {
+  const rawLines = stdout.split('\n')
+  let localAddrCol = -1
+  let stateCol = -1
+  let processPidCol = -1
+  let trailingCols = -1
+  let headerColCount = 0
+  let headerIndex = -1
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i]?.trim() ?? ''
+    if (!trimmed.startsWith('Proto ')) {
+      continue
+    }
+    const normalized = trimmed
+      .replace(/\bLocal Address\b/, 'Local_Address')
+      .replace(/\bForeign Address\b/, 'Foreign_Address')
+    const cols = normalized.split(/\s+/)
+    localAddrCol = cols.indexOf('Local_Address')
+    stateCol = cols.indexOf('(state)')
+    processPidCol = cols.indexOf('process:pid')
+    if (localAddrCol < 0 || stateCol < 0 || processPidCol < 0 || processPidCol <= stateCol) {
+      return Err(`netstat header missing required columns: ${JSON.stringify(trimmed)}`)
+    }
+    headerColCount = cols.length
+    trailingCols = cols.length - 1 - processPidCol
+    headerIndex = i
+    break
+  }
+
+  if (headerIndex < 0) {
+    return Err('netstat output missing TCP header line')
+  }
+
   const byPort = new Map<number, number[]>()
-  let currentPid: number | null = null
-  for (const rawLine of stdout.split('\n')) {
-    if (rawLine.startsWith('p')) {
-      const parsed = Number(rawLine.slice(1))
-      currentPid = Number.isInteger(parsed) && parsed > 0 ? parsed : null
-    } else if (rawLine.startsWith('n') && currentPid !== null) {
-      const match = /:(\d+)$/.exec(rawLine)
-      if (match?.[1] !== undefined) {
-        const port = Number(match[1])
-        if (Number.isInteger(port) && port > 0) {
-          const existing = byPort.get(port)
-          if (existing === undefined) {
-            byPort.set(port, [currentPid])
-          } else if (!existing.includes(currentPid)) {
-            existing.push(currentPid)
-          }
-        }
-      }
+  for (let i = headerIndex + 1; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i]?.trim() ?? ''
+    if (trimmed === '' || !trimmed.startsWith('tcp')) {
+      continue
+    }
+    const tokens = trimmed.split(/\s+/)
+    if (tokens[stateCol] !== 'LISTEN') {
+      continue
+    }
+    if (tokens.length < headerColCount) {
+      return Err(`netstat LISTEN row has too few columns: ${JSON.stringify(trimmed)}`)
+    }
+    const localAddr = tokens[localAddrCol] ?? ''
+    const portMatch = NETSTAT_PORT_SUFFIX.exec(localAddr)
+    if (portMatch?.[1] === undefined) {
+      return Err(`netstat LISTEN row has unparseable local address: ${JSON.stringify(localAddr)}`)
+    }
+    const port = Number(portMatch[1])
+    if (!Number.isInteger(port) || port <= 0) {
+      return Err(`netstat LISTEN row has invalid port: ${JSON.stringify(localAddr)}`)
+    }
+    const processPidEnd = tokens.length - trailingCols
+    if (processPidEnd <= processPidCol) {
+      return Err(`netstat LISTEN row missing process:pid column: ${JSON.stringify(trimmed)}`)
+    }
+    const processPidToken = tokens.slice(processPidCol, processPidEnd).join(' ')
+    const pidMatch = NETSTAT_PROCESS_PID_SUFFIX.exec(processPidToken)
+    if (pidMatch?.[1] === undefined) {
+      return Err(`netstat LISTEN row missing PID in process:pid: ${JSON.stringify(processPidToken)}`)
+    }
+    const pid = Number(pidMatch[1])
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return Err(`netstat LISTEN row has invalid PID: ${JSON.stringify(processPidToken)}`)
+    }
+    const existing = byPort.get(port)
+    if (existing === undefined) {
+      byPort.set(port, [pid])
+    } else if (!existing.includes(pid)) {
+      existing.push(pid)
     }
   }
-  return byPort
+  return Ok(byPort)
 }
 
-export function strictListeningPidsByPort(): Result<Map<number, number[]>, string> {
-  const result = runCommandResult('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], { env: ChildEnv.with() })
+export function tcpListeners(timeoutMs = PROBE_COMMAND_TIMEOUT_MS): Result<Map<number, number[]>, string> {
+  const result = runCommandResult('netstat', ['-anv', '-p', 'tcp'], {
+    env: ChildEnv.with({ LC_ALL: 'C' }),
+    timeoutMs,
+  })
   if (result.error !== null) {
-    return Err(`lsof failed: ${result.error}`)
+    return Err(`netstat failed: ${result.error}`)
   }
-  if (result.status === 0) {
-    return Ok(parseLsofListeners(result.stdout))
+  if (result.status !== 0) {
+    return Err(`netstat exited ${String(result.status)}: ${result.stderr.trim() || 'unknown error'}`)
   }
-  if (result.status === 1 && result.stdout.trim() === '' && result.stderr.trim() === '') {
-    return Ok(new Map())
-  }
-  return Err(`lsof exited ${String(result.status)}: ${result.stderr.trim() || 'unknown error'}`)
+  return parseNetstatListeners(result.stdout)
+}
+
+/** PIDs listening on a TCP port. */
+export function listeners(port: number): number[] {
+  const res = tcpListeners()
+  return res.isOk() ? [...(res.unwrap().get(port) ?? [])] : []
+}
+
+export function strictListeningPidsByPort(timeoutMs = PROBE_COMMAND_TIMEOUT_MS): Result<Map<number, number[]>, string> {
+  return tcpListeners(timeoutMs)
 }
 
 export function listeningPidsByPort(): Map<number, number[]> {
-  const res = strictListeningPidsByPort()
+  const res = tcpListeners()
   return res.isOk() ? res.unwrap() : new Map<number, number[]>()
 }
 
@@ -1040,7 +1173,10 @@ export function processGroups(pids: readonly number[]): Map<number, number> {
   if (unique.length === 0) {
     return groups
   }
-  const result = runCommandResult('ps', ['-o', 'pid=,pgid=', '-p', unique.join(',')], { env: ChildEnv.with() })
+  const result = runCommandResult('ps', ['-o', 'pid=,pgid=', '-p', unique.join(',')], {
+    env: ChildEnv.with(),
+    timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+  })
   if (result.error !== null || result.stdout === '') {
     return groups
   }
@@ -1080,8 +1216,53 @@ export function processGroup(pid: number): number | null {
 
 /** Launch starts each process as its own group leader, so its children share the leader's PID as their group. */
 export function portOwnedBy(port: number, leader: number): boolean {
-  const pids = listeners(port)
-  return pids.length > 0 && pids.every((pid) => processGroup(pid) === leader)
+  const res = tcpListeners()
+  if (res.isErr()) {
+    return false
+  }
+  const pids = res.unwrap().get(port) ?? []
+  if (pids.length === 0) {
+    return false
+  }
+  const groups = processGroups(pids)
+  return pids.every((pid) => groups.get(pid) === leader)
+}
+
+export interface ProcessPortOwnership {
+  portOwned: boolean
+  processOurs: boolean
+}
+
+export function ownsProcessOnPort(recorded: RecordedProcess, port: number): ProcessPortOwnership {
+  const res = tcpListeners()
+  const holders = res.isOk() ? [...(res.unwrap().get(port) ?? [])] : []
+  const uniquePids = [...new Set([recorded.pid, ...holders].filter((pid) => Number.isInteger(pid) && pid > 0))]
+  if (uniquePids.length === 0) {
+    return { portOwned: false, processOurs: false }
+  }
+  const psRes = runCommandResult('ps', ['-o', 'pid=,pgid=,lstart=', '-p', uniquePids.join(',')], {
+    env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+    timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+  })
+  const groups = new Map<number, number>()
+  let recordedStart: string | null = null
+  if (psRes.error === null && psRes.stdout !== '') {
+    for (const line of psRes.stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line)
+      if (match?.[1] !== undefined && match[2] !== undefined && match[3] !== undefined) {
+        const pid = Number(match[1])
+        const pgid = Number(match[2])
+        const lstart = match[3].trim()
+        groups.set(pid, pgid)
+        if (pid === recorded.pid) {
+          recordedStart = lstart
+        }
+      }
+    }
+  }
+  const processOurs = recordedStart === recorded.startedAt
+  const portOwned = res.isOk() && holders.length > 0 && holders.every((pid) => groups.get(pid) === recorded.pid)
+  return { portOwned, processOurs }
 }
 
 export async function wait(ms: number): Promise<void> {
@@ -1282,7 +1463,10 @@ export function parseProcessSnapshot(result: CommandResult): ProcessSnapshot {
 
 export function readProcessSnapshot(): ProcessSnapshot {
   return parseProcessSnapshot(
-    runCommandResult('ps', ['-axo', 'pid=,pgid=,stat='], { env: ChildEnv.with({ LC_ALL: 'C' }) }),
+    runCommandResult('ps', ['-axo', 'pid=,pgid=,stat='], {
+      env: ChildEnv.with({ LC_ALL: 'C' }),
+      timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+    }),
   )
 }
 
@@ -1330,8 +1514,110 @@ function sampleGroupState(
   return liveMembers.length > 0 ? { state: 'ours', leaderAlive: false } : { state: 'gone' }
 }
 
+const POLL_BACKOFF_MS = [50, 100, 200, 400, 500] as const
+
+export function nextPollDelay(step: number): number {
+  return POLL_BACKOFF_MS[Math.min(step, POLL_BACKOFF_MS.length - 1)] ?? 500
+}
+
+export interface ScopedProcessRow extends ProcessRow {
+  lstart: string
+}
+
+export type ScopedProcessSnapshot = { ok: true; rows: ScopedProcessRow[] } | { ok: false; detail: string }
+
+const SCOPED_PS_LINE = /^\s*([1-9]\d*)\s+(\d+)\s+(\S+)\s+(.+)$/
+
+export function parseScopedGroupSnapshot(result: CommandResult): ScopedProcessSnapshot {
+  if (result.error !== null) {
+    return { ok: false, detail: `ps -o pid=,pgid=,stat=,lstart= failed: ${commandFailureDetail('ps', result)}` }
+  }
+  const stderr = result.stderr.trim()
+  if (result.status === 1 && result.stdout.trim() === '') {
+    if (stderr === '' || /process (?:id|group) too large/i.test(stderr)) {
+      return { ok: true, rows: [] }
+    }
+    return { ok: false, detail: `ps -o pid=,pgid=,stat=,lstart= failed: ${stderr}` }
+  }
+  if (result.status !== 0) {
+    return { ok: false, detail: `ps -o pid=,pgid=,stat=,lstart= failed: ${commandFailureDetail('ps', result)}` }
+  }
+  const rows: ScopedProcessRow[] = []
+  for (const line of result.stdout.split('\n')) {
+    if (line.trim() === '') {
+      continue
+    }
+    const match = SCOPED_PS_LINE.exec(line)
+    if (
+      match?.[1] === undefined ||
+      match[2] === undefined ||
+      match[3] === undefined ||
+      match[4] === undefined ||
+      match[4].trim() === ''
+    ) {
+      return { ok: false, detail: `ps -o pid=,pgid=,stat=,lstart= returned unparseable row: ${JSON.stringify(line)}` }
+    }
+    rows.push({
+      pid: Number(match[1]),
+      pgid: Number(match[2]),
+      stat: match[3],
+      lstart: match[4].trim(),
+    })
+  }
+  return { ok: true, rows }
+}
+
+export function readScopedGroupSnapshot(leader: number): ScopedProcessSnapshot {
+  return parseScopedGroupSnapshot(
+    runCommandResult('ps', ['-o', 'pid=,pgid=,stat=,lstart=', '-p', String(leader), '-g', String(leader)], {
+      env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+      timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+    }),
+  )
+}
+
+function sampleScopedGroupState(recorded: RecordedProcess): GroupState | 'contradiction' {
+  const snap = readScopedGroupSnapshot(recorded.pid)
+  if (!snap.ok) {
+    return { state: 'unknown', detail: snap.detail }
+  }
+  const leaderRow = snap.rows.find((row) => row.pid === recorded.pid)
+  const liveMembers = snap.rows.filter((row) => row.pgid === recorded.pid && !row.stat.startsWith('Z'))
+  if (leaderRow !== undefined) {
+    if (leaderRow.lstart !== recorded.startedAt) {
+      return { state: 'gone' }
+    }
+    if (leaderRow.stat.startsWith('Z')) {
+      return liveMembers.length > 0 ? { state: 'ours', leaderAlive: false } : { state: 'gone' }
+    }
+    return { state: 'ours', leaderAlive: true }
+  }
+  try {
+    process.kill(recorded.pid, 0)
+    return 'contradiction'
+  } catch (error) {
+    if (parseUnknown(NoSuchProcessSchema, error).isOk()) {
+      return liveMembers.length > 0 ? { state: 'ours', leaderAlive: false } : { state: 'gone' }
+    }
+    if (parseUnknown(NotPermittedSchema, error).isOk()) {
+      return 'contradiction'
+    }
+    return { state: 'unknown', detail: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 /** Never signal or prune on `unknown`. */
 export function groupState(recorded: RecordedProcess, deps: GroupProbeDeps = {}): GroupState {
+  if (deps.identify === undefined && deps.snapshot === undefined) {
+    const first = sampleScopedGroupState(recorded)
+    if (first !== 'contradiction') {
+      return first
+    }
+    const second = sampleScopedGroupState(recorded)
+    return second === 'contradiction'
+      ? { state: 'unknown', detail: `contradictory process observations for PID ${recorded.pid}` }
+      : second
+  }
   const identify = deps.identify ?? processIdentity
   const snapshot = deps.snapshot ?? readProcessSnapshot
   const first = sampleGroupState(recorded, identify, snapshot)
@@ -1447,8 +1733,10 @@ export async function stopOwnGroup(
   }
   sendGroup(leader, 'SIGTERM')
   const termDeadline = Date.now() + termGraceMs
-  for (let waited = 0; waited < termGraceMs && Date.now() < termDeadline; waited += 50) {
-    await sleep(50)
+  for (let step = 0, waited = 0; waited < termGraceMs && Date.now() < termDeadline; step += 1) {
+    const delay = Math.min(nextPollDelay(step), Math.max(1, termGraceMs - waited))
+    await sleep(delay)
+    waited += delay
     state = checkLive()
     if (state.state === 'empty') {
       return Ok(undefined)
@@ -1466,8 +1754,10 @@ export async function stopOwnGroup(
   }
   sendGroup(leader, 'SIGKILL')
   const killDeadline = Date.now() + killConfirmMs
-  for (let waited = 0; waited < killConfirmMs && Date.now() < killDeadline; waited += 50) {
-    await sleep(50)
+  for (let step = 0, waited = 0; waited < killConfirmMs && Date.now() < killDeadline; step += 1) {
+    const delay = Math.min(nextPollDelay(step), Math.max(1, killConfirmMs - waited))
+    await sleep(delay)
+    waited += delay
     state = checkLive()
     if (state.state === 'empty') {
       return Ok(undefined)
@@ -1490,19 +1780,27 @@ export interface CleanQuitResult {
  * group) so Electron runs its `before-quit` hook and stops Sentinel and Tor cleanly.
  */
 export async function quitProcessCleanly(recorded: RecordedProcess, timeoutMs = 12_000): Promise<CleanQuitResult> {
-  if (!isOurProcess(recorded)) {
+  const initial = groupState(recorded)
+  if (initial.state !== 'ours' || !initial.leaderAlive) {
     const survivors = processGroupPids(recorded.pid)
     return { wasRunning: false, exited: false, survivors }
   }
   signalProcess(recorded.pid, 'SIGTERM')
-  for (let waited = 0; waited < timeoutMs; waited += 150) {
-    if (!isOurProcess(recorded) && processGroupPids(recorded.pid).length === 0) {
+  for (let step = 0, waited = 0; waited < timeoutMs; step += 1) {
+    const current = groupState(recorded)
+    if (current.state === 'gone') {
       return { wasRunning: true, exited: true, survivors: [] }
     }
-    await wait(150)
+    const delay = Math.min(nextPollDelay(step), Math.max(1, timeoutMs - waited))
+    await wait(delay)
+    waited += delay
+  }
+  const finalState = groupState(recorded)
+  if (finalState.state === 'gone') {
+    return { wasRunning: true, exited: true, survivors: [] }
   }
   const survivors = processGroupPids(recorded.pid)
-  return { wasRunning: true, exited: !isOurProcess(recorded) && survivors.length === 0, survivors }
+  return { wasRunning: true, exited: false, survivors }
 }
 
 /** Never signals when identity or group membership is `unknown`. */
@@ -1524,9 +1822,11 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
     log(`${recorded.name}: not running (PID ${recorded.pid} has exited or belongs to another process)`)
     return { state: 'not-running' }
   }
-  const waitUntilNotOurs = async (limitMs: number, stepMs: number): Promise<GroupState> => {
-    for (let waited = 0; waited < limitMs; waited += stepMs) {
-      await sleep(stepMs)
+  const waitUntilNotOurs = async (limitMs: number): Promise<GroupState> => {
+    for (let step = 0, waited = 0; waited < limitMs; step += 1) {
+      const delay = Math.min(nextPollDelay(step), Math.max(1, limitMs - waited))
+      await sleep(delay)
+      waited += delay
       const next = groupState(recorded, deps)
       if (next.state !== 'ours') {
         return next
@@ -1536,7 +1836,7 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
   }
   if (recorded.name === 'electron' && current.leaderAlive) {
     sendProcess(recorded.pid, 'SIGTERM')
-    current = await waitUntilNotOurs(electronGraceMs, 50)
+    current = await waitUntilNotOurs(electronGraceMs)
     if (current.state === 'gone') {
       log(`${recorded.name}: stopped PID ${recorded.pid}`)
       return { state: 'stopped' }
@@ -1547,7 +1847,7 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
     }
   }
   sendGroup(recorded.pid, 'SIGTERM')
-  current = await waitUntilNotOurs(termGraceMs, 50)
+  current = await waitUntilNotOurs(termGraceMs)
   if (current.state === 'gone') {
     log(`${recorded.name}: stopped PID ${recorded.pid}`)
     return { state: 'stopped' }
@@ -1557,7 +1857,7 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
     return { state: 'unknown', detail: current.detail }
   }
   sendGroup(recorded.pid, 'SIGKILL')
-  current = await waitUntilNotOurs(killConfirmMs, 100)
+  current = await waitUntilNotOurs(killConfirmMs)
   if (current.state === 'gone') {
     log(`${recorded.name}: stopped PID ${recorded.pid}`)
     return { state: 'stopped' }
@@ -1569,10 +1869,27 @@ export async function stopProcess(recorded: RecordedProcess, deps: StopProcessDe
 }
 
 /** Runs one Docker CLI command: against `target` when given, else with the caller's own Docker settings. */
-export type DockerCommandRunner = (args: string[], target?: DockerTarget) => CommandResult
+export type DockerCommandRunner = (args: string[], target?: DockerTarget, timeoutMs?: number) => CommandResult
 
-export const runDocker: DockerCommandRunner = (args, target) =>
-  runCommandResult('docker', args, { env: target === undefined ? dockerChildEnv() : dockerChildEnvFor(target) })
+function defaultDockerTimeoutMs(args: readonly string[]): number {
+  const sub = args[0] ?? ''
+  if (sub === 'build' || sub === 'pull') {
+    return 600_000
+  }
+  if (sub === 'run') {
+    return 180_000
+  }
+  if (sub === 'rm' || sub === 'create' || sub === 'start' || sub === 'cp') {
+    return 60_000
+  }
+  return AUDIT_COMMAND_TIMEOUT_MS
+}
+
+export const runDocker: DockerCommandRunner = (args, target, timeoutMs) =>
+  runCommandResult('docker', args, {
+    env: target === undefined ? dockerChildEnv() : dockerChildEnvFor(target),
+    timeoutMs: timeoutMs ?? defaultDockerTimeoutMs(args),
+  })
 
 export type ContainerInspectResult =
   | { state: 'running' }
@@ -1740,7 +2057,7 @@ function daemonChangedDuring(daemon: DockerDaemon, docker: DockerCommandRunner):
  * second error or another container's diagnostic never reads as "already gone".
  */
 export function reportsOnlyAbsence(stderr: string, containerId: string): boolean {
-  const match = /^(?:Error response from daemon: |Error: )?No such (?:container|object): (\S+)$/.exec(stderr.trim())
+  const match = /^(?:Error response from daemon: |Error: )?No such (?:container|object): (\S+)$/i.exec(stderr.trim())
   return match?.[1] === containerId
 }
 
@@ -1850,13 +2167,14 @@ const sameDaemon = (a: DockerDaemon, b: DockerDaemon): boolean =>
   a.daemonId === b.daemonId && a.endpoint === b.endpoint && a.context === b.context && a.dockerConfig === b.dockerConfig
 
 /**
- * Every recorded container once, keyed by ID: containers.json first, then run.json emulators missing from it. A
- * record's daemon comes from containers.json, or from the emulator registration when containers.json lacks one. Two
- * records naming different daemons for one ID mark it as a conflict, so no command asks the wrong daemon to remove it.
+ * Every recorded container once, keyed by ID: containers.json first, then run.json emulators, then trezor-agent.json.
+ * A record's daemon comes from the first source that names one. Two records naming different daemons for one ID mark
+ * it as a conflict, so no command asks the wrong daemon to remove it.
  */
 export function trackContainers(
   recorded: readonly RecordedContainer[],
   emulators: readonly EmulatorState[],
+  trezorAgent?: TrezorAgentRecord | null,
 ): Map<string, TrackedContainer> {
   const tracked = new Map<string, TrackedContainer>()
   const merge = (name: string, containerId: string, daemon: DockerDaemon | undefined): void => {
@@ -1866,7 +2184,7 @@ export function trackContainers(
     } else if (existing.daemon === undefined) {
       existing.daemon = daemon
     } else if (daemon !== undefined && !sameDaemon(existing.daemon, daemon) && existing.conflict === null) {
-      existing.conflict = `the run's records name different Docker daemons for container ${containerId} (${describeDaemon(existing.daemon)} as ${existing.daemon.daemonId}, ${describeDaemon(daemon)} as ${daemon.daemonId}); fix containers.json or run.json by hand`
+      existing.conflict = `the run's records name different Docker daemons for container ${containerId} (${describeDaemon(existing.daemon)} as ${existing.daemon.daemonId}, ${describeDaemon(daemon)} as ${daemon.daemonId}); fix containers.json, run.json or trezor-agent.json by hand`
     }
   }
   for (const entry of recorded) {
@@ -1874,6 +2192,9 @@ export function trackContainers(
   }
   for (const emulator of emulators) {
     merge(`emulator:${emulator.device}`, emulator.containerId, emulator.daemon)
+  }
+  if (trezorAgent !== undefined && trezorAgent !== null) {
+    merge('emulator:trezor', trezorAgent.containerId, trezorAgent.daemon)
   }
   return tracked
 }
@@ -1997,7 +2318,18 @@ export function removeRunContainers(
   const containersFile = readContainersFile(paths)
   const stateResult = readRunState(paths)
   const state = stateResult.status === 'ok' ? stateResult.value : null
-  const tracked = trackContainers(containersFile.status === 'ok' ? containersFile.value : [], state?.emulators ?? [])
+  const trezorAgentFile = trezorAgentRecordFile(paths)
+  const trezorAgentResult = select('emulator:trezor')
+    ? readJsonFile(TrezorAgentRecordSchema, trezorAgentFile)
+    : ({ status: 'missing', file: trezorAgentFile } as const)
+  if (trezorAgentResult.status === 'invalid') {
+    errors.push(`emulator:trezor: ${invalidMessage(trezorAgentResult)}; keeping ${trezorAgentFile}`)
+  }
+  const tracked = trackContainers(
+    containersFile.status === 'ok' ? containersFile.value : [],
+    state?.emulators ?? [],
+    trezorAgentResult.status === 'ok' ? trezorAgentResult.value : null,
+  )
   const results: ContainerRemoveResult[] = []
   const removed = new Set<string>()
   for (const { name, containerId, daemon, conflict } of tracked.values()) {
@@ -2023,12 +2355,15 @@ export function removeRunContainers(
     if (state?.emulators !== undefined) {
       tracking.writeRunState({ ...state, emulators: state.emulators.filter((e) => !removed.has(e.containerId)) })
     }
+    if (trezorAgentResult.status === 'ok' && removed.has(trezorAgentResult.value.containerId)) {
+      rmSync(trezorAgentFile, { force: true })
+    }
   }
   return { results, errors }
 }
 
-/** The words `createTrackedContainer` puts in a Docker name: Speculos, or the app-bitcoin builder. */
-const CONTAINER_ROLES = ['ledger', 'elf'] as const
+/** The words `createTrackedContainer` puts in a Docker name: Speculos, the app-bitcoin builder, or Trezor. */
+const CONTAINER_ROLES = ['ledger', 'elf', 'trezor'] as const
 
 /** The exact Docker names this run creates, so run `a` never claims a container named for run `a-b`. */
 function containerNamePattern(runId: string): RegExp {
@@ -2282,7 +2617,8 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
 
 /** True when the run's own Sentinel is alive and holds its port, so its URL reaches this run and no other. */
 export function ownsSentinel(state: RunState): boolean {
-  return isOurProcess(state.sentinel) && portOwnedBy(state.sentinel.port, state.sentinel.pid)
+  const { portOwned, processOurs } = ownsProcessOnPort(state.sentinel, state.sentinel.port)
+  return processOurs && portOwned
 }
 
 /** True when Sentinel at `url` serves the built web app, not just its API. */
@@ -2296,7 +2632,10 @@ export function isMacScreenLocked(): boolean {
   }
   const jxa =
     'ObjC.import("CoreGraphics"); const d = $.CGSessionCopyCurrentDictionary(); d ? Boolean(ObjC.deepUnwrap(ObjC.castRefToObject(d)).CGSSessionScreenIsLocked) : false'
-  const res = runCommandResult('osascript', ['-l', 'JavaScript', '-e', jxa], { env: ChildEnv.with() })
+  const res = runCommandResult('osascript', ['-l', 'JavaScript', '-e', jxa], {
+    env: ChildEnv.with(),
+    timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+  })
   if (res.error === null && res.status === 0) {
     const out = res.stdout.trim()
     if (out === 'true') {
@@ -2306,8 +2645,65 @@ export function isMacScreenLocked(): boolean {
       return false
     }
   }
-  const ioreg = runCommandResult('ioreg', ['-n', 'Root', '-d1'], { env: ChildEnv.with() })
+  const ioreg = runCommandResult('ioreg', ['-n', 'Root', '-d1'], {
+    env: ChildEnv.with(),
+    timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+  })
   return ioreg.error === null && ioreg.status === 0 && /"CGSSessionScreenIsLocked"\s*=\s*Yes\b/.test(ioreg.stdout)
+}
+
+export const HelperStatRecordSchema = z.object({
+  command: z.string(),
+  startupMs: z.number(),
+  spawns: z.number(),
+  elapsedMs: z.number(),
+  time: z.string(),
+})
+
+export type HelperStatRecord = z.infer<typeof HelperStatRecordSchema>
+
+export function beginHelperStats(command: string): (runId: string | undefined) => void {
+  const startupMs = Math.round(process.uptime() * 1_000)
+  const startSpawns = processSpawnCount()
+  const t0 = Date.now()
+  return (runId: string | undefined): void => {
+    if (runId === undefined) {
+      return
+    }
+    try {
+      const paths = runPaths(runId)
+      if (!existsSync(paths.runDir)) {
+        return
+      }
+      mkdirSync(paths.logsDir, { recursive: true })
+      const entry: HelperStatRecord = {
+        command,
+        startupMs,
+        spawns: Math.max(0, processSpawnCount() - startSpawns),
+        elapsedMs: Math.max(0, Date.now() - t0),
+        time: new Date().toISOString(),
+      }
+      appendFileSync(join(paths.logsDir, 'helper-stats.jsonl'), `${JSON.stringify(entry)}\n`)
+    } catch {
+      void runId
+    }
+  }
+}
+
+export function trackHelperStats(command: string): (runId: string) => void {
+  const finish = beginHelperStats(command)
+  let trackedRunId: string | undefined
+  let recorded = false
+  process.once('exit', () => {
+    if (recorded) {
+      return
+    }
+    recorded = true
+    finish(trackedRunId)
+  })
+  return (runId: string): void => {
+    trackedRunId = runId
+  }
 }
 
 export function fail(message: string): never {

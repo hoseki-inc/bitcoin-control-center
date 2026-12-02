@@ -313,23 +313,26 @@ describe.concurrent('helpers/verify', () => {
         const fakeDocker = createFakeDocker(dir, baseWorld())
         const env = { PATH: fakeDocker.pathEnv }
 
-        const [bad, missingDevice, startLedger, startTrezor, badButton, relativeCache, emptyDoctor] = await Promise.all(
-          [
+        const [bad, missingDevice, startLedger, startTrezor, startColdcard, badButton, relativeCache, emptyDoctor] =
+          await Promise.all([
             helperIn(dir, ['emulator', 'bogus'], env),
             helperIn(dir, ['emulator', 'press'], env),
             helperIn(dir, ['emulator', 'start', '--device', 'ledger'], {
               ...env,
               BCC_VERIFY_CACHE_DIR: '/tmp/bcc-test-cache-root',
             }),
-            helperIn(dir, ['emulator', 'start', '--device', 'trezor'], env),
+            helperIn(dir, ['emulator', 'start', '--device', 'trezor'], {
+              ...env,
+              BCC_VERIFY_CACHE_DIR: '/tmp/bcc-test-cache-root',
+            }),
+            helperIn(dir, ['emulator', 'start', '--device', 'coldcard'], env),
             helperIn(dir, ['emulator', 'press', '--device', 'ledger', '--button', 'up'], env),
             helperIn(dir, ['emulator', 'start', '--device', 'ledger'], {
               ...env,
               BCC_VERIFY_CACHE_DIR: './relative-cache',
             }),
             helperIn(dir, ['doctor', '--run', 'empty-run'], env),
-          ],
-        )
+          ])
         assert.equal(bad.failed, true)
         assert.match(bad.output, /Expected emulator action/)
         assert.equal(missingDevice.failed, true)
@@ -337,7 +340,9 @@ describe.concurrent('helpers/verify', () => {
         assert.equal(startLedger.failed, true)
         assert.match(startLedger.output, /No verification run exists/)
         assert.equal(startTrezor.failed, true)
-        assert.match(startTrezor.output, /Trezor emulator runner is not implemented yet \(seed: primary\)/)
+        assert.match(startTrezor.output, /No verification run exists/)
+        assert.equal(startColdcard.failed, true)
+        assert.match(startColdcard.output, /Coldcard emulator runner is not implemented yet \(seed: primary\)/)
         assert.equal(badButton.failed, true)
         assert.match(badButton.output, /Unknown --button up/)
         assert.equal(relativeCache.failed, true)
@@ -921,7 +926,7 @@ describe.concurrent('helpers/verify', () => {
         // A git that hangs on the build stamp's diff, as a slow one would, and passes everything else to the real git.
         const bin = join(dir, 'bin')
         mkdirSync(bin)
-        const realGit = runCommand('which', ['git'], { env: ChildEnv.with() }).trim()
+        const realGit = runCommand('which', ['git'], { env: ChildEnv.with(), timeoutMs: 15_000 }).trim()
         const marker = join(dir, 'stamping')
         writeFileSync(
           join(bin, 'git'),
@@ -950,6 +955,7 @@ describe.concurrent('helpers/verify', () => {
         const bridgePid = bridge.pid ?? 0
         const started = runCommand('ps', ['-o', 'lstart=', '-p', String(bridgePid)], {
           env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+          timeoutMs: 15_000,
         }).trim()
         writeJson(join(runDir, 'processes.json'), [{ name: 'ledger-bridge', pid: bridgePid, startedAt: started }])
         const bridgeGone = new Promise<void>((done) => {
@@ -981,7 +987,7 @@ describe.concurrent('helpers/verify', () => {
       const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
       const bin = join(dir, 'bin')
       mkdirSync(bin)
-      const realGit = runCommand('which', ['git'], { env: ChildEnv.with() }).trim()
+      const realGit = runCommand('which', ['git'], { env: ChildEnv.with(), timeoutMs: 15_000 }).trim()
       const stagedContainers = join(dir, 'containers.json')
       const stagedProcesses = join(dir, 'processes.json')
       writeJson(stagedContainers, [containerRecord('emulator:ledger', CID_1, DAEMON_A)])
@@ -1306,5 +1312,98 @@ describe.concurrent('helpers/verify', () => {
         /FAIL\s+emulators.*is not running.*a continuation has been owed for 10 s.*stop --device ledger/,
       )
     })
+  }, 45_000)
+
+  it('emulator status reports stray valid trezor-agent.json, fails on invalid credential, and flags daemon conflicts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'verify-trezor-status-'))
+    try {
+      const fakeDocker = createFakeDocker(dir, baseWorld({ [CID_1]: 'running' }))
+      const env = { PATH: fakeDocker.pathEnv }
+      const runId = 'trezor-status-run'
+      const runDir = runDirIn(dir, runId)
+      mkdirSync(runDir, { recursive: true })
+      const credFile = join(runDir, 'trezor-agent.json')
+      const token = 'a'.repeat(64)
+
+      writeJson(credFile, { containerId: CID_1, apiPort: 45050, token, daemon: DAEMON_A })
+      const [strayAll, strayTrezor, strayLedger] = await Promise.all([
+        helperIn(dir, ['emulator', 'status', '--run', runId], env),
+        helperIn(dir, ['emulator', 'status', '--run', runId, '--device', 'trezor'], env),
+        helperIn(dir, ['emulator', 'status', '--run', runId, '--device', 'ledger'], env),
+      ])
+      assert.equal(strayAll.failed, false, strayAll.output)
+      assert.match(strayAll.output, new RegExp(`emulator:trezor: container=${CID_1} \\(running\\)`))
+      assert.doesNotMatch(strayAll.output, /No emulators recorded/)
+      assert.equal(strayTrezor.failed, false, strayTrezor.output)
+      assert.match(strayTrezor.output, new RegExp(`emulator:trezor: container=${CID_1} \\(running\\)`))
+      assert.doesNotMatch(strayTrezor.output, /No trezor emulator recorded/)
+      assert.equal(strayLedger.failed, false, strayLedger.output)
+      assert.match(strayLedger.output, /No ledger emulator recorded/)
+
+      writeFileSync(credFile, '{bad-json')
+      const beforeInvalid = fakeDocker.readCalls().length
+      const [invalidAll, invalidTrezor, invalidLedger] = await Promise.all([
+        helperIn(dir, ['emulator', 'status', '--run', runId], env),
+        helperIn(dir, ['emulator', 'status', '--run', runId, '--device', 'trezor'], env),
+        helperIn(dir, ['emulator', 'status', '--run', runId, '--device', 'ledger'], env),
+      ])
+      assert.equal(invalidAll.failed, true)
+      assert.match(invalidAll.output, /does not parse/)
+      assert.equal(invalidTrezor.failed, true)
+      assert.match(invalidTrezor.output, /does not parse/)
+      assert.equal(invalidLedger.failed, false, invalidLedger.output)
+      assert.match(invalidLedger.output, /No ledger emulator recorded/)
+      assert.deepEqual(fakeDocker.readCalls().slice(beforeInvalid), [])
+
+      const conflictDaemon = { daemonId: 'daemon-b', context: 'local-b', endpoint: ENDPOINT_B }
+      writeJson(credFile, { containerId: CID_1, apiPort: 45050, token, daemon: conflictDaemon })
+      writeJson(join(runDir, 'containers.json'), [containerRecord('emulator:trezor', CID_1, DAEMON_A)])
+      const conflictRegex = /different Docker daemons for container 1{64}/
+      const beforeConflictExtra = fakeDocker.readCalls().length
+      const conflictExtraResults = await Promise.all([
+        helperIn(dir, ['emulator', 'status', '--run', runId], env),
+        helperIn(dir, ['emulator', 'status', '--run', runId, '--device', 'trezor'], env),
+      ])
+      for (const res of conflictExtraResults) {
+        assert.equal(res.failed, true)
+        assert.match(res.output, conflictRegex)
+      }
+      assert.deepEqual(fakeDocker.readCalls().slice(beforeConflictExtra), [])
+
+      writeJson(
+        join(runDir, 'run.json'),
+        runStateRecord(runId, [
+          {
+            device: 'trezor',
+            model: 'safe5',
+            seed: 'secondary',
+            containerId: CID_1,
+            daemon: DAEMON_A,
+            apiPort: 45050,
+            healthUrl: 'http://127.0.0.1:45050/health',
+          },
+        ]),
+      )
+      const beforeConflictRun = fakeDocker.readCalls().length
+      const conflictRunResults = await Promise.all([
+        helperIn(dir, ['emulator', 'status', '--run', runId, '--device', 'trezor'], env),
+        helperIn(dir, ['emulator', 'press', '--run', runId, '--device', 'trezor'], env),
+      ])
+      for (const res of conflictRunResults) {
+        assert.equal(res.failed, true)
+        assert.match(res.output, conflictRegex)
+      }
+      assert.deepEqual(fakeDocker.readCalls().slice(beforeConflictRun), [])
+
+      writeFileSync(credFile, '{bad-json')
+      const invalidPress = await callsDuring(fakeDocker, async () =>
+        helperIn(dir, ['emulator', 'press', '--run', runId, '--device', 'trezor'], env),
+      )
+      assert.equal(invalidPress.result.failed, true)
+      assert.match(invalidPress.result.output, /does not parse/)
+      assert.deepEqual(invalidPress.calls, [])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   }, 45_000)
 })

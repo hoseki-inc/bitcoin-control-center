@@ -6,7 +6,7 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { type Browser, type BrowserContext, type Locator, type Page, chromium } from 'playwright-core'
 import { z } from 'zod'
 import { applyRunFault } from '../fault-apply'
-import { type AsyncCommandResult, type ChildProcess, runAsync, verifyHelperEnv } from '../process'
+import { type AsyncCommandResult, type ChildProcess, runAsync, verifyCliHelperEnv } from '../process'
 import {
   EVIDENCE_ROOT,
   FAULT_MODES,
@@ -173,7 +173,7 @@ export async function runHelperAsync(
   options.log?.(`$ helpers/verify ${args.join(' ')}`)
   const result = await runAsync(HELPER_BIN, [...args], {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv(extraEnv),
+    env: verifyCliHelperEnv(extraEnv),
     timeoutMs,
     onSpawn: options.onSpawn,
   })
@@ -204,6 +204,14 @@ export async function runHelperChecked(args: readonly string[], options: HelperC
   return result.stdout
 }
 
+export async function runDuringArmedWaits(
+  action: () => Promise<void>,
+  armWaits: readonly (() => Promise<void>)[],
+): Promise<void> {
+  const waits = armWaits.map(async (arm) => arm())
+  await Promise.all([...waits, action()])
+}
+
 export interface RecipeDriverApi {
   readonly runId: string
   readonly recipeId: string
@@ -232,6 +240,7 @@ export interface RecipeDriverApi {
   has: (...items: Array<string | RegExp | Locator>) => Promise<void>
   body: () => Promise<string>
   ck: (label: string, ...items: Array<string | RegExp | Locator>) => Promise<void>
+  during: (action: () => Promise<void>, ...markers: Array<string | RegExp | Locator>) => Promise<void>
   click: (locator: Locator) => Promise<void>
   c: (name: string | RegExp) => Promise<void>
   l: (name: string | RegExp) => Promise<void>
@@ -294,6 +303,28 @@ export async function applyRunFaultInProcess(paths: RunPaths, target: string, mo
   await applyRunFault(paths, target, mode)
 }
 
+export const RECIPE_TEARDOWN_TIMEOUT_MS = 30_000
+
+export async function runBoundedTeardown(
+  timeoutMs: number,
+  label: string,
+  teardown: () => Promise<void>,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Teardown timed out after ${timeoutMs}ms on ${label}`))
+    }, timeoutMs)
+  })
+  try {
+    await Promise.race([teardown(), timeout])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 export async function runRecipeWithContext(options: {
   runId: string
   recipeId: string
@@ -306,6 +337,8 @@ export async function runRecipeWithContext(options: {
   onSpawn?: (child: ChildProcess) => void
   onBrowser?: (browser: Browser) => void
   onBrowserClosed?: (browser: Browser) => void
+  onRecipeCompleted?: () => void
+  teardownTimeoutMs?: number
 }): Promise<{ attemptDir: string; doctorAfterPassed: boolean; retried: boolean; retryNote: string }> {
   const { runId, recipeId, fn, sharedBrowser } = options
   const paths = runPaths(runId)
@@ -455,6 +488,15 @@ export async function runRecipeWithContext(options: {
     await has(...items)
     await snap(label)
   }
+  const during = async (action: () => Promise<void>, ...markers: Array<string | RegExp | Locator>): Promise<void> => {
+    await runDuringArmedWaits(
+      action,
+      markers.map((marker) => async () => {
+        const loc = isStringOrRegExp(marker) ? T(marker) : marker
+        await loc.first().waitFor({ state: 'visible', timeout: 15_000 })
+      }),
+    )
+  }
   const click = async (locator: Locator): Promise<void> => {
     await locator.click()
     await aria()
@@ -568,6 +610,7 @@ export async function runRecipeWithContext(options: {
     has,
     body,
     ck,
+    during,
     click,
     c,
     l,
@@ -588,6 +631,7 @@ export async function runRecipeWithContext(options: {
   }
 
   let doctorAfterPassed = false
+  let recipeFailed = false
   try {
     if (!state.electron && options.skipInitialNav !== true && !SKIP_INITIAL_NAV.has(recipeId)) {
       await nav('/')
@@ -612,9 +656,11 @@ export async function runRecipeWithContext(options: {
     doctorAfterPassed = true
     trace('Doctor ok=true')
     await v('evidence', 'record', recipeId, '--status', 'verified')
+    options.onRecipeCompleted?.()
     options.log?.(`${recipeId} PASS`)
     return { attemptDir: folder, doctorAfterPassed, retried, retryNote }
   } catch (error) {
+    recipeFailed = true
     const rawMsg = error instanceof Error ? error.message : String(error)
     const msg = sanitizeEvidenceText(rawMsg)
       .replace(/\x1B\[[0-9;]*m/g, '')
@@ -630,12 +676,25 @@ export async function runRecipeWithContext(options: {
     options.log?.(`${recipeId} FAIL ${msg}`)
     throw error
   } finally {
-    if (!state.electron) {
-      await ctx.close().catch(() => {})
+    const teardownMs = options.teardownTimeoutMs ?? RECIPE_TEARDOWN_TIMEOUT_MS
+    const teardownWork = async (): Promise<void> => {
+      if (!state.electron) {
+        await ctx.close().catch(() => {})
+      }
+      if (ownBrowser !== null) {
+        await ownBrowser.close().catch(() => {})
+        options.onBrowserClosed?.(ownBrowser)
+      }
     }
-    if (ownBrowser !== null) {
-      await ownBrowser.close().catch(() => {})
-      options.onBrowserClosed?.(ownBrowser)
+    if (recipeFailed) {
+      try {
+        await runBoundedTeardown(teardownMs, `${runId} ${recipeId}`, teardownWork)
+      } catch (teardownErr) {
+        const msg = teardownErr instanceof Error ? teardownErr.message : String(teardownErr)
+        options.log?.(msg)
+      }
+    } else {
+      await runBoundedTeardown(teardownMs, `${runId} ${recipeId}`, teardownWork)
     }
   }
 }

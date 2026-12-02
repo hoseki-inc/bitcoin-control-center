@@ -1,0 +1,825 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Ok } from '@hoseki/packages/result'
+import { describe, it } from 'vitest'
+import { EMULATOR_PRIMARY, EMULATOR_SECONDARY } from '../emulator-seeds'
+import type { CommandResult } from '../process'
+import {
+  type DockerCommandRunner,
+  type DockerDaemon,
+  type EmulatorState,
+  type RunPaths,
+  type RunState,
+  TrezorAgentRecordSchema,
+  cleanupRunResources,
+  readContainersFile,
+  readJsonFile,
+  readReservation,
+  readRunState,
+  runPaths,
+  trackContainers,
+  trezorAgentRecordFile,
+  withRunLock,
+  writeJson,
+} from '../run'
+import {
+  CONTAINER_TREZOR_ELF,
+  decodeExtendedKeyPayload,
+  extendedKeyPayloadMatches,
+  probeTrezorHealth,
+  releaseTrezor,
+  reserveTrezor,
+  startTrezorEmulator,
+  verifyTrezorSeed,
+} from './trezor'
+import type { TrezorAgentApi, TrezorHealth } from './trezor-driver'
+import { PINNED_TREZOR_EMU_SHA256 } from './trezor-image'
+
+const CID = '1'.repeat(64)
+const DAEMON: DockerDaemon = { daemonId: 'daemon-test-1', context: 'default' }
+const PIN_HASH = 'a'.repeat(64)
+
+function okCmd(stdout = ''): CommandResult {
+  return { status: 0, stdout, stderr: '', error: null }
+}
+
+interface FakeRunFixture {
+  root: string
+  paths: RunPaths
+}
+
+function makeFakeRun(runId: string): FakeRunFixture {
+  const root = mkdtempSync(join(tmpdir(), 'bcc-trezor-unit-'))
+  const runDir = join(root, runId)
+  const paths: RunPaths = {
+    ...runPaths(runId),
+    runDir,
+    dataDir: join(runDir, 'data'),
+    appDir: join(runDir, 'app'),
+    logsDir: join(runDir, 'logs'),
+    stateFile: join(runDir, 'run.json'),
+    processesFile: join(runDir, 'processes.json'),
+    containersFile: join(runDir, 'containers.json'),
+    intentsFile: join(runDir, 'container-intents.json'),
+    fakesFile: join(runDir, 'fakes.json'),
+    faultsFile: join(runDir, 'faults.json'),
+    appliedFaultsFile: join(runDir, 'faults-applied.json'),
+    lockDir: join(root, `${runId}.lock`),
+  }
+  mkdirSync(paths.runDir, { recursive: true })
+  const state: RunState = {
+    runId,
+    launchedAt: new Date().toISOString(),
+    fresh: false,
+    desktop: false,
+    electron: false,
+    setupPinInUi: false,
+    pin: false,
+    build: { commit: 'abc', tree: 't', dirty: false },
+    url: 'http://127.0.0.1:9',
+    sentinel: { name: 'sentinel', pid: 999_999, startedAt: 'never', port: 9 },
+    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11 },
+  }
+  writeJson(paths.stateFile, state)
+  return { root, paths }
+}
+
+function fakeApiForSeed(seed: 'primary' | 'secondary', elfHash = PIN_HASH): TrezorAgentApi {
+  const chosen = seed === 'primary' ? EMULATOR_PRIMARY : EMULATOR_SECONDARY
+  const idleScreen = {
+    layout_type: 'Delizia',
+    main_component: 'Homescreen',
+    title: '',
+    subtitle: '',
+    text_content: '',
+    all_components: ['Homescreen'],
+    page_count: 1,
+  }
+  return {
+    health: async () => ({ ok: true, model: 'T3T1', elf_sha256: elfHash, screen: idleScreen }),
+    features: async () => ({ model: 'Safe 5', internal_model: 'T3T1', label: 'Verify Trezor' }),
+    load: async () => ({ ok: true }),
+    publicKey: async (req) => ({
+      xpub: req.path === "m/84'/0'/0'" ? chosen.accounts.nativeSegwit.xpub.toString() : chosen.multisigXpub.toString(),
+      node: { depth: 3, fingerprint: 0, child_num: 0, chain_code: '00'.repeat(32), public_key: '02'.repeat(33) },
+    }),
+    signMessage: async () => {
+      throw new Error('unused')
+    },
+    screen: async () => ({
+      layout_type: 'Delizia',
+      main_component: 'Homescreen',
+      title: '',
+      subtitle: '',
+      text_content: '',
+      all_components: ['Homescreen'],
+      page_count: 1,
+    }),
+    press: async () => {
+      throw new Error('unused')
+    },
+    screenshot: async () => Buffer.alloc(0),
+    cancel: async () => {},
+  }
+}
+
+describe('trezor xpub payload decoding and seed check', () => {
+  it('matches zpub and xpub representing the same BIP-32 key payload and rejects mismatches', () => {
+    // BIP-84 vector for primary seed (abandon ... about) at m/84'/0'/0'
+    const primaryZpub =
+      'zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs'
+    const primaryXpub = EMULATOR_PRIMARY.accounts.nativeSegwit.xpub.toString()
+    const secondaryXpub = EMULATOR_SECONDARY.accounts.nativeSegwit.xpub.toString()
+
+    assert.equal(decodeExtendedKeyPayload(primaryZpub).isOk(), true)
+    assert.equal(extendedKeyPayloadMatches(primaryZpub, primaryXpub).unwrap(), true)
+    assert.equal(extendedKeyPayloadMatches(primaryZpub, secondaryXpub).unwrap(), false)
+    assert.equal(decodeExtendedKeyPayload('not-a-valid-xpub').isErr(), true)
+  })
+
+  it('refuses when the device returns xpubs for the wrong seed', async () => {
+    const ok = await verifyTrezorSeed(fakeApiForSeed('secondary'), 'secondary')
+    assert.equal(ok.isOk(), true)
+
+    const mismatch = await verifyTrezorSeed(fakeApiForSeed('primary'), 'secondary')
+    assert.ok(mismatch.isErr())
+    assert.match(mismatch.unwrapErr(), /seed check mismatch for secondary/)
+  })
+})
+
+describe('startTrezorEmulator lifecycle and rollback', () => {
+  function fakeDockerRunner(calls: string[][]): DockerCommandRunner {
+    return (args) => {
+      calls.push(args)
+      if (args[0] === 'info') {
+        return okCmd(`${DAEMON.daemonId}\n`)
+      }
+      if (args[0] === 'create') {
+        const cidIdx = args.indexOf('--cidfile')
+        const cidFile = cidIdx >= 0 ? args[cidIdx + 1] : undefined
+        if (cidFile !== undefined) {
+          writeFileSync(cidFile, `${CID}\n`)
+        }
+        return okCmd(`${CID}\n`)
+      }
+      if (args[0] === 'port') {
+        return okCmd('127.0.0.1:45050\n')
+      }
+      if (args[0] === 'rm') {
+        return okCmd(`${CID}\n`)
+      }
+      if (args[0] === 'inspect') {
+        return { status: 1, stdout: '', stderr: 'No such object', error: null }
+      }
+      return okCmd()
+    }
+  }
+
+  it('starts, verifies ELF hash and seed, writes trezor-agent.json, and records run.json', async () => {
+    const { root, paths } = makeFakeRun('trezor-ok')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          generateToken: () => 'b'.repeat(64),
+        },
+      )
+      assert.ok(res.isOk())
+      const entry = res.unwrap()
+      assert.equal(entry.device, 'trezor')
+      assert.equal(entry.model, 'safe5')
+      assert.equal(entry.seed, 'secondary')
+      assert.equal(entry.apiPort, 45050)
+      assert.equal(entry.healthUrl, 'http://127.0.0.1:45050/health')
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), true)
+      const savedToken = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+      assert.equal(savedToken.status, 'ok')
+      assert.equal(savedToken.value.token, 'b'.repeat(64))
+
+      const state = readRunState(paths)
+      assert.equal(state.status, 'ok')
+      assert.equal(state.value.emulators?.length, 1)
+      assert.equal(statSync(trezorAgentRecordFile(paths)).mode & 0o777, 0o600)
+      const createCall = calls.find((c) => c[0] === 'create')
+      assert.ok(createCall !== undefined)
+      assert.ok(createCall.includes(`TREZOR_EXPECTED_ELF_SHA256=${PIN_HASH}`))
+      assert.ok(calls.some((c) => c[0] === 'cp' && c[2]?.endsWith(':/trezor/emulator') === true))
+      const tokenCp = calls.find((c) => c[0] === 'cp' && c[2]?.endsWith(':/trezor/agent-token') === true)
+      assert.ok(tokenCp !== undefined)
+      assert.equal(tokenCp[1]?.startsWith(paths.runDir), true, 'token must be staged under paths.runDir')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses commit and preserves competing Trezor registration and credentials when reservation is lost', async () => {
+    const { root, paths } = makeFakeRun('trezor-lost-res')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const competingCid = '2'.repeat(64)
+      const competingToken = 'c'.repeat(64)
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => {
+            const base = fakeApiForSeed('secondary', PIN_HASH)
+            return {
+              ...base,
+              load: async () => {
+                await withRunLock(paths, (tracking) => {
+                  tracking.writeReservation(null)
+                })
+                writeJson(trezorAgentRecordFile(paths), {
+                  containerId: competingCid,
+                  apiPort: 49999,
+                  token: competingToken,
+                })
+                return { ok: true }
+              },
+            }
+          },
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /lost its Trezor start reservation/)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+      const preserved = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+      assert.equal(preserved.status, 'ok')
+      assert.equal(preserved.value.containerId, competingCid)
+      assert.equal(preserved.value.token, competingToken)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses commit and preserves competing Trezor registration when run.json already has a Trezor', async () => {
+    const { root, paths } = makeFakeRun('trezor-competing')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const competingCid = '3'.repeat(64)
+      const competingToken = 'd'.repeat(64)
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => {
+            const base = fakeApiForSeed('secondary', PIN_HASH)
+            return {
+              ...base,
+              load: async () => {
+                const competing: EmulatorState = {
+                  device: 'trezor',
+                  model: 'safe3',
+                  seed: 'primary',
+                  containerId: competingCid,
+                  daemon: DAEMON,
+                  apiPort: 48888,
+                  healthUrl: 'http://127.0.0.1:48888/health',
+                }
+                await withRunLock(paths, (tracking) => {
+                  const st = readRunState(paths)
+                  assert.equal(st.status, 'ok')
+                  tracking.writeRunState({ ...st.value, emulators: [competing] })
+                })
+                writeJson(trezorAgentRecordFile(paths), {
+                  containerId: competingCid,
+                  apiPort: 48888,
+                  token: competingToken,
+                })
+                return { ok: true }
+              },
+            }
+          },
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /already has a Trezor emulator registered/)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+      const state = readRunState(paths)
+      assert.equal(state.status, 'ok')
+      assert.equal(state.value.emulators?.length, 1)
+      const [firstEmulator] = state.value.emulators ?? []
+      assert.equal(firstEmulator?.containerId, competingCid)
+      const preserved = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+      assert.equal(preserved.status, 'ok')
+      assert.equal(preserved.value.token, competingToken)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rolls back owned container when writing trezor-agent.json throws', async () => {
+    const { root, paths } = makeFakeRun('trezor-write-throw')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          writeRecord: () => {
+            throw new Error('ENOSPC writing trezor-agent.json')
+          },
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /ENOSPC writing trezor-agent\.json/)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rolls back owned container when commit lock throws', async () => {
+    const { root, paths } = makeFakeRun('trezor-lock-throw')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          commitLock: async () => {
+            throw new Error('run lock timed out at commit')
+          },
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /run lock timed out at commit/)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses overlapping same-process reservations and ignores releases from another start identity', async () => {
+    const { root, paths } = makeFakeRun('trezor-overlap-res')
+    try {
+      const first = await reserveTrezor(paths)
+      assert.ok(first.isOk(), first.isErr() ? first.unwrapErr() : '')
+      const second = await reserveTrezor(paths)
+      assert.ok(second.isErr(), 'overlapping same-process reservation must be refused')
+      assert.match(second.unwrapErr(), /already has an emulator start in progress/)
+
+      await releaseTrezor(paths, { ownerId: 'other-start-owner-id' })
+      const stillHeld = readReservation(paths)
+      assert.equal(stillHeld.status, 'ok')
+      assert.equal(stillHeld.value.ownerId, first.unwrap().ownerId)
+
+      await releaseTrezor(paths, first.unwrap())
+      assert.equal(readReservation(paths).status, 'missing')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('undoes run.json registration, containers.json and credential when reservation clear throws and Docker removes', async () => {
+    const { root, paths } = makeFakeRun('trezor-post-reg-rm-ok')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          commitLock: async (lockPaths, fn) =>
+            withRunLock(lockPaths, async (tracking) =>
+              fn({
+                ...tracking,
+                writeReservation: (reservation) => {
+                  if (reservation === null) {
+                    throw new Error('EIO clearing reservation after registration')
+                  }
+                  tracking.writeReservation(reservation)
+                },
+              }),
+            ),
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /EIO clearing reservation after registration/)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+      const state = readRunState(paths)
+      assert.equal(state.status, 'ok')
+      assert.equal((state.value.emulators ?? []).length, 0)
+      const containers = readContainersFile(paths)
+      assert.equal(containers.status === 'ok' ? containers.value.length : 0, 0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('retains registration, container journal and credential when reservation clear throws and Docker removal fails', async () => {
+    const { root, paths } = makeFakeRun('trezor-post-reg-rm-fail')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const baseDocker = fakeDockerRunner(calls)
+      const failingRmDocker: DockerCommandRunner = (args, daemon) => {
+        if (args[0] === 'rm') {
+          calls.push(args)
+          return { status: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon', error: null }
+        }
+        return baseDocker(args, daemon)
+      }
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: failingRmDocker,
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          commitLock: async (lockPaths, fn) =>
+            withRunLock(lockPaths, async (tracking) =>
+              fn({
+                ...tracking,
+                writeReservation: (reservation) => {
+                  if (reservation === null) {
+                    throw new Error('EIO clearing reservation after registration')
+                  }
+                  tracking.writeReservation(reservation)
+                },
+              }),
+            ),
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /stays recorded/)
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), true)
+      const state = readRunState(paths)
+      assert.equal(state.status, 'ok')
+      assert.equal(state.value.emulators?.length, 1)
+      const containers = readContainersFile(paths)
+      assert.equal(containers.status, 'ok')
+      assert.equal(containers.value.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('late rollback preserves a replacement start credential written after lock release', async () => {
+    const { root, paths } = makeFakeRun('trezor-late-rollback-preserves-next')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'elf-bytes')
+      const replacementCid = '9'.repeat(64)
+      const replacementToken = 'f'.repeat(64)
+
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner([]),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          commitLock: async (lockPaths, fn) => {
+            await withRunLock(lockPaths, fn)
+            // Simulate another start overwriting trezor-agent.json after lock release before our rollback runs.
+            writeJson(
+              trezorAgentRecordFile(lockPaths),
+              { containerId: replacementCid, apiPort: 45123, token: replacementToken, daemon: DAEMON },
+              0o600,
+            )
+            throw new Error('simulated lock release failure after tombstone move')
+          },
+        },
+      )
+      assert.ok(res.isErr())
+      const record = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+      assert.equal(record.status, 'ok')
+      assert.equal(record.value.containerId, replacementCid)
+      assert.equal(record.value.token, replacementToken)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('start refuses while a retained or invalid trezor-agent.json exists and cleanup reconciles credential-only state', async () => {
+    const { root, paths } = makeFakeRun('trezor-credential-lifecycle')
+    try {
+      const token = 'a'.repeat(64)
+      const otherDaemon: DockerDaemon = { daemonId: 'daemon-test-2', context: 'other' }
+
+      // 1. startProblem refuses while valid trezor-agent.json exists
+      writeJson(trezorAgentRecordFile(paths), { containerId: CID, apiPort: 5050, token, daemon: DAEMON }, 0o600)
+      const blockedValid = await reserveTrezor(paths)
+      assert.ok(blockedValid.isErr())
+      assert.match(blockedValid.unwrapErr(), /already has a Trezor emulator/)
+
+      // 2. trackContainers marks a daemon conflict between containers.json and trezor-agent.json
+      const conflictTracked = trackContainers(
+        [
+          {
+            name: 'emulator:trezor',
+            containerId: CID,
+            image: 'img',
+            startedAt: '2026-01-01T00:00:00.000Z',
+            daemon: otherDaemon,
+          },
+        ],
+        [],
+        { containerId: CID, apiPort: 5050, token, daemon: DAEMON },
+      )
+      assert.ok(conflictTracked.get(CID)?.conflict !== null)
+
+      // 3. credential-only cleanup retains runDir and credential when removal fails
+      const failedCleanup = await cleanupRunResources(paths, {
+        stopProcess: async () => ({ state: 'stopped' }),
+        removeContainer: (cid, daemon) => {
+          assert.equal(cid, CID)
+          assert.deepEqual(daemon, DAEMON)
+          return { containerId: cid, removed: false, detail: 'daemon unavailable' }
+        },
+        log: () => undefined,
+      })
+      assert.equal(failedCleanup.ok, false)
+      assert.equal(failedCleanup.removedRunDir, false)
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), true)
+
+      // 4. invalid trezor-agent.json refuses start and blocks cleanup
+      writeFileSync(trezorAgentRecordFile(paths), '{not-json')
+      const blockedInvalid = await reserveTrezor(paths)
+      assert.ok(blockedInvalid.isErr())
+      assert.match(blockedInvalid.unwrapErr(), /stop the device or clean up/)
+      const invalidCleanup = await cleanupRunResources(paths, {
+        stopProcess: async () => ({ state: 'stopped' }),
+        removeContainer: () => {
+          throw new Error('should not remove for invalid credential')
+        },
+        log: () => undefined,
+      })
+      assert.equal(invalidCleanup.ok, false)
+      assert.equal(invalidCleanup.removedRunDir, false)
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), true)
+
+      // 5. credential-only cleanup removes container, unlinks credential, and deletes runDir once confirmed
+      writeJson(trezorAgentRecordFile(paths), { containerId: CID, apiPort: 5050, token, daemon: DAEMON }, 0o600)
+      const okCleanup = await cleanupRunResources(paths, {
+        stopProcess: async () => ({ state: 'stopped' }),
+        removeContainer: (cid, daemon) => {
+          assert.equal(cid, CID)
+          assert.deepEqual(daemon, DAEMON)
+          return { containerId: cid, removed: true, detail: 'removed container' }
+        },
+        log: () => undefined,
+      })
+      assert.equal(okCleanup.ok, true)
+      assert.equal(okCleanup.removedContainers.length, 1)
+      assert.equal(okCleanup.removedRunDir, true)
+      assert.equal(existsSync(paths.runDir), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rolls back container and token file when in-container ELF hash mismatches', async () => {
+    const { root, paths } = makeFakeRun('trezor-bad-hash')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', 'f'.repeat(64)),
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /does not match pinned/)
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rolls back container when seed check fails', async () => {
+    const { root, paths } = makeFakeRun('trezor-bad-seed')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'fake-elf')
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe3',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('primary', PIN_HASH),
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /seed check mismatch/)
+      assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+      assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('probeTrezorHealth fail-closed ELF verification', () => {
+  const expectedArm64Safe5 = PINNED_TREZOR_EMU_SHA256.arm64.safe5
+  const idlePayload = (elfSha256 = expectedArm64Safe5): TrezorHealth => ({
+    ok: true,
+    model: 'T3T1',
+    elf_sha256: elfSha256,
+    screen: {
+      layout_type: 'Delizia',
+      main_component: 'Homescreen',
+      title: '',
+      subtitle: '',
+      text_content: '',
+      all_components: ['Homescreen'],
+      page_count: 1,
+    },
+  })
+  const emulator: EmulatorState = {
+    device: 'trezor',
+    model: 'safe5',
+    seed: 'secondary',
+    containerId: CID,
+    daemon: DAEMON,
+    apiPort: 45050,
+    healthUrl: 'http://127.0.0.1:45050/health',
+  }
+
+  it('fails closed when no Docker daemon is recorded and never claims ELF verified', () => {
+    const { root, paths } = makeFakeRun('probe-no-daemon')
+    try {
+      writeJson(trezorAgentRecordFile(paths), { containerId: CID, apiPort: 45050, token: 'e'.repeat(64) }, 0o600)
+      const res = probeTrezorHealth(paths, emulator, undefined, idlePayload())
+      assert.equal(res.ok, false)
+      assert.match(res.detail, /no Docker daemon recorded/i)
+      assert.equal(res.summary, undefined)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when trezor-agent.json is missing', () => {
+    const { root, paths } = makeFakeRun('probe-no-record')
+    try {
+      const res = probeTrezorHealth(paths, emulator, DAEMON, idlePayload(), {
+        detectArch: () => Ok('arm64' as const),
+        docker: () => okCmd(`${expectedArm64Safe5}  ${CONTAINER_TREZOR_ELF}\n`),
+      })
+      assert.equal(res.ok, false)
+      assert.match(res.detail, /token record unreadable/i)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when in-container sha256sum mismatches pinned hash', () => {
+    const { root, paths } = makeFakeRun('probe-bad-rehash')
+    try {
+      writeJson(trezorAgentRecordFile(paths), { containerId: CID, apiPort: 45050, token: 'e'.repeat(64) }, 0o600)
+      const res = probeTrezorHealth(paths, emulator, DAEMON, idlePayload(), {
+        detectArch: () => Ok('arm64' as const),
+        docker: () => okCmd(`${'0'.repeat(64)}  ${CONTAINER_TREZOR_ELF}\n`),
+      })
+      assert.equal(res.ok, false)
+      assert.match(res.detail, /in-container Trezor ELF SHA-256.*does not match pinned/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when agent-reported elf_sha256 mismatches pinned hash', () => {
+    const { root, paths } = makeFakeRun('probe-bad-agent-hash')
+    try {
+      writeJson(trezorAgentRecordFile(paths), { containerId: CID, apiPort: 45050, token: 'e'.repeat(64) }, 0o600)
+      const res = probeTrezorHealth(paths, emulator, DAEMON, idlePayload('f'.repeat(64)), {
+        detectArch: () => Ok('arm64' as const),
+        docker: () => okCmd(`${expectedArm64Safe5}  ${CONTAINER_TREZOR_ELF}\n`),
+      })
+      assert.equal(res.ok, false)
+      assert.match(res.detail, /Trezor agent reported ELF SHA-256/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('reports ELF verified only when record, in-container re-hash, agent digest, and idle screen all pass', () => {
+    const { root, paths } = makeFakeRun('probe-ok')
+    try {
+      writeJson(trezorAgentRecordFile(paths), { containerId: CID, apiPort: 45050, token: 'e'.repeat(64) }, 0o600)
+      const res = probeTrezorHealth(paths, emulator, DAEMON, idlePayload(), {
+        detectArch: () => Ok('arm64' as const),
+        docker: () => okCmd(`${expectedArm64Safe5}  ${CONTAINER_TREZOR_ELF}\n`),
+      })
+      assert.equal(res.ok, true)
+      assert.equal(res.summary, 'screen idle, ELF verified')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})

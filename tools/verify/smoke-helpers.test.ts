@@ -13,8 +13,11 @@ import {
   parseLsofOpenFiles,
   parseScopedUsdAmount,
   parseVerifyDownloadEvent,
+  reloadAfterInitialLoad,
+  runTorBootstrapWithRetry,
   smokeRunProblem,
   snapshotDir,
+  summarizeTorDataDir,
   verifyCleanShutdownLog,
   verifyFolderUntouched,
   waitForCondition,
@@ -293,5 +296,250 @@ describe('waitForCondition', () => {
     await assert.rejects(async () => {
       await waitForCondition('impossible state', () => false, 40, 10)
     }, /Timed out after 40ms waiting for impossible state/)
+  })
+})
+
+describe('reloadAfterInitialLoad', () => {
+  it('waits for initial load state to settle before issuing page.reload', async () => {
+    const events: string[] = []
+    let releaseInitialLoad: () => void = () => {}
+    const initialLoadReady = new Promise<void>((done) => {
+      releaseInitialLoad = done
+    })
+
+    const pending = reloadAfterInitialLoad(
+      {
+        waitForLoadState: async (state, options) => {
+          events.push(`wait:${String(state)}:${String(options?.timeout)}`)
+          await initialLoadReady
+          events.push('wait:done')
+        },
+        reload: async (options) => {
+          events.push(`reload:${String(options?.waitUntil)}:${String(options?.timeout)}`)
+          return null
+        },
+      },
+      12_345,
+    )
+
+    await Promise.resolve()
+    assert.deepEqual(events, ['wait:load:12345'])
+
+    releaseInitialLoad()
+    await pending
+    assert.deepEqual(events, ['wait:load:12345', 'wait:done', 'reload:domcontentloaded:12345'])
+  })
+
+  it('does not call reload when waiting for the initial load state fails', async () => {
+    let reloadCalled = false
+    await assert.rejects(async () => {
+      await reloadAfterInitialLoad(
+        {
+          waitForLoadState: async () => {
+            throw new Error('initial load timed out')
+          },
+          reload: async () => {
+            reloadCalled = true
+            return null
+          },
+        },
+        5_000,
+      )
+    }, /initial load timed out/)
+    assert.equal(reloadCalled, false)
+  })
+})
+
+describe('runTorBootstrapWithRetry', () => {
+  it('waits for failed state to settle, clears tor-data, confirms restart, and records both attempts on recovery', async () => {
+    let clock = 0
+    let clears = 0
+    let triggers = 0
+    const events: string[] = []
+    const polls: Array<{
+      state: 'stopped' | 'starting' | 'ready' | 'failed' | 'unavailable'
+      progress?: number
+      socksReady?: boolean
+      message?: string
+    }> = [
+      { state: 'starting', progress: 0, socksReady: false },
+      { state: 'starting', progress: 10, socksReady: true },
+      { state: 'starting', progress: 25, socksReady: true },
+      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
+      // Settle check after 1 s
+      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
+      // Post-first-mutate check still shows stale failed -> re-mutate once
+      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
+      // Post-second-mutate confirms starting with low progress
+      { state: 'starting', progress: 0, socksReady: false },
+      // Attempt 2 polls
+      { state: 'starting', progress: 50, socksReady: true },
+      { state: 'ready', progress: 100, socksReady: true },
+    ]
+
+    const res = await runTorBootstrapWithRetry({
+      torMode: 'online',
+      pollStatus: async () => polls.shift() ?? { state: 'failed', socksReady: true },
+      clearTorDataDir: () => {
+        clears += 1
+        events.push(`clear@${clock}`)
+      },
+      triggerStartTor: async () => {
+        triggers += 1
+        events.push(`trigger#${triggers}@${clock}`)
+      },
+      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B), cached-certs(1200B)' }),
+      initialTimeoutMs: 125_000,
+      retryTimeoutMs: 60_000,
+      pollIntervalMs: 1_000,
+      settleWaitMs: 1_000,
+      confirmRestartTimeoutMs: 10_000,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      now: () => clock,
+    })
+
+    assert.equal(clears, 1)
+    assert.equal(triggers, 2)
+    assert.deepEqual(events, ['clear@4000', 'trigger#1@4000', 'trigger#2@5000'])
+    assert.equal(res.retried, true)
+    assert.equal(res.finalSnapshot.state, 'ready')
+    assert.equal(res.attempts.length, 2)
+    assert.equal(res.attempts[0]?.lastProgress, 25)
+    assert.equal(res.attempts[1]?.lastProgress, 100)
+    assert.ok(res.diagnosticSummary.includes('attempt 1'))
+    assert.ok(res.diagnosticSummary.includes('lastProgress=25%'))
+    assert.ok(res.diagnosticSummary.includes('attempt 2'))
+    assert.ok(res.diagnosticSummary.includes('state=ready'))
+  })
+
+  it('waits for product failed state first when attempt 1 ends on smoke timeout while still starting', async () => {
+    let clock = 0
+    let clears = 0
+    let triggers = 0
+    const polls: Array<{
+      state: 'stopped' | 'starting' | 'ready' | 'failed' | 'unavailable'
+      progress?: number
+      socksReady?: boolean
+      message?: string
+    }> = [
+      // Attempt 1 hits smoke timeout at 2_000ms while still starting
+      { state: 'starting', progress: 20, socksReady: true },
+      { state: 'starting', progress: 20, socksReady: true },
+      { state: 'starting', progress: 20, socksReady: true },
+      // waitForFailed sees starting once, then failed
+      { state: 'starting', progress: 20, socksReady: true },
+      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
+      // settle check after 1s
+      { state: 'failed', socksReady: true },
+      // post-mutate confirms starting
+      { state: 'starting', progress: 5, socksReady: false },
+      // Attempt 2 succeeds
+      { state: 'ready', progress: 100, socksReady: true },
+    ]
+
+    const res = await runTorBootstrapWithRetry({
+      torMode: 'online',
+      pollStatus: async () => polls.shift() ?? { state: 'failed', socksReady: true },
+      clearTorDataDir: () => {
+        clears += 1
+      },
+      triggerStartTor: async () => {
+        triggers += 1
+      },
+      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B)' }),
+      initialTimeoutMs: 2_000,
+      retryTimeoutMs: 10_000,
+      pollIntervalMs: 1_000,
+      settleWaitMs: 1_000,
+      waitForFailedTimeoutMs: 5_000,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      now: () => clock,
+    })
+
+    assert.equal(clears, 1)
+    assert.equal(triggers, 1)
+    assert.equal(res.retried, true)
+    assert.equal(res.finalSnapshot.state, 'ready')
+    assert.equal(res.attempts[0]?.lastState, 'starting')
+  })
+
+  it('caps retries at one and reports full bootstrap timeline and tor-data summary when both attempts fail', async () => {
+    let clock = 0
+    let clears = 0
+    let triggers = 0
+    const res = await runTorBootstrapWithRetry({
+      torMode: 'online',
+      pollStatus: async () => ({
+        state: 'failed',
+        socksReady: true,
+        progress: clears === 0 ? 15 : 40,
+        message: 'Tor could not connect within two minutes.',
+      }),
+      clearTorDataDir: () => {
+        clears += 1
+      },
+      triggerStartTor: async () => {
+        triggers += 1
+      },
+      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B)' }),
+      pollIntervalMs: 1_000,
+      settleWaitMs: 1_000,
+      confirmRestartTimeoutMs: 2_000,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      now: () => clock,
+    })
+
+    assert.equal(clears, 1)
+    assert.equal(triggers, 2)
+    assert.equal(res.retried, true)
+    assert.equal(res.finalSnapshot.state, 'failed')
+    assert.equal(res.attempts.length, 2)
+    assert.ok(res.diagnosticSummary.includes('lastProgress=15%'))
+    assert.ok(res.diagnosticSummary.includes('lastProgress=40%'))
+    assert.ok(res.diagnosticSummary.includes('torData=[state(512B)]'))
+  })
+
+  it('does not retry when Tor fails before binding SOCKS, and summarizes tor-data directory files safely', async () => {
+    let clears = 0
+    let triggers = 0
+    const res = await runTorBootstrapWithRetry({
+      torMode: 'online',
+      pollStatus: async () => ({
+        state: 'failed',
+        socksReady: false,
+        message: 'Bundled Tor is missing.',
+      }),
+      clearTorDataDir: () => {
+        clears += 1
+      },
+      triggerStartTor: async () => {
+        triggers += 1
+      },
+      inspectTorDataDir: () => ({ exists: false, summary: 'absent' }),
+    })
+
+    assert.equal(clears, 0)
+    assert.equal(triggers, 0)
+    assert.equal(res.retried, false)
+    assert.equal(res.attempts.length, 1)
+    assert.ok(res.diagnosticSummary.includes('socksReady=no'))
+
+    const root = mkdtempSync(join(tmpdir(), 'verify-tor-data-'))
+    try {
+      assert.deepEqual(summarizeTorDataDir(join(root, 'missing')), { exists: false, summary: 'absent' })
+      const torDir = join(root, 'tor-data')
+      mkdirSync(torDir)
+      assert.deepEqual(summarizeTorDataDir(torDir), { exists: true, summary: 'empty' })
+      writeFileSync(join(torDir, 'state'), 'abc')
+      assert.deepEqual(summarizeTorDataDir(torDir), { exists: true, summary: 'state(3B)' })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

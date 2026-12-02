@@ -1013,7 +1013,11 @@ async function withCliRun(
       BCC_VERIFY_CACHE_DIR: join(root, 'cache'),
     })
     const cli = (args: string[]): CommandResult =>
-      runCommandResult(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], { cwd: REPO_ROOT, env })
+      runCommandResult(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], {
+        cwd: REPO_ROOT,
+        env,
+        timeoutMs: 30_000,
+      })
     const cliAsync = async (args: string[]): Promise<CommandResult> => {
       const result = await runAsync(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], {
         cwd: REPO_ROOT,
