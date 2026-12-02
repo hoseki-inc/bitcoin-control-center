@@ -243,6 +243,7 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
   // Map format to script type
   let scriptType: 'p2sh' | 'p2sh-p2wsh' | 'p2wsh'
   switch (format) {
+    case 'P2SH-P2WSH':
     case 'P2WSH-P2SH':
       scriptType = 'p2sh-p2wsh'
       break

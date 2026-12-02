@@ -1,3 +1,5 @@
+import { MultiSigAccount } from '@hoseki/packages/bitcoin'
+import { Wallets } from '@hoseki/packages/testing'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { browserLogger } from '../../logger'
 import { parseWalletExport } from './wallet-export-parser'
@@ -427,5 +429,69 @@ describe('parseWalletExport', () => {
     parsed.wallet.keyExpressions.forEach((keystore) => {
       expect(keystore.keyOrigin?.derivationPath?.toString()).toBe('m/48h/0h/0h/2h')
     })
+  })
+
+  it('should parse a BlueWallet P2SH-P2WSH coordination setup file', () => {
+    const walletResult = parseWalletExport(
+      [
+        '# BlueWallet Multisig setup file',
+        '# this file contains only public keys and is safe to',
+        '# distribute among cosigners',
+        '#',
+        'Name: BlueWallet Nested Vault',
+        'Policy: 2 of 3',
+        "Derivation: m/48'/0'/0'/1'",
+        'Format: P2SH-P2WSH',
+        '',
+        'B521A37F: Ypub6jftU7uPHbWhiJKHtqYRsvPzaHqtfToRLKe4gT1apa9yT1pAqpZosWcxM367UB4fZns3gd4UVd6i3M3m288sDLeki8JBCH9sRCs1MWexb6W',
+        '',
+        '1812F5E7: Ypub6kJBQHAUznMSXzJk7bW2fs54DRSVhS2Wpd1B6qfnjeTQUZDaZhfnJA8t45DzoQnkcctf663fMbf7dfhz9yHE2n8tbnHCkM9J2ZWo8pc9UJz',
+        '',
+        'DA2D2498: Ypub6jq65JWZC1UopsGktSEeew9Nd7BRKH5xkFeKvQQ2hL7MsaXkkv22jrxntBtjLTf8cxHvZGSg2A5JiutYHASXprgSyKwCkxciKEXfWAtPcTE',
+        '',
+      ].join('\n'),
+      'text/plain',
+    )
+    expect(walletResult.isOk()).toBe(true)
+
+    const parsed = walletResult.expect('valid wallet export')
+    expect(parsed.label).toBe('BlueWallet Nested Vault')
+    expect(parsed.walletType).toBe('BlueWallet')
+    expect(parsed.wallet.scriptType).toBe('p2sh-p2wsh')
+    expect(parsed.wallet.threshold).toBe(2)
+    expect(MultiSigAccount.fromWallet(parsed.wallet).descriptor()).toBe(
+      Wallets.multisigNestedSegwitAccount.descriptor(),
+    )
+  })
+
+  it('should parse a BlueWallet legacy P2SH coordination setup file', () => {
+    const walletResult = parseWalletExport(
+      [
+        '# BlueWallet Multisig setup file',
+        '# this file contains only public keys and is safe to',
+        '# distribute among cosigners',
+        '#',
+        'Name: BlueWallet Legacy Vault',
+        'Policy: 2 of 3',
+        "Derivation: m/45'",
+        'Format: P2SH',
+        '',
+        'B56A9FEA: xpub69DqY6pjjvKo7ZSUDfEzauFcy8yZZYrACehG8mrRmECFEDZrtaKgmDnejGbAj4YCsQQqwwQ88RvakYcYkAY7hYqPrbAhWW5tJkgZVGmAGCs',
+        '',
+        '79ECE09D: xpub68nUZGDdeH1Q1ZPuujruMdsnnVLFAog1Bpg4VanrdugPEvqAU2RFZ17zad3z49NDsYaAmwNsUuttkBFjwibmbx5iDAFPtmeQ5VjY4VWGsKv',
+        '',
+        'A57E5A20: xpub6973psqDCnnAm6XeTxSV7fXs2anZs1xkVqeYgXC174dAQTShn6srD4i9xtWRy4qdLytKBASv8xAQtTF9iriwqgYbJwkQyHPDCSbKLDgkikk',
+        '',
+      ].join('\n'),
+      'text/plain',
+    )
+    expect(walletResult.isOk()).toBe(true)
+
+    const parsed = walletResult.expect('valid wallet export')
+    expect(parsed.label).toBe('BlueWallet Legacy Vault')
+    expect(parsed.walletType).toBe('BlueWallet')
+    expect(parsed.wallet.scriptType).toBe('p2sh')
+    expect(parsed.wallet.threshold).toBe(2)
+    expect(MultiSigAccount.fromWallet(parsed.wallet).descriptor()).toBe(Wallets.multisigLegacyAccount.descriptor())
   })
 })
