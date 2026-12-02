@@ -236,6 +236,7 @@ describe('parseTrackedWallet', () => {
       ['branchless multisig', `wsh(sortedmulti(2,[98950b2a/48h/0h/0h/2h]${first},[1d25c06f/48h/0h/0h/2h]${second}))`],
       ['branchless Taproot script path', `tr([73c5da0a/86'/0'/0']${key},pk(${first}))`],
       ['branchless descriptor with trailing text', `wpkh([73c5da0a/84'/0'/0']${key})junk`],
+      ['branchless descriptor with whitespace-separated trailing junk', `wpkh([73c5da0a/84'/0'/0']${key}) junk`],
       ['branchless unfinished descriptor', `wpkh([73c5da0a/84'/0'/0']${key}`],
       ['branchless descriptor ending in slash', `wpkh([73c5da0a/84'/0'/0']${key}/`],
       ['branchless descriptor ending in star', `wpkh([73c5da0a/84'/0'/0']${key}*`],

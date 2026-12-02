@@ -646,6 +646,32 @@ describe('parseWalletExport', () => {
       ],
     },
     {
+      name: 'empty # derivation value with global default present',
+      lines: [
+        'Name: Empty Directive',
+        'Policy: 2 of 2',
+        "Derivation: m/48'/0'/0'/2'",
+        'Format: P2WSH',
+        '',
+        '# derivation:',
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+      ],
+    },
+    {
+      name: 'whitespace-containing # derivation value with global default present',
+      lines: [
+        'Name: Whitespace Directive',
+        'Policy: 2 of 2',
+        "Derivation: m/48'/0'/0'/2'",
+        'Format: P2WSH',
+        '',
+        "# derivation: m/48'/0'/ 1'/2'",
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+      ],
+    },
+    {
       name: 'doubled # derivation before a cosigner',
       lines: [
         'Name: Doubled Directive',

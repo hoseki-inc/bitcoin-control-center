@@ -296,6 +296,8 @@ describe('BlueWallet 8.0.4 Show XPUB descriptors', () => {
     ['fingerprint-only origin without path', `wpkh([73c5da0a]${TEST_XPUB_STR})`],
     ['fingerprint with trailing slash and no path', `wpkh([73c5da0a/]${TEST_XPUB_STR})`],
     ['empty fingerprint with origin path', `wpkh([/84'/0'/0']${TEST_XPUB_STR})`],
+    ['origin with interior empty path step', `wpkh([73c5da0a/84'//0']${TEST_XPUB_STR})`],
+    ['origin with trailing slash after valid step', `wpkh([73c5da0a/84'/0'/0'/]${TEST_XPUB_STR})`],
     ['unclosed wrapper ending in slash', `wpkh([73c5da0a/84'/0'/0']${TEST_XPUB_STR}/`],
     ['unclosed wrapper ending in star', `wpkh([73c5da0a/84'/0'/0']${TEST_XPUB_STR}*`],
     ['unclosed nested sh(wpkh) wrapper', `sh(wpkh([73c5da0a/49'/0'/0']${TEST_XPUB_STR})`],

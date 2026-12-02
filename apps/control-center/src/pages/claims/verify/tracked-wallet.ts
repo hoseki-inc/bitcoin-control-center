@@ -68,8 +68,9 @@ export function parseTrackedWallet(
   // A receive descriptor and its change descriptor can be pasted together; the first says enough.
   const first = text.split(/\s+/)[0] ?? text
   if (first.includes('(')) {
-    const account = SingleSigAccount.fromDescriptor(first).unwrapOr(null)
-    const saved = asSaved(first, true)
+    const candidate = asSaved(first) !== null ? first : text
+    const account = SingleSigAccount.fromDescriptor(candidate).unwrapOr(null)
+    const saved = asSaved(candidate, true)
     return account !== null && saved !== null && saved === asSaved(account.descriptor())
       ? { kind: 'singlesig', account }
       : null

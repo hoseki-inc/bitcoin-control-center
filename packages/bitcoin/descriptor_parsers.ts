@@ -257,7 +257,8 @@ export class SinglesigDescriptorParser extends BaseAccountDescriptorParser {
       branchlessMatch != null &&
       fingerprint != null &&
       fingerprint !== '' &&
-      derivationSteps.some((step) => step.length > 0)
+      derivationSteps.length > 0 &&
+      derivationSteps.every((step) => step.length > 0)
     const keyExpression = this.transformKey(hasOriginPath ? `${remaining}/<0;1>/*` : remaining)
 
     return Ok({

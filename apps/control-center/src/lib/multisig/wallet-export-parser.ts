@@ -156,12 +156,16 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
   for (const line of exportFileLines) {
     const trimmedLine = line.trim()
 
-    const derivationDirectiveMatch = /^#\s*derivation:\s*(\S+)$/i.exec(trimmedLine)
-    if (derivationDirectiveMatch?.[1] != null) {
+    const derivationDirectiveMatch = /^#\s*derivation:(.*)$/i.exec(trimmedLine)
+    if (derivationDirectiveMatch !== null) {
       if (pendingDerivation !== null) {
         return Err(new Error('Duplicate derivation directive before keystore'))
       }
-      const derivationPathResult = DerivationPath.fromString(derivationDirectiveMatch[1])
+      const directiveValue = (derivationDirectiveMatch[1] ?? '').trim()
+      if (directiveValue === '') {
+        return Err(new Error('Empty derivation directive in wallet file'))
+      }
+      const derivationPathResult = DerivationPath.fromString(directiveValue)
       if (derivationPathResult.isErr()) {
         browserLogger.error(derivationPathResult.unwrapErr(), 'Error parsing keystore derivation path')
         return Err(derivationPathResult.unwrapErr())
