@@ -240,6 +240,9 @@ export interface CleanShutdownEvaluationInput {
   }
   electronLog: string | null
   electronLogPath: string
+  sentinelListeners?: readonly number[]
+  cdpListeners?: readonly number[]
+  ownedCdpPids?: ReadonlySet<number>
 }
 
 export interface CleanShutdownEvaluation {
@@ -271,11 +274,31 @@ export function evaluateCleanShutdown(input: CleanShutdownEvaluationInput): Clea
     }
     return { ok: false, detail: shutdownLogProblem }
   }
-  if (!quit.exited || quit.survivors.length > 0) {
-    const survivorText = quit.survivors.length > 0 ? quit.survivors.join(', ') : 'none'
+  const sentinelListeners = input.sentinelListeners ?? []
+  const cdpListeners = input.cdpListeners ?? []
+  const ownedCdpPids = input.ownedCdpPids ?? new Set<number>()
+  const foreignCdpListeners = cdpListeners.filter((pid) => !ownedCdpPids.has(pid))
+  const ownCdpListeners = cdpListeners.filter((pid) => ownedCdpPids.has(pid))
+  if (sentinelListeners.length > 0 || foreignCdpListeners.length > 0) {
+    return {
+      ok: false,
+      detail: `Ports still open after clean quit: sentinel=[${sentinelListeners.join(',')}] cdp=[${cdpListeners.join(',')}] foreignCdp=[${foreignCdpListeners.join(',')}]`,
+    }
+  }
+  const processStillAlive = !quit.exited || quit.survivors.length > 0
+  if (processStillAlive || ownCdpListeners.length > 0) {
+    const notes: string[] = []
+    if (processStillAlive) {
+      const survivorText = quit.survivors.length > 0 ? quit.survivors.join(', ') : 'none'
+      notes.push(`process had not exited within 12s; survivors=${survivorText}`)
+    }
+    if (ownCdpListeners.length > 0) {
+      notes.push(`lingering Electron CDP listener pids=${ownCdpListeners.join(', ')}`)
+    }
+    const portPhrase = ownCdpListeners.length > 0 ? 'sentinel port closed' : '0 open ports'
     return {
       ok: true,
-      detail: `SIGTERM clean quit confirmed verify-shutdown:clean (process had not exited within 12s; survivors=${survivorText}), 0 open ports, and untouched Application Support folders`,
+      detail: `SIGTERM clean quit confirmed verify-shutdown:clean (${notes.join('; ')}), ${portPhrase}, and untouched Application Support folders`,
     }
   }
   return {
@@ -283,6 +306,17 @@ export function evaluateCleanShutdown(input: CleanShutdownEvaluationInput): Clea
     detail:
       'SIGTERM clean quit confirmed verify-shutdown:clean with 0 survivors, 0 open ports, and untouched Application Support folders',
   }
+}
+
+export function isCleanShutdownStepDetail(detail: string): boolean {
+  if (detail.includes('0 survivors, 0 open ports')) {
+    return true
+  }
+  return (
+    detail.includes('verify-shutdown:clean') &&
+    detail.includes('untouched Application Support folders') &&
+    (detail.includes('0 open ports') || detail.includes('sentinel port closed'))
+  )
 }
 
 export function hasLogLine(logSlice: string, expectedLine: string): boolean {

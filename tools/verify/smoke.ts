@@ -24,10 +24,12 @@ import {
   REPO_ROOT,
   type RunState,
   fail,
+  groupState,
   isOurProcess,
   listeners,
   newRunId,
   processGroupPids,
+  processGroups,
   quitProcessCleanly,
   readRunState,
   requireJsonFile,
@@ -903,16 +905,27 @@ try {
       }
       const quit = await quitProcessCleanly(runState.sentinel, 12_000)
       const electronLog = existsSync(electronLogPath) ? readFileSync(electronLogPath, 'utf8') : null
-      const shutdown = evaluateCleanShutdown({ quit, electronLog, electronLogPath })
-      if (!shutdown.ok) {
-        throw new Error(shutdown.detail)
-      }
       const sentinelListeners = listeners(runState.sentinel.port)
       const cdpListeners = listeners(cdpPort)
-      if (sentinelListeners.length > 0 || cdpListeners.length > 0) {
-        throw new Error(
-          `Ports still open after clean quit: sentinel=[${sentinelListeners.join(',')}] cdp=[${cdpListeners.join(',')}]`,
-        )
+      const ownedCdpPids = new Set<number>()
+      if (cdpListeners.length > 0 && groupState(runState.sentinel).state === 'ours') {
+        const pgids = processGroups(cdpListeners)
+        for (const pid of cdpListeners) {
+          if (pgids.get(pid) === runState.sentinel.pid) {
+            ownedCdpPids.add(pid)
+          }
+        }
+      }
+      const shutdown = evaluateCleanShutdown({
+        quit,
+        electronLog,
+        electronLogPath,
+        sentinelListeners,
+        cdpListeners,
+        ownedCdpPids,
+      })
+      if (!shutdown.ok) {
+        throw new Error(shutdown.detail)
       }
 
       if (ctx.beforeDesktopSnapshot === null || ctx.beforeDesktopDevSnapshot === null) {

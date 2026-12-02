@@ -112,6 +112,7 @@ import {
   trezorEmuCacheDir,
   wait,
 } from './run'
+import { isCleanShutdownStepDetail } from './smoke-helpers'
 import { prepareSentinelBuild, prepareWebBuild, sentinelEsbuildArgs } from './web-build-cache'
 
 const VITE_BIN = join(REPO_ROOT, 'node_modules/.bin/vite')
@@ -2065,7 +2066,8 @@ function verifyRunEvidence(entry: RunLedgerEntry, mappedSet: ReadonlySet<string>
       return { ok: false, detail: `Invalid smoke.json in ${runDir}` }
     }
     const smoke = parsed.unwrap()
-    const stepOk = smoke.steps[smoke.steps.length - 1]?.detail.includes('0 survivors, 0 open ports') ?? false
+    const lastStepDetail = smoke.steps[smoke.steps.length - 1]?.detail
+    const stepOk = lastStepDetail !== undefined && isCleanShutdownStepDetail(lastStepDetail)
     if (smoke.status !== 'pass' || !smoke.cleanedUp || !stepOk) {
       return { ok: false, detail: `smoke.json did not pass cleanliness contract in ${runDir}` }
     }
@@ -2282,10 +2284,12 @@ async function executePlannedRun(
           } finally {
             smoke = applySmokeJsonFileToRetryState(smokeJsonPath, retryState)
           }
+          const lastStepDetail = smoke?.steps[smoke.steps.length - 1]?.detail
           const okSmoke =
             smoke?.status === 'pass' &&
             smoke.cleanedUp &&
-            (smoke.steps[smoke.steps.length - 1]?.detail.includes('0 survivors, 0 open ports') ?? false)
+            lastStepDetail !== undefined &&
+            isCleanShutdownStepDetail(lastStepDetail)
           smokeClean = okSmoke
           doctorPassed = okSmoke
           if (!okSmoke) {

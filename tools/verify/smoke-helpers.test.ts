@@ -9,6 +9,7 @@ import {
   evaluateCleanShutdown,
   findMainProcessErrors,
   hasLogLine,
+  isCleanShutdownStepDetail,
   isWithinPortfolioUsdTolerance,
   matchesAnyPortfolioUsdQuote,
   parseLsofOpenFiles,
@@ -306,6 +307,58 @@ describe('electron.log parsers for main-process errors, clean shutdown, and down
     })
     assert.equal(missingLog.ok, false)
     assert.match(missingLog.detail, /Expected Electron log/)
+
+    const cleanOwnCdp = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [45282] },
+      electronLog: 'started\nverify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+      sentinelListeners: [],
+      cdpListeners: [45282],
+      ownedCdpPids: new Set([45282]),
+    })
+    assert.equal(cleanOwnCdp.ok, true)
+    assert.match(cleanOwnCdp.detail, /verify-shutdown:clean/)
+    assert.match(cleanOwnCdp.detail, /lingering Electron CDP listener pids=45282/)
+    assert.match(cleanOwnCdp.detail, /sentinel port closed/)
+    assert.doesNotMatch(cleanOwnCdp.detail, /0 survivors/)
+    assert.equal(isCleanShutdownStepDetail(cleanOwnCdp.detail), true)
+    assert.equal(isCleanShutdownStepDetail(cleanLeftover.detail), true)
+    assert.equal(isCleanShutdownStepDetail(cleanExited.detail), true)
+    assert.equal(isCleanShutdownStepDetail('0 survivors, 0 open ports'), true)
+    assert.equal(isCleanShutdownStepDetail('5. Bundled Tor startup failed'), false)
+
+    const foreignCdp = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [45282] },
+      electronLog: 'started\nverify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+      sentinelListeners: [],
+      cdpListeners: [45282, 99999],
+      ownedCdpPids: new Set([45282]),
+    })
+    assert.equal(foreignCdp.ok, false)
+    assert.match(foreignCdp.detail, /foreignCdp=\[99999\]/)
+
+    const sentinelStillOpen = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [45282] },
+      electronLog: 'started\nverify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+      sentinelListeners: [45282],
+      cdpListeners: [45282],
+      ownedCdpPids: new Set([45282]),
+    })
+    assert.equal(sentinelStillOpen.ok, false)
+    assert.match(sentinelStillOpen.detail, /sentinel=\[45282\]/)
+
+    const noCleanLogWithOwnCdp = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [45282] },
+      electronLog: 'started\n',
+      electronLogPath: '/tmp/electron.log',
+      sentinelListeners: [],
+      cdpListeners: [45282],
+      ownedCdpPids: new Set([45282]),
+    })
+    assert.equal(noCleanLogWithOwnCdp.ok, false)
+    assert.match(noCleanLogWithOwnCdp.detail, /missing affirmative verify-shutdown:clean/)
   })
 
   it('matches exact log lines and parses verify-download events', () => {
