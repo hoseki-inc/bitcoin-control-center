@@ -328,6 +328,17 @@ describe('WalletImporter', () => {
           expect(result.unwrapErr().message).toContain('keystore must have derivation path for signing')
         }
       })
+
+      it('accepts a branchless BlueWallet Show XPUB descriptor and keeps its fingerprint and path', () => {
+        const descriptor =
+          "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V)"
+        const result = WalletImporter.singlesigFromDescriptor(descriptor)
+        expect(result.isOk()).toBe(true)
+        const wallet = result.expect('valid BlueWallet descriptor')
+        expect(wallet.scriptType).toBe('p2wpkh')
+        expect(wallet.keyExpression.keyOrigin?.fingerprint).toBe('73c5da0a')
+        expect(wallet.keyExpression.keyOrigin?.derivationPath?.toString()).toBe('m/84h/0h/0h')
+      })
     })
   })
 

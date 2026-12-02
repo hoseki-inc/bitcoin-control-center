@@ -17,6 +17,7 @@ interface Key {
   /** The key as a descriptor writes it, with its origin when it has one, and no range. */
   publicKey: string
   privateKey: string
+  hasOriginPath: boolean
 }
 
 /** An account key from a random seed, with or without a key origin, as wallets export them. */
@@ -24,15 +25,28 @@ const keyArbitrary = (network: NetworkName): fc.Arbitrary<Key> =>
   fc
     .record({
       seed: fc.uint8Array({ minLength: 16, maxLength: 64 }),
-      path: fc.array(fc.integer({ min: 0, max: 2 ** 31 - 1 }), { maxLength: 4 }),
+      path: fc.array(
+        fc.record({
+          index: fc.integer({ min: 0, max: 2 ** 31 - 1 }),
+          marker: fc.constantFrom('h', "'"),
+        }),
+        { maxLength: 4 },
+      ),
       withOrigin: fc.boolean(),
     })
     .map(({ seed, path, withOrigin }) => {
       const master = bip32.fromSeed(Buffer.from(seed), networks[network])
-      const node = path.reduce((parent, index) => parent.deriveHardened(index), master)
+      const node = path.reduce((parent, step) => parent.deriveHardened(step.index), master)
       const fingerprint = Buffer.from(master.fingerprint).toString('hex')
-      const origin = withOrigin ? `[${[fingerprint, ...path.map((index) => `${index}h`)].join('/')}]` : ''
-      return { node, publicKey: `${origin}${node.neutered().toBase58()}`, privateKey: `${origin}${node.toBase58()}` }
+      const origin = withOrigin
+        ? `[${[fingerprint, ...path.map((step) => `${step.index}${step.marker}`)].join('/')}]`
+        : ''
+      return {
+        node,
+        publicKey: `${origin}${node.neutered().toBase58()}`,
+        privateKey: `${origin}${node.toBase58()}`,
+        hasOriginPath: withOrigin && path.length > 0,
+      }
     })
 
 const networkArbitrary = fc.constantFrom<NetworkName>('mainnet', 'testnet')
@@ -105,14 +119,16 @@ function multisigAddress(
 }
 
 const singlesigArbitrary = networkArbitrary.chain((network) =>
-  fc.record({
-    network: fc.constant(network),
-    key: keyArbitrary(network),
-    script: fc.constantFrom(...singlesigScripts),
-    range: rangeArbitrary,
-    checksummed: fc.boolean(),
-    index: fc.integer({ min: 0, max: 1000 }),
-  }),
+  keyArbitrary(network).chain((key) =>
+    fc.record({
+      network: fc.constant(network),
+      key: fc.constant(key),
+      script: fc.constantFrom(...singlesigScripts),
+      range: key.hasOriginPath ? fc.constantFrom('/<0;1>/*', '/0/*', '') : rangeArbitrary,
+      checksummed: fc.boolean(),
+      index: fc.integer({ min: 0, max: 1000 }),
+    }),
+  ),
 )
 
 const multisigArbitrary = networkArbitrary.chain((network) =>
