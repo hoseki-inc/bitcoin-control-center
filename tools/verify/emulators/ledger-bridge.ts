@@ -1,11 +1,22 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { type IncomingMessage, type Server, type ServerResponse, createServer, request } from 'node:http'
-import { join } from 'node:path'
-import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
+import { randomBytes } from 'node:crypto'
+import { type IncomingMessage, type ServerResponse, createServer, request } from 'node:http'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
-import { build } from 'esbuild'
 import { z } from 'zod'
-import { type BridgeRecord, HELPER, type LedgerModel, REPO_ROOT, boundPort, wait } from '../run'
+import { type BridgeRecord, HELPER, type LedgerModel, wait } from '../run'
+import {
+  answered,
+  bundleBrowserShim,
+  closeServers,
+  createTokenControlServer,
+  injectScriptTag,
+  isSameOriginLoopback,
+  listenLoopback,
+  loopbackHost,
+  parseStrictJson,
+  proxyToTarget,
+  readBody,
+  reply,
+} from './bridge-core'
 import {
   type AttemptPurpose,
   type Decision,
@@ -47,7 +58,6 @@ import { SHIM_ROUTE } from './webhid-shim'
 const APDU_TIMEOUT_MS = 10 * 60_000
 const ABANDON_UNKNOWN_MS = 5_000
 export const SHIM_FILE = '/__bcc_verify/webhid-shim.js'
-const SHIM_TAG = `<script src="${SHIM_FILE}"></script>`
 
 export const BRIDGE_MODES = ['manual', 'auto'] as const
 export type BridgeMode = (typeof BRIDGE_MODES)[number]
@@ -483,100 +493,7 @@ export function speculosApdu(baseUrl: string, timeoutMs = APDU_TIMEOUT_MS): (apd
 
 /** The page with the shim's script tag before `</head>`, else before `</body>`, else at the end. */
 export function injectShim(html: string): string {
-  if (html.includes(SHIM_TAG)) {
-    return html
-  }
-  const at = /<\/head>/i.exec(html) ?? /<\/body>/i.exec(html)
-  return at === null ? `${html}${SHIM_TAG}` : `${html.slice(0, at.index)}${SHIM_TAG}${html.slice(at.index)}`
-}
-
-function decodeBody(body: Buffer, encoding: string | undefined): Buffer | null {
-  switch ((encoding ?? 'identity').trim().toLowerCase()) {
-    case 'identity':
-    case '':
-      return body
-    case 'gzip':
-    case 'x-gzip':
-      return gunzipSync(body)
-    case 'br':
-      return brotliDecompressSync(body)
-    case 'deflate':
-      return inflateSync(body)
-    default:
-      return null
-  }
-}
-
-/** Header name and value pairs from Node's flat `rawHeaders`. */
-function headerPairs(raw: readonly string[]): Array<[string, string]> {
-  const pairs: Array<[string, string]> = []
-  for (let index = 0; index + 1 < raw.length; index += 2) {
-    pairs.push([raw[index] ?? '', raw[index + 1] ?? ''])
-  }
-  return pairs
-}
-
-/** Forwards one request to Sentinel and its answer back unchanged, except that an HTML page gets the shim. */
-function proxy(target: URL, req: IncomingMessage, res: ServerResponse): void {
-  const upstream = request(
-    { hostname: target.hostname, port: target.port, path: req.url, method: req.method, headers: req.headers },
-    (answer) => {
-      const status = answer.statusCode ?? 502
-      const html = /^text\/html\b/i.test(answer.headers['content-type'] ?? '')
-      // Sentinel resetting after its headers ends this answer too, instead of leaving it open or throwing.
-      answer.on('error', () => {
-        res.destroy()
-      })
-      answer.on('close', () => {
-        if (!answer.complete) {
-          res.destroy()
-        }
-      })
-      if (!html || req.method === 'HEAD' || status === 204 || status === 304) {
-        res.writeHead(status, answer.statusMessage, answer.rawHeaders)
-        answer.pipe(res)
-        return
-      }
-      const chunks: Buffer[] = []
-      answer.on('data', (chunk: Buffer) => {
-        chunks.push(chunk)
-      })
-      answer.on('end', () => {
-        const raw = Buffer.concat(chunks)
-        let page: Buffer | null
-        try {
-          page = decodeBody(raw, answer.headers['content-encoding'])
-        } catch {
-          page = null
-        }
-        if (page === null) {
-          res.writeHead(status, answer.statusMessage, answer.rawHeaders)
-          res.end(raw)
-          return
-        }
-        const body = Buffer.from(injectShim(page.toString('utf8')))
-        const kept = headerPairs(answer.rawHeaders).filter(
-          ([name]) => !/^(?:content-length|content-encoding|transfer-encoding)$/i.test(name),
-        )
-        res.writeHead(status, answer.statusMessage, [...kept.flat(), 'Content-Length', String(body.length)])
-        res.end(body)
-      })
-    },
-  )
-  upstream.on('error', (error) => {
-    if (res.headersSent) {
-      res.destroy()
-      return
-    }
-    reply(res, 502, `The verify bridge could not reach Sentinel: ${error.message}`)
-  })
-  // A browser that goes away mid-answer stops Sentinel's side too.
-  res.on('close', () => {
-    if (!res.writableFinished) {
-      upstream.destroy()
-    }
-  })
-  req.pipe(upstream)
+  return injectScriptTag(html, SHIM_FILE)
 }
 
 /** The `{"button"?: ...}` a press or reject sends, or null when the body is not one. */
@@ -588,60 +505,11 @@ function pressedButton(body: string): z.infer<typeof ButtonSchema> | null {
   }
 }
 
-async function readBody(req: IncomingMessage, limit = 64 * 1024): Promise<string> {
-  let body = ''
-  for await (const chunk of req) {
-    body += String(chunk)
-    if (body.length > limit) {
-      throw new Error('request body too large')
-    }
-  }
-  return body
-}
-
-async function answered(res: ServerResponse, status: number, route: () => Promise<void>): Promise<void> {
-  try {
-    await route()
-  } catch (error) {
-    if (!res.headersSent && !res.destroyed && !res.writableEnded) {
-      reply(res, status, error instanceof Error ? error.message : String(error))
-    }
-  }
-}
-
-function reply(res: ServerResponse, status: number, body: string, type = 'text/plain'): void {
-  if (res.headersSent || res.destroyed || res.writableEnded) {
-    return
-  }
-  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' })
-  res.end(body)
-}
-
-async function listen(server: Server): Promise<number> {
-  await new Promise<void>((done, failed) => {
-    server.once('error', failed)
-    server.listen(0, '127.0.0.1', () => {
-      done()
-    })
-  })
-  return boundPort(server.address())
-}
-
 const PROMPTS: ReadonlySet<ScreenKind> = new Set(['review', 'approve', 'reject', 'confirm-reject'])
 
 const ButtonSchema = z.object({ button: z.enum(LEDGER_BUTTONS).optional() })
 const FaultBodySchema = z.object({ mode: z.enum(LEDGER_FAULTS) }).strict()
 const EmptyBodySchema = z.object({}).strict()
-
-function parseStrictJson<S extends z.ZodType>(schema: S, body: string): z.infer<S> | null {
-  let decoded: unknown
-  try {
-    decoded = JSON.parse(body)
-  } catch {
-    return null
-  }
-  return parseUnknown(schema, decoded).unwrapOr(null)
-}
 
 export interface BridgeOptions {
   /** The run's Sentinel. */
@@ -677,7 +545,6 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   const pollMs = options.pollMs ?? 300
   const abandonUnknownMs = options.abandonUnknownMs ?? ABANDON_UNKNOWN_MS
   const target = new URL(options.target)
-  const expectedAuth = Buffer.from(`Bearer ${options.token}`)
   let latchedManual = options.mode === 'manual'
   const lifecycle = { closed: false }
   const inFlight = new Set<symbol>()
@@ -840,24 +707,11 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     }
   }
 
-  // The ports the servers bound, once listening. Requests must name one of them as their Host, so a page whose own
-  // name resolves to loopback (DNS rebinding) can't pass for the drive page.
   let drivePort = 0
   let controlPort = 0
-  const loopbackHost = (req: IncomingMessage, port: number): string | null => {
-    const host = (req.headers.host ?? '').toLowerCase()
-    return host === `127.0.0.1:${port}` || host === `localhost:${port}` ? host : null
-  }
 
   const ledgerRoute = async (req: IncomingMessage, res: ServerResponse, path: string): Promise<void> => {
-    // A page on another origin must not drive the device through a visitor's browser.
-    const { origin } = req.headers
-    const host = loopbackHost(req, drivePort)
-    if (
-      host === null ||
-      req.headers['sec-fetch-site'] === 'cross-site' ||
-      (origin !== undefined && origin !== `http://${host}`)
-    ) {
+    if (!isSameOriginLoopback(req, drivePort)) {
       reply(res, 403, 'cross-origin requests are not allowed')
       return
     }
@@ -952,7 +806,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       void answered(res, 400, async () => ledgerRoute(req, res, path.slice(SHIM_ROUTE.length + 1)))
       return
     }
-    proxy(target, req, res)
+    proxyToTarget(target, req, res, injectShim)
   })
 
   const controlRoute = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1137,22 +991,14 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     reply(res, 404, 'unknown control route')
   }
 
-  const controlServer = createServer((req, res) => {
-    const auth = Buffer.from(req.headers.authorization ?? '')
-    // Browsers send Origin on every request a page makes here; the CLI never does. No CORS headers are ever sent.
-    if (req.headers.origin !== undefined || loopbackHost(req, controlPort) === null) {
-      reply(res, 403, 'the control API is not for web pages')
-      return
-    }
-    if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
-      reply(res, 401, 'missing or wrong bearer token')
-      return
-    }
-    void answered(res, 500, async () => controlRoute(req, res))
+  const controlServer = createTokenControlServer({
+    token: options.token,
+    port: () => controlPort,
+    onRequest: controlRoute,
   })
 
-  drivePort = await listen(driveServer)
-  controlPort = await listen(controlServer)
+  drivePort = await listenLoopback(driveServer)
+  controlPort = await listenLoopback(controlServer)
   return {
     drivePort,
     controlPort,
@@ -1164,39 +1010,17 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       for (const listener of events) {
         listener.end()
       }
-      for (const server of [driveServer, controlServer]) {
-        server.closeAllConnections()
-        await new Promise<void>((done) => {
-          server.close(() => {
-            done()
-          })
-        })
-      }
+      await closeServers([driveServer, controlServer])
     },
   }
 }
 
 /** The shim as one browser script, bundled from webhid-shim.ts in memory. */
 export async function bundleShim(): Promise<string> {
-  const result = await build({
-    stdin: {
-      contents: "import { installWebHidShim } from './webhid-shim'\ninstallWebHidShim(globalThis)\n",
-      resolveDir: join(REPO_ROOT, 'tools', 'verify', 'emulators'),
-      sourcefile: 'webhid-shim-entry.ts',
-      loader: 'ts',
-    },
-    bundle: true,
-    write: false,
-    format: 'iife',
-    platform: 'browser',
-    target: 'es2020',
-    logLevel: 'silent',
-  })
-  const [file] = result.outputFiles
-  if (file === undefined) {
-    throw new Error('esbuild produced no shim')
-  }
-  return file.text
+  return bundleBrowserShim(
+    "import { installWebHidShim } from './webhid-shim'\ninstallWebHidShim(globalThis)\n",
+    'webhid-shim-entry.ts',
+  )
 }
 
 const BridgeStatusSchema = z.object({
