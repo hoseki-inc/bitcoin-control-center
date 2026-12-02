@@ -330,10 +330,16 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       }
       const manualToken = Symbol('manual-drive')
       manualInFlight.add(manualToken)
+      const beforePress = (): void => {
+        if (!latchedManual) {
+          latchedManual = true
+          log('a manual press or reject turned Trezor auto-approve off')
+        }
+      }
       let outcome: TrezorDriveOutcome
       try {
         outcome = await drive(async (): Promise<TrezorDriveOutcome> => {
-          if (parsed.button === undefined && promptCallsInFlight === 0) {
+          if (promptCallsInFlight === 0) {
             const layout = await api.screen()
             const classified = classifyTrezorScreen(layout)
             if (classified.kind === 'idle') {
@@ -346,19 +352,16 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
               }
             }
           }
+          const driveOpts: TrezorDriveOptions = { ...options.driveOptions, beforePress }
           if (path === '/reject') {
-            return driveTrezorPrompt(api, 'reject', options.driveOptions)
+            return driveTrezorPrompt(api, 'reject', driveOpts)
           }
           return parsed.button === undefined
-            ? driveTrezorPrompt(api, 'approve', options.driveOptions)
-            : pressTrezorOnce(api, parsed.button)
+            ? driveTrezorPrompt(api, 'approve', driveOpts)
+            : pressTrezorOnce(api, parsed.button, { beforePress })
         })
       } finally {
         manualInFlight.delete(manualToken)
-      }
-      if ((outcome.kind === 'decided' || outcome.kind === 'stepped') && !latchedManual) {
-        latchedManual = true
-        log('a manual press or reject turned Trezor auto-approve off')
       }
       reply(res, 200, JSON.stringify(outcome), 'application/json')
       return

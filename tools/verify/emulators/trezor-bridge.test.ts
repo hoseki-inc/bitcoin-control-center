@@ -480,6 +480,11 @@ describe('trezor-bridge', () => {
       assert.match(idlePress.detail, /no active prompt/i)
       assert.equal((await control.status()).mode, 'auto')
 
+      const idleExplicitPress = await control.press('yes')
+      assert.equal(idleExplicitPress.kind, 'stopped')
+      assert.match(idleExplicitPress.detail, /no active prompt/i)
+      assert.equal((await control.status()).mode, 'auto')
+
       const idleReject = await control.reject()
       assert.equal(idleReject.kind, 'stopped')
       assert.match(idleReject.detail, /no active prompt/i)
@@ -556,27 +561,182 @@ describe('trezor-bridge', () => {
     }
   })
 
-  it('aborts an older auto-approve drive when its call ends and a successor call starts mid-drive', async () => {
+  it('latches manual mode on the first manual reject input even when the drive ends stopped', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    let current = IDLE_LAYOUT
+    const buttons: string[] = []
+    let releaseCall: () => void = () => {}
+    let markFirstPoll: () => void = () => {}
+    const firstPollDone = new Promise<void>((resolve) => {
+      markFirstPoll = resolve
+    })
+    const { api } = makeBridgeApi({
+      screen: async () => {
+        markFirstPoll()
+        return current
+      },
+      press: async (btn) => {
+        buttons.push(btn)
+        return CONFIRM_LAYOUT
+      },
+      signMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        return { address: 'bc1q', signature: 'c2ln', signature_hex: '736967' }
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      pollMs: 60,
+      driveOptions: { stepTimeoutMs: 60, pollMs: 15, waitPromptMs: 100 },
+      log: () => {},
+    })
+    try {
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
+      const callP = bridge.suite.handleMessage(
+        JSON.stringify({
+          id: 'b1-reject',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'reject-stopped' },
+        }),
+        's1',
+      )
+      await firstPollDone
+      current = CONFIRM_LAYOUT
+      const outcome = await control.reject()
+      assert.equal(outcome.kind, 'stopped')
+      assert.equal((await control.status()).mode, 'manual')
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 180)
+      })
+      assert.deepEqual(buttons, ['no'])
+      releaseCall()
+      await callP
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('latches manual mode on the first manual press input even when api.press throws', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    let current = IDLE_LAYOUT
+    const buttons: string[] = []
+    let releaseCall: () => void = () => {}
+    let markFirstPoll: () => void = () => {}
+    const firstPollDone = new Promise<void>((resolve) => {
+      markFirstPoll = resolve
+    })
+    const { api } = makeBridgeApi({
+      screen: async () => {
+        markFirstPoll()
+        return current
+      },
+      press: async (btn) => {
+        buttons.push(btn)
+        throw new Error('simulated manual press failure')
+      },
+      signMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        return { address: 'bc1q', signature: 'c2ln', signature_hex: '736967' }
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      pollMs: 60,
+      driveOptions: { stepTimeoutMs: 60, pollMs: 15, waitPromptMs: 100 },
+      log: () => {},
+    })
+    try {
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
+      const callP = bridge.suite.handleMessage(
+        JSON.stringify({
+          id: 'b1-throw',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'press-throw' },
+        }),
+        's1',
+      )
+      await firstPollDone
+      current = CONFIRM_LAYOUT
+      await assert.rejects(async () => control.press(), /simulated manual press failure/)
+      assert.equal((await control.status()).mode, 'manual')
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 180)
+      })
+      assert.deepEqual(buttons, ['yes'])
+      releaseCall()
+      await callP
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('aborts an older auto-approve drive when its call ends and a successor call starts mid-drive while staying auto', async () => {
     const sentinel = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' })
       res.end('<html><head></head><body>ok</body></html>')
     })
     const sentinelPort = await listenLoopback(sentinel)
     let current = REVIEW_LAYOUT
-    const buttons: string[] = []
+    const events: string[] = []
+    const logs: string[] = []
     let releaseFirstPress: () => void = () => {}
     let markFirstPress: () => void = () => {}
     const firstPressHit = new Promise<void>((resolve) => {
       markFirstPress = resolve
     })
+    let markSecondPress: () => void = () => {}
+    const secondPressHit = new Promise<void>((resolve) => {
+      markSecondPress = resolve
+    })
     let callCount = 0
     let releaseCall1: () => void = () => {}
     let releaseCall2: () => void = () => {}
     const { api } = makeBridgeApi({
-      screen: async () => current,
+      screen: async () => {
+        events.push('screen')
+        return current
+      },
       press: async (btn) => {
-        buttons.push(btn)
-        if (buttons.length === 1) {
+        events.push(`press:${btn}`)
+        if (btn === 'next') {
           markFirstPress()
           await new Promise<void>((resolve) => {
             releaseFirstPress = resolve
@@ -585,6 +745,7 @@ describe('trezor-bridge', () => {
           return current
         }
         current = IDLE_LAYOUT
+        markSecondPress()
         return current
       },
       signMessage: async () => {
@@ -612,9 +773,20 @@ describe('trezor-bridge', () => {
       api,
       pollMs: 20,
       driveOptions: { stepTimeoutMs: 500, pollMs: 15, waitPromptMs: 200 },
-      log: () => {},
+      log: (line) => {
+        logs.push(line)
+        if (line.includes('auto-approve cancelled')) {
+          events.push('cancelled')
+        }
+      },
     })
     try {
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
       const call1 = bridge.suite.handleMessage(
         JSON.stringify({
           id: 'seq-1',
@@ -626,13 +798,6 @@ describe('trezor-bridge', () => {
       await firstPressHit
       releaseCall1()
       await call1
-      const control = trezorBridgeControl({
-        pid: 1,
-        drivePort: bridge.drivePort,
-        controlPort: bridge.controlPort,
-        token: 'bridge-secret',
-      })
-      await control.takeover()
       const call2 = bridge.suite.handleMessage(
         JSON.stringify({
           id: 'seq-2',
@@ -641,13 +806,112 @@ describe('trezor-bridge', () => {
         }),
         's1',
       )
+      events.push('call2-started')
       releaseFirstPress()
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 100)
-      })
-      assert.deepEqual(buttons, ['next'])
+      await secondPressHit
+      assert.equal((await control.status()).mode, 'auto')
+      assert.equal(
+        logs.some((line) => line.includes('auto-approve cancelled')),
+        true,
+        'call 1 drive must abort on call transition instead of continuing into call 2',
+      )
+      const cancelledIdx = events.indexOf('cancelled')
+      const secondPressIdx = events.indexOf('press:yes')
+      assert.ok(cancelledIdx !== -1 && secondPressIdx > cancelledIdx)
+      assert.ok(
+        events.slice(cancelledIdx + 1, secondPressIdx).includes('screen'),
+        'call 2 must only be pressed by a fresh drive after a new api.screen() read',
+      )
       releaseCall2()
       await call2
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('aborts a mid-drive auto-approve when takeover is posted and stays manual', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    let current = REVIEW_LAYOUT
+    const buttons: string[] = []
+    const logs: string[] = []
+    let releaseFirstPress: () => void = () => {}
+    let markFirstPress: () => void = () => {}
+    const firstPressHit = new Promise<void>((resolve) => {
+      markFirstPress = resolve
+    })
+    let releaseCall: () => void = () => {}
+    const { api } = makeBridgeApi({
+      screen: async () => current,
+      press: async (btn) => {
+        buttons.push(btn)
+        if (buttons.length === 1) {
+          markFirstPress()
+          await new Promise<void>((resolve) => {
+            releaseFirstPress = resolve
+          })
+          current = CONFIRM_LAYOUT
+          return current
+        }
+        current = IDLE_LAYOUT
+        return current
+      },
+      signMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        return { address: 'bc1q', signature: 'c2ln', signature_hex: '736967' }
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      pollMs: 20,
+      driveOptions: { stepTimeoutMs: 500, pollMs: 15, waitPromptMs: 200 },
+      log: (line) => {
+        logs.push(line)
+      },
+    })
+    try {
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
+      const callP = bridge.suite.handleMessage(
+        JSON.stringify({
+          id: 'mid-takeover',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'takeover' },
+        }),
+        's1',
+      )
+      await firstPressHit
+      const taken = await control.takeover()
+      assert.equal(taken.mode, 'manual')
+      releaseFirstPress()
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 120)
+      })
+      assert.deepEqual(buttons, ['next'])
+      assert.equal((await control.status()).mode, 'manual')
+      assert.equal(
+        logs.some((line) => line.includes('auto-approve cancelled')),
+        true,
+      )
+      releaseCall()
+      await callP
     } finally {
       await bridge.close()
       await closeServers([sentinel])

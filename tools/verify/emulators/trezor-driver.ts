@@ -396,6 +396,7 @@ export interface TrezorDriveOptions {
   pollMs?: number
   maxSteps?: number
   shouldContinue?: () => boolean
+  beforePress?: () => void
 }
 
 const DEFAULT_WAIT_PROMPT_MS = 5_000
@@ -582,6 +583,7 @@ export async function driveTrezorPrompt(
     const beforeLayout = layout
     const beforeFp = layoutFingerprint(beforeLayout)
     trace.push(`${screen.kind} (${screen.mainComponent}) -> no`)
+    options.beforePress?.()
     await api.press('no', false)
     let afterLayout = await waitForLayoutChange(api, beforeFp, stepTimeoutMs, pollMs)
     let steps = 1
@@ -607,6 +609,7 @@ export async function driveTrezorPrompt(
     if (isBoltQuitDialog(beforeLayout, afterLayout)) {
       const confirmFp = layoutFingerprint(afterLayout)
       trace.push(`confirm (${afterLayout.main_component}) -> yes`)
+      options.beforePress?.()
       await api.press('yes', false)
       steps += 1
       afterLayout = await waitForLayoutChange(api, confirmFp, stepTimeoutMs, pollMs)
@@ -648,7 +651,7 @@ export async function driveTrezorPrompt(
     if (options.shouldContinue?.() === false) {
       return {
         kind: 'stopped',
-        detail: 'auto-approve cancelled by manual takeover or bridge shutdown',
+        detail: 'auto-approve cancelled by manual takeover, call transition, or bridge shutdown',
         ended: screen,
         trace,
         screenshot: null,
@@ -669,6 +672,7 @@ export async function driveTrezorPrompt(
     const beforeFp = layoutFingerprint(layout)
     const codeTag = hasDangerWarningCode(screen) ? ` [${screen.buttonRequestCode ?? ''}]` : ''
     trace.push(`${screen.kind} (${screen.mainComponent})${codeTag} -> ${button}`)
+    options.beforePress?.()
     await api.press(button, false)
     steps += 1
     const nextLayout = await waitForLayoutChange(api, beforeFp, stepTimeoutMs, pollMs)
@@ -718,8 +722,13 @@ export async function driveTrezorPrompt(
 }
 
 /** Sends a single button/swipe step for debugging (`emulator press --device trezor --button <button>`). */
-export async function pressTrezorOnce(api: TrezorAgentApi, button: TrezorButton): Promise<TrezorDriveOutcome> {
+export async function pressTrezorOnce(
+  api: TrezorAgentApi,
+  button: TrezorButton,
+  options: Pick<TrezorDriveOptions, 'beforePress'> = {},
+): Promise<TrezorDriveOutcome> {
   const before = classifyTrezorScreen(await api.screen())
+  options.beforePress?.()
   const afterLayout = await api.press(button, false)
   const ended = classifyTrezorScreen(afterLayout)
   return {
