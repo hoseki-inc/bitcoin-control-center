@@ -494,4 +494,199 @@ describe('parseWalletExport', () => {
     expect(parsed.wallet.threshold).toBe(2)
     expect(MultiSigAccount.fromWallet(parsed.wallet).descriptor()).toBe(Wallets.multisigLegacyAccount.descriptor())
   })
+
+  it('should parse a mixed-path coordination file with per-cosigner # derivation directives', () => {
+    const walletResult = parseWalletExport(
+      [
+        '# Multisig setup file',
+        'Name: Mixed Path Vault',
+        'Policy: 2 of 3',
+        'Format: P2WSH',
+        '',
+        "# derivation: m/48'/0'/0'/2'",
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        '',
+        "# Derivation: m/48'/0'/1'/2'",
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+        '',
+        "# DERIVATION: m/48'/0'/2'/2'",
+        '28645006: Zpub74FgdWpTJ5eHLc8WjdfvjnXuntkRszZFmvAraPexXdre1BwUDwqrFX4npo4ztjeLgvNfvSBzDgiuhTT3jAaXhzfyoU7GpVSikyncRomMunh',
+        '',
+      ].join('\n'),
+      'text/plain',
+    )
+    expect(walletResult.isOk()).toBe(true)
+
+    const parsed = walletResult.expect('valid wallet export')
+    const pathsByXpub = new Map(
+      parsed.wallet.keyExpressions.map((ke) => [ke.xpub.toString(), ke.keyOrigin?.derivationPath?.toString()]),
+    )
+    expect(pathsByXpub).toEqual(
+      new Map([
+        [
+          'xpub6DkFAXWQ2dHxq2vatrt9qyA3bXYU4ToWQwCHbf5XB2mSTexcHZCeKS1VZYcPoBd5X8yVcbXFHJR9R8UCVpt82VX1VhR28mCyxUFL4r6KFrf',
+          'm/48h/0h/0h/2h',
+        ],
+        [
+          'xpub6EAMBJLn1jiquajTsNRkZXU1oKnA4WJMNvcz4FRR4QmFKdfHxJVvfRLoysWfcc16AMTR4CoMD8UNjvs9JtbsLeuLwpTczgq8zuuERnp8YZF',
+          'm/48h/0h/1h/2h',
+        ],
+        [
+          'xpub6Dh4twkBRkzxDSau8FdhVY16jARGnPtfdRUk6LbePrGUGok6xE8SvGtaygCMLV7beB55YtzkR9dJoic9zYbYy3C7EKc2FGLkKoPT4mQUjPg',
+          'm/48h/0h/2h/2h',
+        ],
+      ]),
+    )
+  })
+
+  it('should parse a BlueWallet file with global Derivation and a per-cosigner override followed by a default cosigner', () => {
+    const walletResult = parseWalletExport(
+      [
+        '# BlueWallet Multisig setup file',
+        '# this file contains only public keys and is safe to',
+        '# distribute among cosigners',
+        '#',
+        'Name: BlueWallet Mixed Default Vault',
+        'Policy: 2 of 3',
+        "Derivation: m/48'/0'/0'/2'",
+        'Format: P2WSH',
+        '',
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        '',
+        "# derivation: m/48'/0'/1'/2'",
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+        '',
+        '28645006: Zpub74LquwpiAdpsXwRDJp46dQ9BhcoEhk3vPktqwMqGrQYmjRhYQi5mbemCRiHUXVh1Ypu5XRYzbbznqxodCwK5NPeVXAPVAuLGKrr1LUMFmPh',
+        '',
+      ].join('\n'),
+      'text/plain',
+    )
+    expect(walletResult.isOk()).toBe(true)
+
+    const parsed = walletResult.expect('valid wallet export')
+    const pathsByXpub = new Map(
+      parsed.wallet.keyExpressions.map((ke) => [ke.xpub.toString(), ke.keyOrigin?.derivationPath?.toString()]),
+    )
+    expect(pathsByXpub).toEqual(
+      new Map([
+        [
+          'xpub6DkFAXWQ2dHxq2vatrt9qyA3bXYU4ToWQwCHbf5XB2mSTexcHZCeKS1VZYcPoBd5X8yVcbXFHJR9R8UCVpt82VX1VhR28mCyxUFL4r6KFrf',
+          'm/48h/0h/0h/2h',
+        ],
+        [
+          'xpub6EAMBJLn1jiquajTsNRkZXU1oKnA4WJMNvcz4FRR4QmFKdfHxJVvfRLoysWfcc16AMTR4CoMD8UNjvs9JtbsLeuLwpTczgq8zuuERnp8YZF',
+          'm/48h/0h/1h/2h',
+        ],
+        [
+          'xpub6DnEBNkSJKBYQmsbhS1sP9cNdtU5c9PLFGCjTJmxicxc13WB8zNNGQazabQpyFAGW5bV9tMko4uBxDxjUKL6dSAcx1tEbgEHtgSqyRsekh6',
+          'm/48h/0h/0h/2h',
+        ],
+      ]),
+    )
+  })
+
+  it('should resolve a global Derivation header written after the keystore lines', () => {
+    const walletResult = parseWalletExport(
+      [
+        'Name: Late Global Derivation',
+        'Policy: 2 of 2',
+        'Format: P2WSH',
+        '',
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        "# derivation: m/48'/0'/1'/2'",
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+        "Derivation: m/48'/0'/0'/2'",
+      ].join('\n'),
+      'text/plain',
+    )
+    expect(walletResult.isOk()).toBe(true)
+
+    const parsed = walletResult.expect('valid wallet export')
+    const pathsByXpub = new Map(
+      parsed.wallet.keyExpressions.map((ke) => [ke.xpub.toString(), ke.keyOrigin?.derivationPath?.toString()]),
+    )
+    expect(pathsByXpub).toEqual(
+      new Map([
+        [
+          'xpub6DkFAXWQ2dHxq2vatrt9qyA3bXYU4ToWQwCHbf5XB2mSTexcHZCeKS1VZYcPoBd5X8yVcbXFHJR9R8UCVpt82VX1VhR28mCyxUFL4r6KFrf',
+          'm/48h/0h/0h/2h',
+        ],
+        [
+          'xpub6EAMBJLn1jiquajTsNRkZXU1oKnA4WJMNvcz4FRR4QmFKdfHxJVvfRLoysWfcc16AMTR4CoMD8UNjvs9JtbsLeuLwpTczgq8zuuERnp8YZF',
+          'm/48h/0h/1h/2h',
+        ],
+      ]),
+    )
+  })
+
+  it.each([
+    {
+      name: 'cosigner without override or global Derivation',
+      lines: [
+        'Name: Unresolved Vault',
+        'Policy: 2 of 2',
+        'Format: P2WSH',
+        '',
+        "# derivation: m/48'/0'/0'/2'",
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+      ],
+    },
+    {
+      name: 'invalid # derivation path',
+      lines: [
+        'Name: Invalid Directive',
+        'Policy: 2 of 2',
+        "Derivation: m/48'/0'/0'/2'",
+        'Format: P2WSH',
+        '',
+        '# derivation: not/a/valid/path',
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+      ],
+    },
+    {
+      name: 'doubled # derivation before a cosigner',
+      lines: [
+        'Name: Doubled Directive',
+        'Policy: 2 of 2',
+        "Derivation: m/48'/0'/0'/2'",
+        'Format: P2WSH',
+        '',
+        "# derivation: m/48'/0'/0'/2'",
+        "# derivation: m/48'/0'/1'/2'",
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+      ],
+    },
+    {
+      name: 'dangling # derivation before a header line',
+      lines: [
+        'Name: Dangling Header Directive',
+        'Policy: 2 of 2',
+        "# derivation: m/48'/0'/1'/2'",
+        'Format: P2WSH',
+        "Derivation: m/48'/0'/0'/2'",
+        '',
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+      ],
+    },
+    {
+      name: 'dangling # derivation at end of file',
+      lines: [
+        'Name: Dangling EOF Directive',
+        'Policy: 2 of 2',
+        "Derivation: m/48'/0'/0'/2'",
+        'Format: P2WSH',
+        '',
+        '73C5DA0A: Zpub74Jru6aftwwHxCUCWEvP6DgrfFsdA4U6ZRtQ5i8qJpMcC39yZGv3egBhQfV3MS9pZtH5z8iV5qWkJsK6ESs6mSzt4qvGhzJxPeeVS2e1zUG',
+        'B8688DF1: Zpub74ixusR3t4NB2kH5UkTyomzps47KA6xwXRK6YJUjCCMR41rfE2DKzfX1pzPKArXqD6m1Rjzb1fZydfi33War5cPDWxxsZuw7S6JPnq5ihT2',
+        "# derivation: m/48'/0'/1'/2'",
+      ],
+    },
+  ])('rejects malformed per-cosigner directive: $name', ({ lines }) => {
+    const walletResult = parseWalletExport(lines.join('\n'), 'text/plain')
+    expect(walletResult.isErr()).toBe(true)
+  })
 })
