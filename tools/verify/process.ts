@@ -1,6 +1,10 @@
 import { type ChildProcess, type StdioOptions, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { closeSync, openSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { parseUnknown } from '@hoseki/packages/result/lib/parse'
+import { z } from 'zod'
+
+const ErrnoCodeSchema = z.object({ code: z.string() })
 
 export type { ChildProcess }
 
@@ -146,6 +150,7 @@ export interface CommandResult {
   stdout: string
   stderr: string
   error: string | null
+  errorCode?: string | null
 }
 
 /** Runs a program to completion without throwing, capturing stdout, stderr, exit status, and spawn errors. */
@@ -157,11 +162,14 @@ export function runCommandResult(command: string, args: string[], { env, cwd }: 
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  const parsedCode = parseUnknown(ErrnoCodeSchema, result.error)
+  const errorCode = parsedCode.isOk() ? parsedCode.unwrap().code : null
   return {
     status: result.status,
     stdout: result.stdout || '',
     stderr: result.stderr || '',
     error: result.error?.message ?? null,
+    errorCode,
   }
 }
 

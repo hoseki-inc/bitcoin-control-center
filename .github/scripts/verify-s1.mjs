@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url'
 const ASAR_LIMIT = 32 * 1024 * 1024
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
-export const ALLOWED_DOCKER_ABSENCE_ERRORS = new Set(['docker ps failed (status=null): spawnSync docker ENOENT'])
+const VALID_DOCKER_AUDIT_VALUES = new Set(['checked', 'not-applicable-no-docker'])
 
 export const DIALOG_WINDOW_OWNERS = new Set([
   'UserNotificationCenter',
@@ -124,6 +124,7 @@ const SESSION_PROBE_JXA = [
  *   exactTriple: boolean,
  *   driverOk: boolean,
  *   cleanupOk: boolean,
+ *   dockerAudit: string | null,
  *   ok: boolean,
  *   failures: string[],
  * }} JudgedRun
@@ -1027,6 +1028,8 @@ function judgeRun(entry, context) {
   const logFilePath = rawLogFile === '' ? '' : join(roundDir, basename(rawLogFile))
   /** @type {string[]} */
   const cleanupFailures = []
+  /** @type {string | null} */
+  let dockerAudit = null
   if (logFilePath === '' || !existsSync(logFilePath)) {
     cleanupFailures.push(`missing worker log at ${logFilePath === '' ? '(empty)' : logFilePath}`)
   } else {
@@ -1062,7 +1065,7 @@ function judgeRun(entry, context) {
 
     const auditLines = logLines
       .map((line) =>
-        /\bcleanup scratch_exists=(true|false) survivors=\[([^\]]*)\] listeners=\[([^\]]*)\] containers=\[([^\]]*)\] errors=\[([^\]]*)\]$/.exec(
+        /\bcleanup scratch_exists=(true|false) survivors=\[([^\]]*)\] listeners=\[([^\]]*)\] containers=\[([^\]]*)\] docker_audit=(checked|not-applicable-no-docker) errors=\[([^\]]*)\]$/.exec(
           line,
         ),
       )
@@ -1076,7 +1079,8 @@ function judgeRun(entry, context) {
       const survivors = match?.[2] ?? ''
       const listeners = match?.[3] ?? ''
       const containers = match?.[4] ?? ''
-      const errorsRaw = match?.[5] ?? ''
+      const parsedDockerAudit = match?.[5] ?? ''
+      const errorsRaw = match?.[6] ?? ''
       if (scratchExists !== 'false') {
         cleanupFailures.push(`per-run audit scratch_exists=${String(scratchExists)}`)
       }
@@ -1089,26 +1093,20 @@ function judgeRun(entry, context) {
       if (containers !== '') {
         cleanupFailures.push(`per-run audit surviving containers: [${containers}]`)
       }
+      if (!VALID_DOCKER_AUDIT_VALUES.has(parsedDockerAudit)) {
+        cleanupFailures.push(`per-run audit invalid docker_audit=${JSON.stringify(parsedDockerAudit)}`)
+      } else {
+        dockerAudit = parsedDockerAudit
+      }
       const auditErrors = errorsRaw === '' ? [] : errorsRaw.split('; ')
-      const disallowedErrors = auditErrors.filter((err) => !ALLOWED_DOCKER_ABSENCE_ERRORS.has(err))
-      if (disallowedErrors.length > 0 || auditErrors.length > 1) {
-        cleanupFailures.push(`per-run audit has disallowed errors: [${errorsRaw}]`)
+      if (auditErrors.length > 0) {
+        cleanupFailures.push(`per-run audit has errors: [${errorsRaw}]`)
       }
 
-      if (result === 'Verified') {
-        if (getField(entry, 'cleanupClean') !== true || reason !== '' || auditErrors.length !== 0) {
-          cleanupFailures.push(`Verified row inconsistent with cleanup state (reason=${JSON.stringify(reason)})`)
-        }
-      } else if (result === 'Failed') {
-        const expectedDockerOnlyReasons = [...ALLOWED_DOCKER_ABSENCE_ERRORS].map(
-          (err) =>
-            `cleanup failed: cleanup scratch_exists=false survivors=[] listeners=[] containers=[] errors=[${err}]`,
-        )
-        if (!expectedDockerOnlyReasons.includes(reason)) {
-          cleanupFailures.push(`row failure reason is not a pure Docker-absence audit: ${reason}`)
-        }
-      } else {
-        cleanupFailures.push(`unexpected row result: ${String(result)}`)
+      if (result !== 'Verified') {
+        cleanupFailures.push(`expected Verified row result, got ${String(result)} (reason=${JSON.stringify(reason)})`)
+      } else if (getField(entry, 'cleanupClean') !== true || reason !== '' || auditErrors.length !== 0) {
+        cleanupFailures.push(`Verified row inconsistent with cleanup state (reason=${JSON.stringify(reason)})`)
       }
     }
   }
@@ -1133,6 +1131,7 @@ function judgeRun(entry, context) {
     exactTriple: windowsBefore === 1 && windowsAfter === 0 && windowsAfterSecond === 1,
     driverOk,
     cleanupOk,
+    dockerAudit,
     ok: failures.length === 0,
     failures,
   }
@@ -1281,6 +1280,8 @@ export function judgeS1(options) {
   let wallTimeMs = null
   /** @type {LeftoversSnapshot | null} */
   let leftovers = null
+  /** @type {string | null} */
+  let summaryDockerAudit = null
   const summaryRes = readJsonFileSafe(join(roundDir, 'round-summary.json'))
   if (!summaryRes.ok || !isRecord(summaryRes.value)) {
     failures.push(`round-summary.json missing or invalid: ${summaryRes.error ?? 'not an object'}`)
@@ -1292,11 +1293,21 @@ export function judgeS1(options) {
       failures.push(`round-summary.json prefix (${String(getField(summary, 'prefix'))}) != ${prefix}`)
     }
     const verdict = getField(summary, 'verdict')
-    if (verdict === 'CRASHED' || verdict === 'INTERRUPTED') {
-      failures.push(`round-summary.json verdict is ${verdict}`)
+    if (verdict !== 'PARTIAL') {
+      failures.push(`round-summary.json verdict is ${String(verdict)}, expected PARTIAL`)
     }
     if (getField(summary, 'ledgerCount') !== 3) {
       failures.push(`round-summary.json ledgerCount is ${String(getField(summary, 'ledgerCount'))}, expected 3`)
+    }
+    if (getField(summary, 'verifiedCount') !== 3) {
+      failures.push(`round-summary.json verifiedCount is ${String(getField(summary, 'verifiedCount'))}, expected 3`)
+    }
+    if (getField(summary, 'failedCount') !== 0) {
+      failures.push(`round-summary.json failedCount is ${String(getField(summary, 'failedCount'))}, expected 0`)
+    }
+    const parityFailures = getField(summary, 'parityFailures')
+    if (!Array.isArray(parityFailures) || parityFailures.length > 0) {
+      failures.push(`round-summary.json parityFailures must be empty, got ${JSON.stringify(parityFailures)}`)
     }
 
     const stamps = getField(summary, 'stamps')
@@ -1323,6 +1334,13 @@ export function judgeS1(options) {
       }
     }
 
+    const rawSummaryDockerAudit = getField(summary, 'dockerAudit')
+    if (!isString(rawSummaryDockerAudit) || !VALID_DOCKER_AUDIT_VALUES.has(rawSummaryDockerAudit)) {
+      failures.push(`round-summary.json missing or invalid dockerAudit: ${String(rawSummaryDockerAudit)}`)
+    } else {
+      summaryDockerAudit = rawSummaryDockerAudit
+    }
+
     const rawLeftovers = getField(summary, 'leftovers')
     if (!isRecord(rawLeftovers)) {
       failures.push('round-summary.json missing leftovers')
@@ -1334,6 +1352,7 @@ export function judgeS1(options) {
       const auditErrors = asStringArray(getField(rawLeftovers, 'auditErrors'))
       const checkedPorts = getField(rawLeftovers, 'checkedPorts')
       const checkedPids = getField(rawLeftovers, 'checkedPids')
+      const leftoversDockerAudit = getField(rawLeftovers, 'dockerAudit')
 
       if (
         scratchRemaining === null ||
@@ -1370,9 +1389,17 @@ export function judgeS1(options) {
             `host-wide leftovers audit checked too few resources (ports=${String(checkedPorts)}, pids=${String(checkedPids)})`,
           )
         }
-        const disallowedGlobalErrors = auditErrors.filter((err) => !ALLOWED_DOCKER_ABSENCE_ERRORS.has(err))
-        if (disallowedGlobalErrors.length > 0 || auditErrors.length > 1) {
-          failures.push(`host-wide leftovers audit errors not limited to Docker absence: ${auditErrors.join('; ')}`)
+        if (
+          !isString(leftoversDockerAudit) ||
+          !VALID_DOCKER_AUDIT_VALUES.has(leftoversDockerAudit) ||
+          leftoversDockerAudit !== summaryDockerAudit
+        ) {
+          failures.push(
+            `host-wide leftovers missing or mismatched dockerAudit: ${String(leftoversDockerAudit)} (summary=${String(summaryDockerAudit)})`,
+          )
+        }
+        if (auditErrors.length > 0) {
+          failures.push(`host-wide leftovers audit errors: ${auditErrors.join('; ')}`)
         }
       }
     }
@@ -1382,16 +1409,38 @@ export function judgeS1(options) {
   if (!existsSync(leftoversLogPath)) {
     failures.push(`missing leftovers.log at ${leftoversLogPath}`)
   } else {
-    const leftoversLog = readFileSync(leftoversLogPath, 'utf8')
+    const leftoversLines = readFileSync(leftoversLogPath, 'utf8').split(/\r?\n/)
     for (const requiredLine of [
       'Scratch remaining: []',
       'Round processes remaining: []',
       'bcc-verify containers remaining: []',
       'Round listeners remaining: []',
     ]) {
-      if (!leftoversLog.includes(requiredLine)) {
+      if (!leftoversLines.includes(requiredLine)) {
         failures.push(`leftovers.log missing "${requiredLine}"`)
       }
+    }
+    const observerErrorLines = leftoversLines.filter((line) => line.startsWith('Observer errors:'))
+    if (observerErrorLines.length !== 1 || observerErrorLines[0] !== 'Observer errors: []') {
+      failures.push(
+        `leftovers.log expected exactly one "Observer errors: []" line, found ${JSON.stringify(observerErrorLines)}`,
+      )
+    }
+    const dockerAuditLines = leftoversLines.filter((line) => line.startsWith('Docker audit:'))
+    const dockerAuditLine = dockerAuditLines[0]
+    if (dockerAuditLines.length !== 1 || dockerAuditLine === undefined) {
+      failures.push(`leftovers.log expected exactly one "Docker audit:" line, found ${dockerAuditLines.length}`)
+    } else if (summaryDockerAudit !== null) {
+      if (dockerAuditLine !== `Docker audit: ${summaryDockerAudit}`) {
+        failures.push(
+          `leftovers.log "${dockerAuditLine}" disagrees with round-summary.json dockerAudit=${summaryDockerAudit}`,
+        )
+      }
+    } else if (
+      dockerAuditLine !== 'Docker audit: checked' &&
+      dockerAuditLine !== 'Docker audit: not-applicable-no-docker'
+    ) {
+      failures.push(`leftovers.log invalid Docker audit line: ${JSON.stringify(dockerAuditLine)}`)
     }
   }
 
@@ -1438,6 +1487,19 @@ export function judgeS1(options) {
     const observedKeys = [...seenVariantPhases].sort()
     if (JSON.stringify(observedKeys) !== JSON.stringify(expectedKeys)) {
       failures.push(`expected variants ${expectedKeys.join(', ')}, observed ${observedKeys.join(', ')}`)
+    }
+    let sawCheckedDockerAudit = false
+    /** @type {Array<{ label: string, dockerAudit: string | null }>} */
+    const auditSequence = [
+      ...runs.map((run) => ({ label: run.runId, dockerAudit: run.dockerAudit })),
+      ...(summaryDockerAudit === null ? [] : [{ label: 'round-summary.json', dockerAudit: summaryDockerAudit }]),
+    ]
+    for (const step of auditSequence) {
+      if (step.dockerAudit === 'checked') {
+        sawCheckedDockerAudit = true
+      } else if (step.dockerAudit === 'not-applicable-no-docker' && sawCheckedDockerAudit) {
+        failures.push(`docker_audit regressed from checked to not-applicable-no-docker at ${step.label}`)
+      }
     }
   }
 

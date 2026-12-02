@@ -431,10 +431,25 @@ export function invalidMessage(result: InvalidJsonFile): string {
   return result.reason === 'mismatch' ? `${result.file}: ${result.detail}` : `${result.file} does not parse`
 }
 
+const ErrnoCodeSchema = z.object({ code: z.string() })
+
+export const ContainerJournalObservationSchema = z.object({
+  hadContainerActivity: z.boolean(),
+  errors: z.array(z.string()),
+})
+
+export type ContainerJournalObservation = z.infer<typeof ContainerJournalObservationSchema>
+
 /** A JSON file checked against its schema. A file that is missing, unreadable or the wrong shape is reported, not thrown. */
 export function readJsonFile<S extends z.ZodType>(schema: S, file: string): JsonFile<z.infer<S>> {
-  if (!existsSync(file)) {
-    return { status: 'missing' }
+  try {
+    lstatSync(file)
+  } catch (error) {
+    const parsedError = parseUnknown(ErrnoCodeSchema, error)
+    if (parsedError.isOk() && parsedError.unwrap().code === 'ENOENT') {
+      return { status: 'missing' }
+    }
+    return { status: 'invalid', file, reason: 'parse' }
   }
   let raw: unknown
   try {
@@ -781,6 +796,7 @@ type JsonRecord =
   | RecordedProcess[]
   | RecordedContainer[]
   | ContainerIntent[]
+  | ContainerJournalObservation
   | Faults
   | Reservation
   | BridgeRecord
@@ -1936,18 +1952,25 @@ function lookUpIntent(paths: RunPaths, intent: ContainerIntent, docker: DockerCo
   return { status: 'unknown', detail: dockerFailureDetail(result) }
 }
 
+interface ResolvedIntents {
+  errors: string[]
+  discovered: RecordedContainer[]
+}
+
 /** Turns each selected journaled create into a containers.json record, or drops it when nothing was created. */
 function resolveIntents(
   paths: RunPaths,
   tracking: RunTracking,
   docker: DockerCommandRunner,
   select: (name: string) => boolean,
-): string[] {
+  preserveJournals: boolean,
+): ResolvedIntents {
   const file = readIntentsFile(paths)
   if (file.status === 'invalid') {
-    return [`${invalidMessage(file)}; keeping ${paths.runDir}`]
+    return { errors: [`${invalidMessage(file)}; keeping ${paths.runDir}`], discovered: [] }
   }
   const errors: string[] = []
+  const discovered: RecordedContainer[] = []
   for (const intent of file.status === 'ok' ? file.value : []) {
     if (!select(intent.name)) {
       continue
@@ -1957,13 +1980,20 @@ function resolveIntents(
       errors.push(`${intent.name}: cannot tell whether ${intent.containerName} was created: ${found.detail}`)
       continue
     }
-    if (found.status === 'created' && !readContainers(paths).some((c) => c.containerId === found.containerId)) {
+    if (found.status === 'created') {
       const { name, image, startedAt, daemon } = intent
-      tracking.recordContainer({ name, containerId: found.containerId, image, startedAt, daemon })
+      const record: PinnedContainer = { name, containerId: found.containerId, image, startedAt, daemon }
+      if (preserveJournals) {
+        discovered.push(record)
+      } else if (!readContainers(paths).some((c) => c.containerId === found.containerId)) {
+        tracking.recordContainer(record)
+      }
     }
-    tracking.dropIntent(intent.containerName)
+    if (!preserveJournals) {
+      tracking.dropIntent(intent.containerName)
+    }
   }
-  return errors
+  return { errors, discovered }
 }
 
 export interface RemovedContainers {
@@ -1976,6 +2006,7 @@ export interface RemoveContainersOptions {
   select?: (name: string) => boolean
   remove?: (containerId: string, daemon: DockerDaemon | undefined) => ContainerRemoveResult
   docker?: DockerCommandRunner
+  preserveJournals?: boolean
   log?: (line: string) => void
 }
 
@@ -1986,18 +2017,27 @@ export interface RemoveContainersOptions {
 export function removeRunContainers(
   paths: RunPaths,
   tracking: RunTracking,
-  { select = () => true, remove = removeContainer, docker = runDocker, log = console.log }: RemoveContainersOptions,
+  {
+    select = () => true,
+    remove = removeContainer,
+    docker = runDocker,
+    preserveJournals = false,
+    log = console.log,
+  }: RemoveContainersOptions,
 ): RemovedContainers {
   // An interrupted create can't be recorded into a journal that doesn't parse, so nothing is touched until it is fixed.
   const before = readContainersFile(paths)
   if (before.status === 'invalid') {
     return { results: [], errors: [`${invalidMessage(before)}; keeping ${paths.runDir}`] }
   }
-  const errors = resolveIntents(paths, tracking, docker, select)
+  const { errors, discovered } = resolveIntents(paths, tracking, docker, select, preserveJournals)
   const containersFile = readContainersFile(paths)
   const stateResult = readRunState(paths)
   const state = stateResult.status === 'ok' ? stateResult.value : null
-  const tracked = trackContainers(containersFile.status === 'ok' ? containersFile.value : [], state?.emulators ?? [])
+  const tracked = trackContainers(
+    [...(containersFile.status === 'ok' ? containersFile.value : []), ...discovered],
+    state?.emulators ?? [],
+  )
   const results: ContainerRemoveResult[] = []
   const removed = new Set<string>()
   for (const { name, containerId, daemon, conflict } of tracked.values()) {
@@ -2016,7 +2056,7 @@ export function removeRunContainers(
       errors.push(`${name}: ${result.detail}`)
     }
   }
-  if (removed.size > 0) {
+  if (removed.size > 0 && !preserveJournals) {
     if (containersFile.status === 'ok') {
       tracking.forgetContainers(removed)
     }
@@ -2156,6 +2196,7 @@ export interface CleanupDeps {
   removeContainer?: (containerId: string, daemon: DockerDaemon | undefined) => ContainerRemoveResult
   docker?: DockerCommandRunner
   evidenceRoot?: string
+  writeObservation?: (file: string, observation: ContainerJournalObservation) => void
   log?: (line: string) => void
 }
 
@@ -2179,6 +2220,90 @@ export async function cleanupRunResources(paths: RunPaths, deps: CleanupDeps = {
   return withRunLock(paths, async (tracking) => cleanupLocked(paths, tracking, deps))
 }
 
+export function containerJournalObservationPath(paths: Pick<RunPaths, 'lockDir'>): string {
+  const digest = createHash('sha256').update(basename(paths.lockDir)).digest('hex')
+  return join(dirname(paths.lockDir), `${digest}.container-journals.json`)
+}
+
+export function mergeContainerJournalObservations(
+  ...observations: readonly ContainerJournalObservation[]
+): ContainerJournalObservation {
+  let hadContainerActivity = false
+  const errors: string[] = []
+  for (const obs of observations) {
+    if (obs.hadContainerActivity) {
+      hadContainerActivity = true
+    }
+    for (const err of obs.errors) {
+      if (!errors.includes(err)) {
+        errors.push(err)
+      }
+    }
+  }
+  return { hadContainerActivity, errors }
+}
+
+export function inspectContainerJournals(paths: RunPaths): ContainerJournalObservation {
+  const observations: ContainerJournalObservation[] = []
+  const containersRes = readContainersFile(paths)
+  if (containersRes.status === 'ok' && containersRes.value.length > 0) {
+    observations.push({ hadContainerActivity: true, errors: [] })
+  } else if (containersRes.status === 'invalid') {
+    observations.push({ hadContainerActivity: false, errors: [invalidMessage(containersRes)] })
+  }
+  const intentsRes = readIntentsFile(paths)
+  if (intentsRes.status === 'ok' && intentsRes.value.length > 0) {
+    observations.push({ hadContainerActivity: true, errors: [] })
+  } else if (intentsRes.status === 'invalid') {
+    observations.push({ hadContainerActivity: false, errors: [invalidMessage(intentsRes)] })
+  }
+  const stateRes = readRunState(paths)
+  if (stateRes.status === 'ok' && (stateRes.value.emulators ?? []).length > 0) {
+    observations.push({ hadContainerActivity: true, errors: [] })
+  } else if (stateRes.status === 'invalid') {
+    observations.push({ hadContainerActivity: false, errors: [invalidMessage(stateRes)] })
+  }
+  return mergeContainerJournalObservations(...observations)
+}
+
+export function readPersistedContainerJournals(paths: Pick<RunPaths, 'lockDir'>): ContainerJournalObservation {
+  const res = readJsonFile(ContainerJournalObservationSchema, containerJournalObservationPath(paths))
+  if (res.status === 'missing') {
+    return { hadContainerActivity: false, errors: [] }
+  }
+  if (res.status === 'invalid') {
+    return { hadContainerActivity: false, errors: [invalidMessage(res)] }
+  }
+  return res.value
+}
+
+export function observeRunContainerJournals(paths: RunPaths): ContainerJournalObservation {
+  return mergeContainerJournalObservations(inspectContainerJournals(paths), readPersistedContainerJournals(paths))
+}
+
+export function clearPersistedContainerJournals(paths: Pick<RunPaths, 'lockDir'>): void {
+  rmSync(containerJournalObservationPath(paths), { force: true })
+}
+
+export async function consumePersistedContainerJournals(paths: RunPaths): Promise<ContainerJournalObservation> {
+  return withRunLock(paths, () => {
+    const observation = observeRunContainerJournals(paths)
+    clearPersistedContainerJournals(paths)
+    return observation
+  })
+}
+
+export function persistContainerJournalObservation(
+  paths: RunPaths,
+  write: (file: string, observation: ContainerJournalObservation) => void = writeJson,
+): ContainerJournalObservation {
+  const merged = observeRunContainerJournals(paths)
+  if (merged.hadContainerActivity || merged.errors.length > 0) {
+    write(containerJournalObservationPath(paths), merged)
+  }
+  return merged
+}
+
 async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: CleanupDeps): Promise<CleanupSummary> {
   const stop = deps.stopProcess ?? stopProcess
   const evidenceRoot = deps.evidenceRoot ?? EVIDENCE_ROOT
@@ -2196,9 +2321,18 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
       removedRunDir: false,
     }
   }
+  const errors: string[] = []
+  let observationPersisted = true
+  try {
+    persistContainerJournalObservation(paths, deps.writeObservation)
+  } catch (error) {
+    observationPersisted = false
+    errors.push(
+      `could not persist container journal observation: ${error instanceof Error ? error.message : String(error)}; keeping ${paths.runDir}`,
+    )
+  }
   const stateResult = readRunState(paths)
   const processesFile = readProcessesFile(paths)
-  const errors: string[] = []
   if (stateResult.status === 'invalid') {
     log(`${invalidMessage(stateResult)}; cleaning up from containers.json and processes.json`)
     if (processesFile.status === 'missing') {
@@ -2256,6 +2390,7 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
     select: (name) => !ledgerBridgeUnresolved || name !== 'emulator:ledger',
     remove: deps.removeContainer ?? removeContainer,
     docker: deps.docker ?? runDocker,
+    preserveJournals: !observationPersisted,
     log,
   })
   errors.push(...removal.errors)

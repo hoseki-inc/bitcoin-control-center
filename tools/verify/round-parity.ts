@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
-import { LEDGER_MAPPED_RECIPES, launchSpecForMappedRecipe } from './round-drivers/registry'
+import { DESKTOP_WEB_RECIPES, LEDGER_MAPPED_RECIPES, launchSpecForMappedRecipe } from './round-drivers/registry'
 import { readRecipes } from './rules'
 
 export type GateName = 'format' | 'oxlint' | 'lint' | 'check' | 'routes' | 'test'
@@ -102,6 +102,8 @@ export interface RunLedgerEntry {
   time: string
 }
 
+export type DockerAuditStatus = 'checked' | 'not-applicable-no-docker'
+
 export interface LeftoversAuditResult {
   scratchRemaining: string[]
   roundProcesses: string[]
@@ -110,6 +112,7 @@ export interface LeftoversAuditResult {
   auditErrors: string[]
   checkedPorts: number
   checkedPids: number
+  dockerAudit: DockerAuditStatus
   stage4aClean?: boolean
   stage4aDetail?: string
 }
@@ -277,6 +280,78 @@ const PRIORITY_WEIGHTS = {
 
 const PRIORITY_MAP = new Map<string, number>(Object.entries(PRIORITY_WEIGHTS))
 
+const SHARD_WEIGHTS = {
+  'pin-lock': 129,
+  'add-ledger': 115,
+  'home-sync-electrum': 104,
+  'accounts-sync-electrum': 103,
+  'accounts-archive-offline': 99,
+  'manual-flex': 94,
+  'manual-nanosp': 92,
+  'settings-price-last-known': 87,
+  'statement-pdf-download': 58,
+  'statement-details': 57,
+  'statement-generate-options': 46,
+  'settings-security': 46,
+  'onboarding-server-tor': 45,
+  lifecycle: 44,
+  'home-price-chart-error': 42,
+  'notices-release': 42,
+  'portfolio-history': 41,
+  'hardware-test-page': 41,
+  'settings-electrum-tor': 40,
+  'portfolio-monthly': 38,
+  'settings-electrum': 38,
+  'multisig-create': 37,
+  'packaged-smoke': 36,
+  'statements-slow': 36,
+  'statement-details-failed': 34,
+  'quarantine-cleanup': 32,
+  onboarding: 31,
+  'statements-list': 30,
+  'statements-failed': 30,
+  'acknowledged-uncertain': 29,
+  'statements-list-pending': 28,
+  'add-bitkey': 27,
+  'add-etf-holding': 26,
+  'add-manual-holding': 26,
+  'killed-bridge': 22,
+  'desktop-shell': 21,
+  'duplicate-launch': 18,
+  'unconfirmed-stop': 15,
+  'desktop-web-shutdown': 15,
+  'stale-process': 12,
+  'interrupt-launch': 3,
+} satisfies Readonly<Record<string, number>>
+
+const SHARD_WEIGHT_MAP = new Map<string, number>(Object.entries(SHARD_WEIGHTS))
+
+export const KEEP_TOGETHER_RECIPES: ReadonlySet<string> = new Set([
+  'desktop-shell',
+  'packaged-smoke',
+  'notices-release',
+])
+
+export type ShardPartitionTarget = RoundLane | 'web-plain' | 'web-desktop'
+
+export const SHARD_PARTITION_TARGETS: readonly ShardPartitionTarget[] = [
+  'web',
+  'web-plain',
+  'web-desktop',
+  'ledger',
+  'electron',
+]
+
+const SHARD_PARTITION_TARGET_SET: ReadonlySet<string> = new Set(SHARD_PARTITION_TARGETS)
+
+export function isDesktopWebRun(run: Pick<PlannedRun, 'recipe'>): boolean {
+  return DESKTOP_WEB_RECIPES.has(run.recipe) || run.recipe === 'desktop-web-shutdown'
+}
+
+export function shardWeightForRecipe(recipe: string): number {
+  return SHARD_WEIGHT_MAP.get(recipe) ?? 22
+}
+
 export function laneForRecipe(recipe: string): RoundLane {
   if (LEDGER_MAPPED_RECIPES.has(recipe) || LEDGER_EXTRA_RECIPES.has(recipe)) {
     return 'ledger'
@@ -331,6 +406,101 @@ export function buildRoundPlan(prefix: string, mappedRecipes: readonly string[])
     lane: laneForRecipe(spec.recipe),
     priority: priorityForRecipe(spec.recipe),
   }))
+}
+
+interface ShardAtomicUnit {
+  weight: number
+  minIndex: number
+  items: PlannedRun[]
+}
+
+export function runsForShardTarget(plannedRuns: readonly PlannedRun[], target: string): PlannedRun[] {
+  if (!SHARD_PARTITION_TARGET_SET.has(target)) {
+    throw new Error(`Invalid shard target ${target}: expected ${SHARD_PARTITION_TARGETS.join(', ')}`)
+  }
+  if (target === 'web-plain') {
+    return plannedRuns.filter((item) => item.lane === 'web' && !isDesktopWebRun(item))
+  }
+  if (target === 'web-desktop') {
+    return plannedRuns.filter((item) => item.lane === 'web' && isDesktopWebRun(item))
+  }
+  return plannedRuns.filter((item) => item.lane === target)
+}
+
+function buildShardAtomicUnits(runs: readonly PlannedRun[]): ShardAtomicUnit[] {
+  const grouped = new Map<string, PlannedRun[]>()
+  const singles: PlannedRun[] = []
+  for (const run of runs) {
+    if (KEEP_TOGETHER_RECIPES.has(run.recipe)) {
+      const members = grouped.get(run.recipe)
+      if (members === undefined) {
+        grouped.set(run.recipe, [run])
+      } else {
+        members.push(run)
+      }
+    } else {
+      singles.push(run)
+    }
+  }
+  const units: ShardAtomicUnit[] = []
+  for (const members of grouped.values()) {
+    const sorted = [...members].sort((a, b) => a.index - b.index)
+    const first = sorted[0]
+    if (first === undefined) {
+      continue
+    }
+    const weight = sorted.reduce((sum, item) => sum + shardWeightForRecipe(item.recipe), 0)
+    units.push({ weight, minIndex: first.index, items: sorted })
+  }
+  for (const run of singles) {
+    units.push({
+      weight: shardWeightForRecipe(run.recipe),
+      minIndex: run.index,
+      items: [run],
+    })
+  }
+  return units.sort((a, b) => b.weight - a.weight || a.minIndex - b.minIndex)
+}
+
+export function countShardUnits(plannedRuns: readonly PlannedRun[], target: string): number {
+  return buildShardAtomicUnits(runsForShardTarget(plannedRuns, target)).length
+}
+
+export function selectLaneShard(
+  plannedRuns: readonly PlannedRun[],
+  target: string,
+  shardIndex: number,
+  shardTotal: number,
+): PlannedRun[] {
+  if (!SHARD_PARTITION_TARGET_SET.has(target)) {
+    throw new Error(`Invalid shard target ${target}: expected ${SHARD_PARTITION_TARGETS.join(', ')}`)
+  }
+  if (!Number.isSafeInteger(shardTotal) || shardTotal < 1) {
+    throw new Error(`Invalid shardTotal ${String(shardTotal)}: must be a positive safe integer`)
+  }
+  if (!Number.isSafeInteger(shardIndex) || shardIndex < 1 || shardIndex > shardTotal) {
+    throw new Error(`Invalid shardIndex ${String(shardIndex)} for shardTotal ${String(shardTotal)}`)
+  }
+  const units = buildShardAtomicUnits(runsForShardTarget(plannedRuns, target))
+  if (shardTotal > units.length) {
+    throw new Error(
+      `Invalid shardTotal ${String(shardTotal)} for target ${target}: exceeds atomic unit count ${String(units.length)}`,
+    )
+  }
+  const bins: Array<{ index: number; totalWeight: number; items: PlannedRun[] }> = Array.from(
+    { length: shardTotal },
+    (_, i) => ({ index: i + 1, totalWeight: 0, items: [] }),
+  )
+  for (const unit of units) {
+    bins.sort((a, b) => a.totalWeight - b.totalWeight || a.index - b.index)
+    const bin = bins[0]
+    if (bin !== undefined) {
+      bin.items.push(...unit.items)
+      bin.totalWeight += unit.weight
+    }
+  }
+  const selected = bins.find((bin) => bin.index === shardIndex)
+  return selected === undefined ? [] : [...selected.items].sort((a, b) => a.index - b.index)
 }
 
 export const MANUAL_CLI_TRANSCRIPT_RECIPES: ReadonlySet<string> = new Set([

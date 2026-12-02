@@ -37,9 +37,11 @@ NEED_WIN_TOR=false
 if [[ "$TARGET" == --mac || "$TARGET" == --mac-dir || "$TARGET" == --all ]]; then NEED_MAC_TOR=true; fi
 if [[ "$TARGET" == --win || "$TARGET" == --all ]]; then NEED_WIN_TOR=true; fi
 
-if { [[ "$NEED_MAC_TOR" == true ]] && [[ ! -f "$SCRIPT_DIR/tor/mac/tor" ]]; } || \
-   { [[ "$NEED_WIN_TOR" == true ]] && [[ ! -f "$SCRIPT_DIR/tor/win/tor.exe" ]]; }; then
-  "$SCRIPT_DIR/download-tor.sh"
+TOR_ARGS=()
+if [[ "$NEED_MAC_TOR" == true ]] && [[ ! -f "$SCRIPT_DIR/tor/mac/tor" ]]; then TOR_ARGS+=(--mac); fi
+if [[ "$NEED_WIN_TOR" == true ]] && [[ ! -f "$SCRIPT_DIR/tor/win/tor.exe" ]]; then TOR_ARGS+=(--win); fi
+if [[ "${#TOR_ARGS[@]}" -gt 0 ]]; then
+  "$SCRIPT_DIR/download-tor.sh" "${TOR_ARGS[@]}"
 fi
 
 if [[ "$TARGET" == --mac-dir ]]; then
