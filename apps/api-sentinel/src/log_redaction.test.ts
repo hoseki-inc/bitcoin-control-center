@@ -138,17 +138,36 @@ describe('wallet detail log redaction', () => {
         },
       },
     )
+    const measureMedianMs = (fn: () => void): number => {
+      const samples: number[] = []
+      for (let i = 0; i < 3; i += 1) {
+        const t0 = performance.now()
+        fn()
+        samples.push(performance.now() - t0)
+      }
+      samples.sort((a, b) => a - b)
+      return samples[1] ?? 0
+    }
+
     // A request path anyone can send, and an error message from a malicious Electrum server.
+    const smallPath = `/${'pkh('.repeat(409)}`
+    const smallMessage = `Electrum error [1]: ${'wpkh('.repeat(2_000)}`
     const path = `/${'pkh('.repeat(4096)}`
     const message = `Electrum error [1]: ${'wpkh('.repeat(20_000)}`
 
-    const started = performance.now()
-    const hiddenPath = hideWalletDetailsInText(path)
+    let hiddenPath = ''
+    const smallMs = measureMedianMs(() => {
+      hideWalletDetailsInText(smallPath)
+      hideWalletDetailsInText(smallMessage)
+    })
+    const largeMs = measureMedianMs(() => {
+      hiddenPath = hideWalletDetailsInText(path)
+      hideWalletDetailsInText(message)
+    })
     logger.error({ err: new Error(message) }, 'Failed to list unspent')
-    const elapsed = performance.now() - started
 
-    // The quadratic pattern took about 7 seconds for these; the bound leaves room for slow CI machines.
-    expect(elapsed).toBeLessThan(250)
+    // A 10x larger input grows ~100x under quadratic backtracking vs ~10x linearly; ratio stays host-load independent.
+    expect(largeMs / Math.max(smallMs, 0.5)).toBeLessThan(40)
     expect(hiddenPath).toBe(`/${HIDDEN_DETAIL}`)
     expect(lines.join('')).not.toContain('wpkh(')
     expect(hideWalletDetailsInText(`Account ${descriptor} added`)).toBe(`Account ${HIDDEN_DETAIL} added`)

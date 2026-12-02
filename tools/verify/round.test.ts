@@ -31,10 +31,14 @@ import { tryAcquireLock } from './lock'
 import { ChildEnv, runAsync, runCommand, spawnDetached, verifyHelperEnv } from './process'
 import {
   HELPER_BIN,
+  HELPER_STEP_BOUNDS_MS,
+  formatPhaseBudgetLine,
+  helperStepBoundMs,
   portfolioAllTimeMonthlyAvg,
   portfolioOneYearChangeRegex,
   runBoundedTeardown,
   runDuringArmedWaits,
+  runHelperChecked,
   statementDefaultOpeningDate,
 } from './round-drivers/context'
 import {
@@ -62,9 +66,11 @@ import {
 import {
   ADD_LEDGER_WATCHDOG_MS,
   type AuditProcessInfo,
+  RECIPE_CEILING_MS,
   type RecordedPidStarts,
   RoundUsageError,
   type RunRetryState,
+  applySmokeJsonFileToRetryState,
   applySmokeJsonToRetryState,
   auditGlobalLeftovers,
   auditPerRunCleanup,
@@ -77,11 +83,14 @@ import {
   initializeJourneyLog,
   isLeftoverRoundProcess,
   isOwnedRoundListener,
+  laneCaps,
   launchManagedChromium,
   readScopedProdDiff,
   recordPidStart,
   resolveChromiumExecutablePath,
+  resolveLaneConcurrency,
   roundLockPaths,
+  runElectronLaneWithTrailingSmokes,
   runVerificationRound,
   teardownLiveStage,
   watchdogTimeoutFor,
@@ -194,6 +203,45 @@ describe('round-runner helpers', () => {
       const prodAfter = readScopedProdDiff(repo)
       assert.equal(prodAfter.error, null)
       assert.deepEqual(prodAfter.files, ['apps/control-center/untracked.ts'])
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('excludes tracked and untracked *.test.ts/*.test.tsx/*.spec.ts/*.spec.tsx files from readScopedProdDiff while still catching non-test edits', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'bcc-prod-diff-tests-'))
+    const env = ChildEnv.with({
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    })
+    try {
+      runCommand('git', ['init', '-b', 'main'], { cwd: repo, env, timeoutMs: 30_000 })
+      runCommand('git', ['config', 'core.excludesfile', '/dev/null'], { cwd: repo, env, timeoutMs: 30_000 })
+      mkdirSync(join(repo, 'apps/api-sentinel/src'), { recursive: true })
+      mkdirSync(join(repo, 'packages/clients/coinbase/lib'), { recursive: true })
+      writeFileSync(join(repo, 'apps/api-sentinel/src/service.ts'), 'export const a = 1\n')
+      writeFileSync(join(repo, 'apps/api-sentinel/src/service.test.ts'), 'export const t = 1\n')
+      writeFileSync(join(repo, 'packages/clients/coinbase/lib/request.test.ts'), 'export const r = 1\n')
+      runCommand('git', ['add', '.'], { cwd: repo, env, timeoutMs: 30_000 })
+      runCommand('git', ['commit', '-m', 'init'], { cwd: repo, env, timeoutMs: 30_000 })
+      runCommand('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo, env, timeoutMs: 30_000 })
+
+      writeFileSync(join(repo, 'apps/api-sentinel/src/service.test.ts'), 'export const t = 2\n')
+      writeFileSync(join(repo, 'packages/clients/coinbase/lib/request.test.ts'), 'export const r = 2\n')
+      writeFileSync(join(repo, 'apps/api-sentinel/src/new.test.tsx'), 'export const u = 1\n')
+      writeFileSync(join(repo, 'apps/api-sentinel/src/new.spec.ts'), 'export const s = 1\n')
+      writeFileSync(join(repo, 'packages/clients/coinbase/lib/new.spec.tsx'), 'export const x = 1\n')
+      const onlyTests = readScopedProdDiff(repo)
+      assert.equal(onlyTests.error, null)
+      assert.deepEqual(onlyTests.files, [])
+
+      writeFileSync(join(repo, 'apps/api-sentinel/src/service.ts'), 'export const a = 2\n')
+      writeFileSync(join(repo, 'packages/clients/coinbase/lib/helper.ts'), 'export const h = 1\n')
+      const withProd = readScopedProdDiff(repo)
+      assert.equal(withProd.error, null)
+      assert.deepEqual(withProd.files, ['apps/api-sentinel/src/service.ts', 'packages/clients/coinbase/lib/helper.ts'])
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -1047,27 +1095,193 @@ describe('round-runner helpers', () => {
     )
   })
 
-  it('gives add-ledger a bounded 420s watchdog budget and logs elapsed/remaining phase time', () => {
+  it('gives add-ledger its recomputed 240s watchdog budget and logs elapsed/remaining phase time', () => {
     assert.equal(watchdogTimeoutFor('add-ledger'), ADD_LEDGER_WATCHDOG_MS)
-    assert.equal(ADD_LEDGER_WATCHDOG_MS, 420_000)
-    assert.equal(watchdogTimeoutFor('manual-flex'), 300_000)
-    assert.equal(watchdogTimeoutFor('manual-nanosp'), 300_000)
-    assert.equal(watchdogTimeoutFor('pin-lock'), 240_000)
+    assert.equal(ADD_LEDGER_WATCHDOG_MS, 240_000)
+    assert.equal(watchdogTimeoutFor('packaged-smoke'), 270_000)
+    assert.equal(watchdogTimeoutFor('pin-lock'), 210_000)
+    assert.equal(watchdogTimeoutFor('onboarding-server-tor'), 240_000)
+    assert.equal(watchdogTimeoutFor('manual-flex'), 180_000)
     assert.equal(watchdogTimeoutFor('add-bitkey'), 180_000)
+    assert.throws(() => watchdogTimeoutFor('unknown-recipe-c8'), /No journey ceiling entry/)
 
     const budget = { startedAtMs: 1_000, timeoutMs: ADD_LEDGER_WATCHDOG_MS }
     assert.equal(
-      formatJourneyPhaseBudget('nanosp-prove-and-press', budget, 295_700),
-      '[phase:nanosp-prove-and-press] elapsed=294.7s remaining=125.3s budget=420.0s',
+      formatJourneyPhaseBudget('nanosp-prove-and-press', budget, 115_700),
+      '[phase:nanosp-prove-and-press] elapsed=114.7s remaining=125.3s budget=240.0s',
     )
     assert.equal(
       formatJourneyPhaseBudget('overrun', budget, 500_000),
-      '[phase:overrun] elapsed=499.0s remaining=0.0s budget=420.0s',
+      '[phase:overrun] elapsed=499.0s remaining=0.0s budget=240.0s',
     )
     assert.equal(
       formatJourneyPhaseBudget('skew', budget, 500),
-      '[phase:skew] elapsed=0.0s remaining=420.0s budget=420.0s',
+      '[phase:skew] elapsed=0.0s remaining=240.0s budget=240.0s',
     )
+  })
+
+  it('defines a journey ceiling in RECIPE_CEILING_MS for every planned recipe', () => {
+    const plan = buildRoundPlan('c8-check', loadMappedRecipeIds())
+    const ceilingEntries = new Map<string, number>(Object.entries(RECIPE_CEILING_MS))
+    assert.equal(plan.length, 82)
+    for (const item of plan) {
+      const ceiling = ceilingEntries.get(item.recipe)
+      assert.ok(
+        ceiling !== undefined && ceiling >= 180_000,
+        `Missing or invalid RECIPE_CEILING_MS entry for planned recipe "${item.recipe}"`,
+      )
+      assert.equal(watchdogTimeoutFor(item.recipe), ceiling)
+    }
+  })
+
+  it('bounds helper steps per command, logs phase lines, and kills a stuck helper naming the step and in-flight child', async () => {
+    assert.equal(helperStepBoundMs(['doctor', '--run', 'r1']), HELPER_STEP_BOUNDS_MS.doctor)
+    assert.equal(helperStepBoundMs(['seed', '--run', 'r1']), HELPER_STEP_BOUNDS_MS.seed)
+    assert.equal(helperStepBoundMs(['evidence', 'record', 'app-shell']), HELPER_STEP_BOUNDS_MS.evidence)
+    assert.equal(helperStepBoundMs(['query', '--sql', 'SELECT 1']), HELPER_STEP_BOUNDS_MS.query)
+    assert.equal(helperStepBoundMs(['fault', 'electrum', 'down']), HELPER_STEP_BOUNDS_MS.fault)
+    assert.equal(helperStepBoundMs(['emulator', 'start', 'flex']), HELPER_STEP_BOUNDS_MS.emulator)
+    assert.equal(helperStepBoundMs(['emulator', 'stop', 'flex']), HELPER_STEP_BOUNDS_MS.emulator)
+    assert.equal(helperStepBoundMs(['emulator', 'press', 'flex', '--timeout', '45']), 75_000)
+    assert.equal(helperStepBoundMs(['emulator', 'reject', 'flex', '--timeout=20']), 50_000)
+    assert.equal(helperStepBoundMs(['emulator', 'press', 'flex']), HELPER_STEP_BOUNDS_MS.emulatorPressDefault)
+    assert.equal(helperStepBoundMs(['launch', '--run', 'r1']), HELPER_STEP_BOUNDS_MS.launch)
+    assert.equal(helperStepBoundMs(['cleanup', '--run', 'r1']), HELPER_STEP_BOUNDS_MS.cleanup)
+    assert.equal(helperStepBoundMs(['smoke', '--run', 'r1']), HELPER_STEP_BOUNDS_MS.smoke)
+
+    assert.equal(
+      formatPhaseBudgetLine('doctor', 10_000, 180_000, 22_500),
+      '[phase:doctor] elapsed=12.5s remaining=167.5s budget=180.0s',
+    )
+
+    const dir = mkdtempSync(join(tmpdir(), 'bcc-c8-stuck-'))
+    const fakeHelper = join(dir, 'fake-helper.sh')
+    writeFileSync(fakeHelper, '#!/usr/bin/env bash\nsleep 30\n')
+    chmodSync(fakeHelper, 0o755)
+    const logs: string[] = []
+    try {
+      await assert.rejects(
+        async () =>
+          runHelperChecked(['doctor', '--run', 'r-stuck'], {
+            helperBin: fakeHelper,
+            timeoutMs: 250,
+            budgetTracker: { startedAtMs: Date.now() - 5_000, budgetMs: 180_000 },
+            log: (line) => {
+              logs.push(line)
+            },
+          }),
+        (error: Error) => {
+          assert.ok(error.message.includes('Helper step "doctor" timed out after 250ms'), error.message)
+          assert.ok(error.message.includes('in-flight:') && error.message.includes('sleep'), error.message)
+          return true
+        },
+      )
+      assert.equal(
+        logs.some((line) => line.startsWith('[phase:doctor] elapsed=')),
+        true,
+      )
+      assert.equal(
+        logs.some((line) => line.includes('Step "doctor" timed out after 250ms') && line.includes('sleep')),
+        true,
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('computes host-derived laneCaps for 8, 10, 12, and 16 CPUs and respects CLI override precedence', () => {
+    assert.deepEqual(laneCaps({ cpus: 8, dockerCpus: 8 }), { web: 4, ledger: 2, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 10, dockerCpus: 10 }), { web: 6, ledger: 3, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 12, dockerCpus: 12 }), { web: 6, ledger: 3, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 16, dockerCpus: 16 }), { web: 6, ledger: 3, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 10, dockerCpus: 6 }), { web: 6, ledger: 2, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 4, dockerCpus: 3 }), { web: 2, ledger: 1, electron: 1 })
+
+    const detected = {
+      inputs: { cpus: 8, dockerCpus: 8, dockerCpusSource: 'docker' as const },
+      defaults: laneCaps({ cpus: 8, dockerCpus: 8 }),
+    }
+    const defaulted = resolveLaneConcurrency(detected, {})
+    assert.deepEqual(defaulted.resolved, { web: 4, ledger: 2, electron: 2 })
+    const overridden = resolveLaneConcurrency(detected, { web: 2, electron: 1 })
+    assert.deepEqual(overridden.defaults, { web: 4, ledger: 2, electron: 2 })
+    assert.deepEqual(overridden.resolved, { web: 2, ledger: 2, electron: 1 })
+  })
+
+  it('runs packaged smokes sequentially in the electron lane only after other electron journeys finish', async () => {
+    const plan = buildRoundPlan('c12-check', loadMappedRecipeIds())
+    const electronItems = plan.filter((item) => item.lane === 'electron')
+    const smokeItems = electronItems.filter((item) => item.recipe === 'packaged-smoke')
+    const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
+    assert.equal(smokeItems.length, 3)
+    assert.ok(otherElectronItems.length > 0)
+
+    const events: string[] = []
+    let releaseOther: () => void = () => {}
+    const otherGate = new Promise<void>((done) => {
+      releaseOther = done
+    })
+    let smokesEnded = false
+
+    const pending = runElectronLaneWithTrailingSmokes({
+      otherItems: otherElectronItems,
+      smokeItems: [...smokeItems].reverse(),
+      electronConcurrency: 2,
+      isAborted: () => false,
+      runPool: async (items, concurrency) => {
+        if (items.some((item) => item.recipe !== 'packaged-smoke')) {
+          events.push(`other:start:c=${concurrency}:n=${items.length}`)
+          await otherGate
+          events.push('other:end')
+          return items.map((item) => item.variant)
+        }
+        assert.equal(concurrency, 1)
+        const out: string[] = []
+        for (const item of items) {
+          events.push(`smoke:start:${item.variant}`)
+          await Promise.resolve()
+          events.push(`smoke:end:${item.variant}`)
+          out.push(item.variant)
+        }
+        return out
+      },
+      onSmokesEnd: () => {
+        smokesEnded = true
+      },
+    })
+
+    await Promise.resolve()
+    assert.deepEqual(events, [`other:start:c=2:n=${otherElectronItems.length}`])
+
+    releaseOther()
+    const res = await pending
+    assert.equal(smokesEnded, true)
+    assert.deepEqual(res.smokeResults, ['smoke-1', 'smoke-2', 'smoke-3'])
+    assert.deepEqual(events, [
+      `other:start:c=2:n=${otherElectronItems.length}`,
+      'other:end',
+      'smoke:start:smoke-1',
+      'smoke:end:smoke-1',
+      'smoke:start:smoke-2',
+      'smoke:end:smoke-2',
+      'smoke:start:smoke-3',
+      'smoke:end:smoke-3',
+    ])
+
+    let smokeStartedOnAbort = false
+    await runElectronLaneWithTrailingSmokes({
+      otherItems: otherElectronItems,
+      smokeItems,
+      electronConcurrency: 2,
+      isAborted: () => true,
+      runPool: async (items) => {
+        if (items.some((item) => item.recipe === 'packaged-smoke')) {
+          smokeStartedOnAbort = true
+        }
+        return []
+      },
+    })
+    assert.equal(smokeStartedOnAbort, false)
   })
 
   it('runDuringArmedWaits arms transient marker waits before the action and fails when missing', async () => {
@@ -1902,7 +2116,7 @@ describe('round-runner helpers', () => {
     assert.deepEqual(parity.failures, [])
   })
 
-  it('surfaces a packaged-smoke Tor retry from smoke.json into round retryState and gives packaged-smoke a 270s watchdog', () => {
+  it('surfaces a packaged-smoke Tor retry from smoke.json (pass or fail) with a short retryNote pointer and gives packaged-smoke a 270s watchdog', () => {
     assert.equal(watchdogTimeoutFor('packaged-smoke'), 270_000)
 
     const retryState: RunRetryState = { retried: false }
@@ -1915,12 +2129,32 @@ describe('round-runner helpers', () => {
         torDiagnostics: 'attempt 1 (120.0s): state=failed | attempt 2 (9.2s): state=ready',
       },
       retryState,
+      '/evidence/w16/smoke.json',
     )
     assert.equal(retryState.retried, true)
-    assert.equal(
-      retryState.retryNote,
-      'tor bootstrap retry: attempt 1 (120.0s): state=failed | attempt 2 (9.2s): state=ready',
-    )
+    assert.equal(retryState.retryNote, 'tor bootstrap retry (pass; see /evidence/w16/smoke.json)')
+
+    const failedDir = mkdtempSync(join(tmpdir(), 'bcc-smoke-fail-retry-'))
+    try {
+      const smokePath = join(failedDir, 'smoke.json')
+      writeFileSync(
+        smokePath,
+        JSON.stringify({
+          status: 'fail',
+          cleanedUp: true,
+          steps: [{ detail: '5. Bundled Tor startup failed' }],
+          torRetried: true,
+          torDiagnostics: 'attempt 1 (120.0s): state=failed | attempt 2 (60.0s): state=failed',
+        }),
+      )
+      const failedRetryState: RunRetryState = { retried: false }
+      const loaded = applySmokeJsonFileToRetryState(smokePath, failedRetryState)
+      assert.equal(loaded?.status, 'fail')
+      assert.equal(failedRetryState.retried, true)
+      assert.equal(failedRetryState.retryNote, `tor bootstrap retry (fail; see ${smokePath})`)
+    } finally {
+      rmSync(failedDir, { recursive: true, force: true })
+    }
 
     const cleanState: RunRetryState = { retried: false }
     applySmokeJsonToRetryState(

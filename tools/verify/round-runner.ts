@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { loadavg, tmpdir } from 'node:os'
+import { loadavg, cpus as osCpus, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { type Browser, chromium } from 'playwright-core'
@@ -119,6 +119,13 @@ const ESBUILD_BIN = join(REPO_ROOT, 'node_modules/.bin/esbuild')
 const DEFAULT_APP_BUNDLE = join(REPO_ROOT, 'desktop/release/mac-arm64/Bitcoin Control Center.app')
 const STRIKE_TEST_PATH = 'apps/api-sentinel/src/features/exchanges/strike.test.ts'
 const PROD_SCOPE_PATHS = ['apps/', 'packages/', 'desktop/src', 'start9/', 'umbrel/'] as const
+const PROD_SCOPE_TEST_EXCLUDES = [
+  ':(exclude)*.test.ts',
+  ':(exclude)*.test.tsx',
+  ':(exclude)*.spec.ts',
+  ':(exclude)*.spec.tsx',
+] as const
+export const PROD_SCOPE_PATHSPECS = [...PROD_SCOPE_PATHS, ...PROD_SCOPE_TEST_EXCLUDES] as const
 
 const VitestAssertionSchema = z.object({
   title: z.string(),
@@ -148,12 +155,35 @@ const SmokeJsonSchema = z.object({
   torDiagnostics: z.string().nullable().optional(),
 })
 
-export function applySmokeJsonToRetryState(smoke: z.infer<typeof SmokeJsonSchema>, retryState: RunRetryState): void {
+export function applySmokeJsonToRetryState(
+  smoke: z.infer<typeof SmokeJsonSchema>,
+  retryState: RunRetryState,
+  smokeJsonPath?: string,
+): void {
   if (smoke.torRetried === true) {
     retryState.retried = true
-    const summary = smoke.torDiagnostics?.trim()
-    retryState.retryNote =
-      summary !== undefined && summary !== '' ? `tor bootstrap retry: ${summary}` : 'tor bootstrap retry'
+    const pointer = smokeJsonPath ?? 'smoke.json'
+    retryState.retryNote = `tor bootstrap retry (${smoke.status}; see ${pointer})`
+  }
+}
+
+export function applySmokeJsonFileToRetryState(
+  smokeJsonPath: string,
+  retryState: RunRetryState,
+): z.infer<typeof SmokeJsonSchema> | null {
+  if (!existsSync(smokeJsonPath)) {
+    return null
+  }
+  try {
+    const parsed = parseUnknown(SmokeJsonSchema, JSON.parse(readFileSync(smokeJsonPath, 'utf8')))
+    if (parsed.isErr()) {
+      return null
+    }
+    const smoke = parsed.unwrap()
+    applySmokeJsonToRetryState(smoke, retryState, smokeJsonPath)
+    return smoke
+  } catch {
+    return null
   }
 }
 
@@ -166,6 +196,9 @@ const RunLedgerEntrySchema = z.object({
   result: z.enum(['Verified', 'Failed']),
   reason: z.string(),
   durationMs: z.number(),
+  budgetMs: z.number().optional(),
+  headroomMs: z.number().optional(),
+  headroomPct: z.number().optional(),
   doctorPassed: z.boolean(),
   evidenceExists: z.boolean(),
   cleanupClean: z.boolean(),
@@ -190,12 +223,84 @@ export class RoundUsageError extends Error {
   }
 }
 
+export interface LaneCapsInputs {
+  cpus: number
+  dockerCpus: number
+}
+
+export interface LaneCaps {
+  web: number
+  ledger: number
+  electron: number
+}
+
+export interface HostLaneCapsInfo {
+  inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }
+  defaults: LaneCaps
+  resolved: LaneCaps
+}
+
+export function laneCaps({ cpus, dockerCpus }: LaneCapsInputs): LaneCaps {
+  return {
+    web: Math.min(6, Math.max(2, cpus - 4)),
+    ledger: Math.min(3, Math.max(1, Math.floor(dockerCpus / 3))),
+    electron: Math.min(2, Math.max(1, Math.floor(cpus / 4))),
+  }
+}
+
+export interface DetectedHostLaneCaps {
+  inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }
+  defaults: LaneCaps
+}
+
+export function detectHostLaneCaps(): DetectedHostLaneCaps {
+  const hostCpus = Math.max(1, osCpus().length)
+  let dockerCpus = hostCpus
+  let dockerCpusSource: 'docker' | 'host-fallback' = 'host-fallback'
+  const res = runDocker(['info', '--format', '{{.NCPU}}'])
+  if (res.status === 0 && res.error === null) {
+    const parsed = Number(res.stdout.trim())
+    if (Number.isInteger(parsed) && parsed >= 1) {
+      dockerCpus = parsed
+      dockerCpusSource = 'docker'
+    }
+  }
+  const inputs = { cpus: hostCpus, dockerCpus, dockerCpusSource }
+  return { inputs, defaults: laneCaps(inputs) }
+}
+
+export function resolveLaneConcurrency(
+  detected: { inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }; defaults: LaneCaps },
+  overrides: { web?: number; ledger?: number; electron?: number } = {},
+): HostLaneCapsInfo {
+  return {
+    inputs: detected.inputs,
+    defaults: detected.defaults,
+    resolved: {
+      web: overrides.web ?? detected.defaults.web,
+      ledger: overrides.ledger ?? detected.defaults.ledger,
+      electron: overrides.electron ?? detected.defaults.electron,
+    },
+  }
+}
+
+export interface LowHeadroomJourney {
+  run: string
+  recipe: string
+  variant: string
+  budgetMs: number
+  elapsedMs: number
+  headroomMs: number
+  headroomPct: number
+}
+
 export interface RoundOptions {
   prefix: string
   outDir: string
   webConcurrency: number
   ledgerConcurrency: number
   electronConcurrency: number
+  laneCapsInfo?: HostLaneCapsInfo
   compareBaselinePath?: string
   onlyRecipes?: readonly string[]
   skipGates?: boolean
@@ -394,6 +499,8 @@ export interface RoundSummary {
   totalHelperSpawns?: number
   spawnsPerSecond?: number
   loadAvgAtJourneyStarts?: number[]
+  lowHeadroomJourneys?: LowHeadroomJourney[]
+  laneCaps?: HostLaneCapsInfo
 }
 
 function utcNow(): string {
@@ -406,7 +513,7 @@ interface ScopedProdDiffResult {
 }
 
 export function readScopedProdDiff(root = REPO_ROOT): ScopedProdDiffResult {
-  const tracked = runCommandResult('git', ['diff', '--name-only', 'origin/main', '--', ...PROD_SCOPE_PATHS], {
+  const tracked = runCommandResult('git', ['diff', '--name-only', 'origin/main', '--', ...PROD_SCOPE_PATHSPECS], {
     cwd: root,
     env: ChildEnv.with(),
     timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
@@ -417,11 +524,15 @@ export function readScopedProdDiff(root = REPO_ROOT): ScopedProdDiffResult {
       error: `git diff origin/main failed (status=${String(tracked.status)}): ${tracked.error ?? tracked.stderr.trim()}`,
     }
   }
-  const untracked = runCommandResult('git', ['ls-files', '--others', '--exclude-standard', '--', ...PROD_SCOPE_PATHS], {
-    cwd: root,
-    env: ChildEnv.with(),
-    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
-  })
+  const untracked = runCommandResult(
+    'git',
+    ['ls-files', '--others', '--exclude-standard', '--', ...PROD_SCOPE_PATHSPECS],
+    {
+      cwd: root,
+      env: ChildEnv.with(),
+      timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
+    },
+  )
   if (untracked.error !== null || untracked.status !== 0) {
     return {
       files: [],
@@ -1650,22 +1761,93 @@ export function auditPerRunCleanup(
   return { clean, detail, errors }
 }
 
-export const ADD_LEDGER_WATCHDOG_MS = 420_000
+const DEFAULT_JOURNEY_CEILING_MS = 180_000
+
+export const RECIPE_CEILING_MS = {
+  'account-detail': DEFAULT_JOURNEY_CEILING_MS,
+  'account-detail-more': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-archive': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-archive-offline': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-empty': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-list': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-no-price': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-rename': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-sync-electrum': DEFAULT_JOURNEY_CEILING_MS,
+  'acknowledged-uncertain': DEFAULT_JOURNEY_CEILING_MS,
+  'add-account-chooser': DEFAULT_JOURNEY_CEILING_MS,
+  'add-bitkey': DEFAULT_JOURNEY_CEILING_MS,
+  'add-etf-holding': DEFAULT_JOURNEY_CEILING_MS,
+  'add-ledger': 240_000,
+  'add-manual-holding': DEFAULT_JOURNEY_CEILING_MS,
+  'add-track-xpub': DEFAULT_JOURNEY_CEILING_MS,
+  'app-shell': DEFAULT_JOURNEY_CEILING_MS,
+  'desktop-shell': DEFAULT_JOURNEY_CEILING_MS,
+  'desktop-web-shutdown': DEFAULT_JOURNEY_CEILING_MS,
+  'duplicate-launch': DEFAULT_JOURNEY_CEILING_MS,
+  'hardware-test-page': DEFAULT_JOURNEY_CEILING_MS,
+  'help-link': DEFAULT_JOURNEY_CEILING_MS,
+  'home-empty-states': DEFAULT_JOURNEY_CEILING_MS,
+  'home-no-price': DEFAULT_JOURNEY_CEILING_MS,
+  'home-price-chart': DEFAULT_JOURNEY_CEILING_MS,
+  'home-price-chart-error': DEFAULT_JOURNEY_CEILING_MS,
+  'home-recent-statements': DEFAULT_JOURNEY_CEILING_MS,
+  'home-summary': DEFAULT_JOURNEY_CEILING_MS,
+  'home-sync-electrum': DEFAULT_JOURNEY_CEILING_MS,
+  'interrupt-launch': DEFAULT_JOURNEY_CEILING_MS,
+  'killed-bridge': DEFAULT_JOURNEY_CEILING_MS,
+  lifecycle: DEFAULT_JOURNEY_CEILING_MS,
+  'manual-flex': DEFAULT_JOURNEY_CEILING_MS,
+  'manual-nanosp': DEFAULT_JOURNEY_CEILING_MS,
+  'multisig-create': DEFAULT_JOURNEY_CEILING_MS,
+  'not-found': DEFAULT_JOURNEY_CEILING_MS,
+  'notices-dismiss': DEFAULT_JOURNEY_CEILING_MS,
+  'notices-public-server': DEFAULT_JOURNEY_CEILING_MS,
+  'notices-release': DEFAULT_JOURNEY_CEILING_MS,
+  onboarding: DEFAULT_JOURNEY_CEILING_MS,
+  'onboarding-server-own-node': DEFAULT_JOURNEY_CEILING_MS,
+  'onboarding-server-public': DEFAULT_JOURNEY_CEILING_MS,
+  'onboarding-server-tor': 240_000,
+  'packaged-smoke': 270_000,
+  'pending-claim-resume': DEFAULT_JOURNEY_CEILING_MS,
+  'pin-lock': 210_000,
+  'pin-reset': DEFAULT_JOURNEY_CEILING_MS,
+  'portfolio-filter': DEFAULT_JOURNEY_CEILING_MS,
+  'portfolio-history': DEFAULT_JOURNEY_CEILING_MS,
+  'portfolio-monthly': DEFAULT_JOURNEY_CEILING_MS,
+  'quarantine-cleanup': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-electrum': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-electrum-tor': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-name': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-price': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-price-last-known': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-security': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-statement-source': DEFAULT_JOURNEY_CEILING_MS,
+  'stale-process': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-details': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-details-failed': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-form': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-generate-options': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-pdf-download': DEFAULT_JOURNEY_CEILING_MS,
+  statements: DEFAULT_JOURNEY_CEILING_MS,
+  'statements-empty': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-failed': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-list': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-list-empty': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-list-pending': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-slow': DEFAULT_JOURNEY_CEILING_MS,
+  'unconfirmed-stop': DEFAULT_JOURNEY_CEILING_MS,
+} as const satisfies Readonly<Record<string, number>>
+
+const RECIPE_CEILING_MAP = new Map<string, number>(Object.entries(RECIPE_CEILING_MS))
+
+export const ADD_LEDGER_WATCHDOG_MS = RECIPE_CEILING_MS['add-ledger']
 
 export function watchdogTimeoutFor(recipe: string): number {
-  if (recipe === 'add-ledger') {
-    return ADD_LEDGER_WATCHDOG_MS
+  const ceiling = RECIPE_CEILING_MAP.get(recipe)
+  if (ceiling === undefined) {
+    throw new Error(`No journey ceiling entry in RECIPE_CEILING_MS for recipe "${recipe}"`)
   }
-  if (recipe === 'manual-flex' || recipe === 'manual-nanosp') {
-    return 300_000
-  }
-  if (recipe === 'packaged-smoke') {
-    return 270_000
-  }
-  if (recipe === 'pin-lock' || recipe === 'onboarding-server-tor') {
-    return 240_000
-  }
-  return 180_000
+  return ceiling
 }
 
 interface WatchdogState {
@@ -2066,11 +2248,14 @@ async function executePlannedRun(
   }
   const runWatchdogMs = options.injectWatchdogMs ?? watchdogTimeoutFor(recipe)
   const journeyStartedAtMs = Date.now()
-  const helperOpts = (timeoutMs = runWatchdogMs): HelperCallOptions => ({
-    timeoutMs: Math.min(timeoutMs, runWatchdogMs),
+  const budgetTracker = { startedAtMs: journeyStartedAtMs, budgetMs: runWatchdogMs }
+  const helperOpts = (explicitTimeoutMs?: number): HelperCallOptions => ({
+    timeoutMs: explicitTimeoutMs !== undefined ? Math.min(explicitTimeoutMs, runWatchdogMs) : undefined,
+    maxTimeoutMs: runWatchdogMs,
     log,
     onSpawn,
     logOutput: MANUAL_CLI_TRANSCRIPT_RECIPES.has(recipe),
+    budgetTracker,
   })
   const snapshotRun = (): void => {
     captureRunResourcesInto(runId, tracked, log)
@@ -2089,19 +2274,18 @@ async function executePlannedRun(
           if (existsSync(appBundle)) {
             smokeArgs.push('--app', appBundle)
           }
-          const smokeOut = await runHelperChecked(smokeArgs, helperOpts(270_000))
-          log(smokeOut.trim())
           const smokeJsonPath = join(EVIDENCE_ROOT, runId, 'smoke.json')
-          const parsed = parseUnknown(SmokeJsonSchema, JSON.parse(readFileSync(smokeJsonPath, 'utf8')))
-          if (parsed.isOk()) {
-            applySmokeJsonToRetryState(parsed.unwrap(), retryState)
+          let smoke: z.infer<typeof SmokeJsonSchema> | null = null
+          try {
+            const smokeOut = await runHelperChecked(smokeArgs, helperOpts(270_000))
+            log(smokeOut.trim())
+          } finally {
+            smoke = applySmokeJsonFileToRetryState(smokeJsonPath, retryState)
           }
           const okSmoke =
-            parsed.isOk() &&
-            parsed.unwrap().status === 'pass' &&
-            parsed.unwrap().cleanedUp &&
-            (parsed.unwrap().steps[parsed.unwrap().steps.length - 1]?.detail.includes('0 survivors, 0 open ports') ??
-              false)
+            smoke?.status === 'pass' &&
+            smoke.cleanedUp &&
+            (smoke.steps[smoke.steps.length - 1]?.detail.includes('0 survivors, 0 open ports') ?? false)
           smokeClean = okSmoke
           doctorPassed = okSmoke
           if (!okSmoke) {
@@ -2219,6 +2403,8 @@ async function executePlannedRun(
               onBrowser: tracker.onBrowser,
               onBrowserClosed: tracker.onBrowserClosed,
               onRecipeCompleted: stepRecipe === recipe ? disarm : undefined,
+              budgetTracker,
+              maxHelperTimeoutMs: runWatchdogMs,
             })
             if (stepRecipe === recipe) {
               doctorPassed = outcome.doctorAfterPassed
@@ -2343,6 +2529,9 @@ async function executePlannedRun(
   }
 
   const endMs = Date.now()
+  const durationMs = endMs - t0
+  const headroomMs = Math.max(0, runWatchdogMs - durationMs)
+  const headroomPct = runWatchdogMs > 0 ? Number((((runWatchdogMs - durationMs) / runWatchdogMs) * 100).toFixed(1)) : 0
   const hostStall = stallProbe?.overlaps(t0, endMs) === true
   const provisionalEntry: RunLedgerEntry = {
     run: runId,
@@ -2352,7 +2541,10 @@ async function executePlannedRun(
     lane,
     result,
     reason,
-    durationMs: endMs - t0,
+    durationMs,
+    budgetMs: runWatchdogMs,
+    headroomMs,
+    headroomPct,
     doctorPassed,
     evidenceExists: false,
     cleanupClean,
@@ -2805,6 +2997,26 @@ function safeCodeBuildStamp(): RunState['build'] {
   }
 }
 
+export async function runElectronLaneWithTrailingSmokes<T>(options: {
+  otherItems: readonly PlannedRun[]
+  smokeItems: readonly PlannedRun[]
+  electronConcurrency: number
+  isAborted: () => boolean
+  runPool: (items: readonly PlannedRun[], concurrency: number) => Promise<T[]>
+  onSmokesEnd?: (durationMs: number, startedAt: string, finishedAt: string) => void
+}): Promise<{ otherResults: T[]; smokeResults: T[] }> {
+  const otherResults = await options.runPool(options.otherItems, options.electronConcurrency)
+  if (options.smokeItems.length === 0 || options.isAborted()) {
+    return { otherResults, smokeResults: [] }
+  }
+  const orderedSmokes = [...options.smokeItems].sort((a, b) => a.index - b.index)
+  const smokeStart = utcNow()
+  const smokeT0 = Date.now()
+  const smokeResults = await options.runPool(orderedSmokes, 1)
+  options.onSmokesEnd?.(Date.now() - smokeT0, smokeStart, utcNow())
+  return { otherResults, smokeResults }
+}
+
 export async function runVerificationRound(options: RoundOptions): Promise<{
   summary: RoundSummary
   parity: RoundParityReport
@@ -3250,8 +3462,6 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       await Promise.all([warmWebBuildCache(options.outDir, startCodeBuild, tracker), prepareHelperBundles()])
     }
 
-    let stage4aClean: boolean | undefined
-    let stage4aDetail: string | undefined
     const stallProbe = createStallProbe()
     const roundSpawnsBefore = processSpawnCount()
     if (!isAborted()) {
@@ -3263,6 +3473,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       const electronItems = selectedPlanned.filter((item) => item.lane === 'electron')
       const smokeItems = electronItems.filter((item) => item.recipe === 'packaged-smoke')
       const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
+      let smokePhaseTiming: PhaseTiming | undefined
 
       stallProbe.start()
       try {
@@ -3297,67 +3508,45 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             mappedSet,
             stallProbe,
           ),
-          runLanePool(
-            'electron',
-            otherElectronItems,
-            options.electronConcurrency,
-            options,
-            appBundle,
-            startCodeBuild.tree,
-            startedRunIds,
-            allPorts,
-            allPids,
-            abortRef,
-            tracker,
-            mappedSet,
-            stallProbe,
-          ),
+          runElectronLaneWithTrailingSmokes({
+            otherItems: otherElectronItems,
+            smokeItems,
+            electronConcurrency: options.electronConcurrency,
+            isAborted,
+            runPool: async (items, concurrency) =>
+              runLanePool(
+                'electron',
+                items,
+                concurrency,
+                options,
+                appBundle,
+                startCodeBuild.tree,
+                startedRunIds,
+                allPorts,
+                allPids,
+                abortRef,
+                tracker,
+                mappedSet,
+                stallProbe,
+              ),
+            onSmokesEnd: (durationMs, startedAt, finishedAt) => {
+              smokePhaseTiming = {
+                phase: `4b. Packaged Electron smoke (${smokeItems.length}x sequential in electron lane)`,
+                durationMs,
+                startedAt,
+                finishedAt,
+              }
+            },
+          }),
         ])
-        const s4aEnd = utcNow()
         phaseTimings.push({
-          phase: `4a. Parallel journeys (${webItems.length + ledgerItems.length + otherElectronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, electron=${options.electronConcurrency})`,
+          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, electron=${options.electronConcurrency})`,
           durationMs: Date.now() - s4T0,
           startedAt: s4Start,
-          finishedAt: s4aEnd,
+          finishedAt: utcNow(),
         })
-
-        if (smokeItems.length > 0 && !isAborted()) {
-          const interim = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
-          stage4aClean =
-            interim.scratchRemaining.length === 0 &&
-            interim.roundProcesses.length === 0 &&
-            interim.containers.length === 0 &&
-            interim.roundListeners.length === 0 &&
-            interim.auditErrors.length === 0
-          stage4aDetail = `${interim.scratchRemaining.length} scratch, ${interim.roundProcesses.length} procs, ${interim.containers.length} containers, ${interim.roundListeners.length} listeners, ${interim.auditErrors.length} errors`
-          writeFileSync(
-            join(options.outDir, 'stage4a-leftovers.log'),
-            `${utcNow()}\nStage 4a interim: ${stage4aDetail}\nscratch=[${interim.scratchRemaining.join(', ')}]\nprocs=[${interim.roundProcesses.join(', ')}]\ncontainers=[${interim.containers.join(', ')}]\nlisteners=[${interim.roundListeners.join(', ')}]\nerrors=[${interim.auditErrors.join('; ')}]\n`,
-          )
-
-          const s4bStart = utcNow()
-          const s4bT0 = Date.now()
-          await runLanePool(
-            'electron',
-            smokeItems,
-            1,
-            options,
-            appBundle,
-            startCodeBuild.tree,
-            startedRunIds,
-            allPorts,
-            allPids,
-            abortRef,
-            tracker,
-            mappedSet,
-            stallProbe,
-          )
-          phaseTimings.push({
-            phase: `4b. Packaged Electron smoke (${smokeItems.length}x isolated sequential)`,
-            durationMs: Date.now() - s4bT0,
-            startedAt: s4bStart,
-            finishedAt: utcNow(),
-          })
+        if (smokePhaseTiming !== undefined) {
+          phaseTimings.push(smokePhaseTiming)
         }
       } finally {
         stallProbe.stop()
@@ -3389,10 +3578,6 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     const s5T0 = Date.now()
     const diskLedger = readLedgerFromDisk(join(options.outDir, 'results.jsonl'), mappedSet)
     const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
-    if (stage4aClean !== undefined) {
-      leftovers.stage4aClean = stage4aClean
-      leftovers.stage4aDetail = stage4aDetail
-    }
     if (diskLedger.errors.length > 0) {
       leftovers.auditErrors.push(...diskLedger.errors)
     }
@@ -3477,6 +3662,24 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     const loadAvgAtJourneyStarts = diskLedger.entries
       .map((entry) => entry.loadAvg1m)
       .filter((value): value is number => value !== undefined)
+    const lowHeadroomJourneys: LowHeadroomJourney[] = diskLedger.entries
+      .filter((entry) => entry.budgetMs !== undefined && entry.headroomPct !== undefined && entry.headroomPct < 25)
+      .map((entry) => ({
+        run: entry.run,
+        recipe: entry.recipe,
+        variant: entry.variant,
+        budgetMs: entry.budgetMs ?? 0,
+        elapsedMs: entry.durationMs,
+        headroomMs: entry.headroomMs ?? 0,
+        headroomPct: entry.headroomPct ?? 0,
+      }))
+    const resolvedLaneCaps: HostLaneCapsInfo =
+      options.laneCapsInfo ??
+      resolveLaneConcurrency(detectHostLaneCaps(), {
+        web: options.webConcurrency,
+        ledger: options.ledgerConcurrency,
+        electron: options.electronConcurrency,
+      })
     const summary: RoundSummary = {
       prefix: options.prefix,
       outDir: options.outDir,
@@ -3504,6 +3707,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       totalHelperSpawns,
       spawnsPerSecond,
       loadAvgAtJourneyStarts,
+      lowHeadroomJourneys,
+      laneCaps: resolvedLaneCaps,
     }
 
     writeFileSync(

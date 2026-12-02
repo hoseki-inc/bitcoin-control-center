@@ -6,7 +6,15 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { type Browser, type BrowserContext, type Locator, type Page, chromium } from 'playwright-core'
 import { z } from 'zod'
 import { applyRunFault } from '../fault-apply'
-import { type AsyncCommandResult, type ChildProcess, runAsync, verifyCliHelperEnv } from '../process'
+import {
+  type AsyncCommandResult,
+  ChildEnv,
+  type ChildProcess,
+  PROBE_COMMAND_TIMEOUT_MS,
+  runAsync,
+  runCommandResult,
+  verifyCliHelperEnv,
+} from '../process'
 import {
   EVIDENCE_ROOT,
   FAULT_MODES,
@@ -156,26 +164,138 @@ export function fakeUsd7dChange(): string {
   return `+${((7 / (usd - 7)) * 100).toFixed(2)}% · 7d`
 }
 
+export const HELPER_STEP_BOUNDS_MS = {
+  doctor: 30_000,
+  seed: 30_000,
+  evidence: 30_000,
+  query: 30_000,
+  fault: 30_000,
+  emulator: 45_000,
+  emulatorPressDefault: 60_000,
+  emulatorPressMargin: 30_000,
+  launch: 60_000,
+  cleanup: 45_000,
+  smoke: 270_000,
+  fallback: 60_000,
+} as const
+
+export function formatHelperStepLabel(args: readonly string[]): string {
+  const cmd = args[0] ?? 'helper'
+  const sub = args[1]
+  if (sub !== undefined && !sub.startsWith('-') && (cmd === 'emulator' || cmd === 'evidence')) {
+    return `${cmd} ${sub}`
+  }
+  return cmd
+}
+
+function parseEmulatorTimeoutFlagMs(args: readonly string[]): number | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? ''
+    if (arg === '--timeout') {
+      const next = Number(args[i + 1])
+      if (Number.isFinite(next) && next > 0) {
+        return Math.round(next * 1_000)
+      }
+    } else if (arg.startsWith('--timeout=')) {
+      const val = Number(arg.slice('--timeout='.length))
+      if (Number.isFinite(val) && val > 0) {
+        return Math.round(val * 1_000)
+      }
+    }
+  }
+  return undefined
+}
+
+export function helperStepBoundMs(args: readonly string[]): number {
+  const cmd = args[0] ?? ''
+  if (cmd === 'doctor') {
+    return HELPER_STEP_BOUNDS_MS.doctor
+  }
+  if (cmd === 'seed') {
+    return HELPER_STEP_BOUNDS_MS.seed
+  }
+  if (cmd === 'evidence') {
+    return HELPER_STEP_BOUNDS_MS.evidence
+  }
+  if (cmd === 'query') {
+    return HELPER_STEP_BOUNDS_MS.query
+  }
+  if (cmd === 'fault') {
+    return HELPER_STEP_BOUNDS_MS.fault
+  }
+  if (cmd === 'launch') {
+    return HELPER_STEP_BOUNDS_MS.launch
+  }
+  if (cmd === 'cleanup') {
+    return HELPER_STEP_BOUNDS_MS.cleanup
+  }
+  if (cmd === 'smoke') {
+    return HELPER_STEP_BOUNDS_MS.smoke
+  }
+  if (cmd === 'emulator') {
+    const sub = args[1] ?? ''
+    if (sub === 'press' || sub === 'reject') {
+      const deviceDeadlineMs = parseEmulatorTimeoutFlagMs(args)
+      return deviceDeadlineMs !== undefined
+        ? deviceDeadlineMs + HELPER_STEP_BOUNDS_MS.emulatorPressMargin
+        : HELPER_STEP_BOUNDS_MS.emulatorPressDefault
+    }
+    return HELPER_STEP_BOUNDS_MS.emulator
+  }
+  return HELPER_STEP_BOUNDS_MS.fallback
+}
+
+export interface HelperBudgetTracker {
+  startedAtMs: number
+  budgetMs: number
+}
+
 export interface HelperCallOptions {
   timeoutMs?: number
+  maxTimeoutMs?: number
   extraEnv?: Readonly<Record<string, string>>
   onSpawn?: (child: ChildProcess) => void
   log?: (line: string) => void
   logOutput?: boolean
+  budgetTracker?: HelperBudgetTracker
+  helperBin?: string
+}
+
+export function formatPhaseBudgetLine(step: string, startedAtMs: number, budgetMs: number, nowMs = Date.now()): string {
+  const elapsedMs = Math.max(0, nowMs - startedAtMs)
+  const remainingMs = Math.max(0, budgetMs - elapsedMs)
+  return `[phase:${step}] elapsed=${(elapsedMs / 1_000).toFixed(1)}s remaining=${(remainingMs / 1_000).toFixed(1)}s budget=${(budgetMs / 1_000).toFixed(1)}s`
 }
 
 export async function runHelperAsync(
   args: readonly string[],
   options: HelperCallOptions = {},
-): Promise<AsyncCommandResult> {
-  const timeoutMs = options.timeoutMs ?? 180_000
+): Promise<AsyncCommandResult & { stepLabel: string; timeoutMs: number; inFlightOnTimeout?: string }> {
+  const rawTimeoutMs = options.timeoutMs ?? helperStepBoundMs(args)
+  const timeoutMs = options.maxTimeoutMs !== undefined ? Math.min(rawTimeoutMs, options.maxTimeoutMs) : rawTimeoutMs
+  const stepLabel = formatHelperStepLabel(args)
   const extraEnv = options.extraEnv ?? {}
-  options.log?.(`$ helpers/verify ${args.join(' ')}`)
-  const result = await runAsync(HELPER_BIN, [...args], {
+  if (options.budgetTracker !== undefined) {
+    options.log?.(formatPhaseBudgetLine(stepLabel, options.budgetTracker.startedAtMs, options.budgetTracker.budgetMs))
+  }
+  options.log?.(`$ helpers/verify ${args.join(' ')} (bound=${(timeoutMs / 1_000).toFixed(0)}s)`)
+  let inFlightOnTimeout: string | undefined
+  const result = await runAsync(options.helperBin ?? HELPER_BIN, [...args], {
     cwd: REPO_ROOT,
     env: verifyCliHelperEnv(extraEnv),
     timeoutMs,
     onSpawn: options.onSpawn,
+    onBeforeTimeoutKill: (pid) => {
+      const ps = runCommandResult('ps', ['-o', 'pid=,etime=,command=', '-g', String(pid)], {
+        env: ChildEnv.with(),
+        timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+      })
+      const detail = ps.stdout.trim()
+      inFlightOnTimeout = detail === '' ? `PGID ${pid} (no ps rows)` : detail
+      options.log?.(
+        `Step "${stepLabel}" timed out after ${timeoutMs}ms; in-flight children (PGID ${pid}):\n${inFlightOnTimeout}`,
+      )
+    },
   })
   if (options.logOutput === true && options.log !== undefined) {
     if (result.stdout.trim() !== '') {
@@ -192,13 +312,22 @@ export async function runHelperAsync(
   options.log?.(
     `helpers/verify ${args[0] ?? ''} exit=${String(result.code)} signal=${String(result.signal)}${result.timedOut ? ' timedOut=true' : ''}`,
   )
-  return result
+  return { ...result, stepLabel, timeoutMs, inFlightOnTimeout }
 }
 
 export async function runHelperChecked(args: readonly string[], options: HelperCallOptions = {}): Promise<string> {
   const result = await runHelperAsync(args, options)
   const combined = [result.stdout, result.stderr].filter((part) => part.length > 0).join('\n')
-  if (result.timedOut || result.code !== 0) {
+  if (result.timedOut) {
+    const childNote =
+      result.inFlightOnTimeout !== undefined
+        ? `; in-flight: ${result.inFlightOnTimeout.replace(/\s+/g, ' ').slice(0, 300)}`
+        : ''
+    throw new Error(
+      `Helper step "${result.stepLabel}" timed out after ${result.timeoutMs}ms (helpers/verify ${args.join(' ')})${childNote}${combined === '' ? '' : `: ${combined.slice(-400)}`}`,
+    )
+  }
+  if (result.code !== 0) {
     throw new Error(`helpers/verify ${args.join(' ')} failed (code=${String(result.code)}): ${combined.slice(-600)}`)
   }
   return result.stdout
@@ -339,6 +468,8 @@ export async function runRecipeWithContext(options: {
   onBrowserClosed?: (browser: Browser) => void
   onRecipeCompleted?: () => void
   teardownTimeoutMs?: number
+  budgetTracker?: HelperBudgetTracker
+  maxHelperTimeoutMs?: number
 }): Promise<{ attemptDir: string; doctorAfterPassed: boolean; retried: boolean; retryNote: string }> {
   const { runId, recipeId, fn, sharedBrowser } = options
   const paths = runPaths(runId)
@@ -350,7 +481,12 @@ export async function runRecipeWithContext(options: {
   const recipeText = existsSync(recipeFile) ? readFileSync(recipeFile, 'utf8') : ''
   const queries = [...recipeText.matchAll(/query --sql "([^"]+)"/g)].map((match) => match[1] ?? '')
 
-  const helperOpts: HelperCallOptions = { onSpawn: options.onSpawn, log: options.log }
+  const helperOpts: HelperCallOptions = {
+    onSpawn: options.onSpawn,
+    log: options.log,
+    budgetTracker: options.budgetTracker,
+    maxTimeoutMs: options.maxHelperTimeoutMs,
+  }
   const doctorBefore =
     options.skipDoctorBefore === true
       ? ''

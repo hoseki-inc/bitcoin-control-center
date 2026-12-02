@@ -100,6 +100,9 @@ export interface RunLedgerEntry {
   result: 'Verified' | 'Failed'
   reason: string
   durationMs: number
+  budgetMs?: number
+  headroomMs?: number
+  headroomPct?: number
   doctorPassed: boolean
   evidenceExists: boolean
   cleanupClean: boolean

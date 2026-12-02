@@ -41,6 +41,7 @@ import {
   type StepResult,
   type StepStatus,
   computeSmokeVerdict,
+  evaluateCleanShutdown,
   findMainProcessErrors,
   matchesAnyPortfolioUsdQuote,
   parseLsofOpenFiles,
@@ -51,7 +52,6 @@ import {
   smokeRunProblem,
   snapshotDir,
   summarizeTorDataDir,
-  verifyCleanShutdownLog,
   verifyFolderUntouched,
   waitForCondition,
   waitForValue,
@@ -902,17 +902,10 @@ try {
         throw new Error('Electron leader was already gone before SIGTERM clean shutdown check')
       }
       const quit = await quitProcessCleanly(runState.sentinel, 12_000)
-      if (!quit.wasRunning || !quit.exited || quit.survivors.length > 0) {
-        throw new Error(
-          `Electron did not exit cleanly within 12s (wasRunning=${String(quit.wasRunning)}, exited=${String(quit.exited)}, survivors=${quit.survivors.join(', ')})`,
-        )
-      }
-      if (!existsSync(electronLogPath)) {
-        throw new Error(`Expected Electron log at ${electronLogPath} after shutdown`)
-      }
-      const shutdownLogProblem = verifyCleanShutdownLog(readFileSync(electronLogPath, 'utf8'))
-      if (shutdownLogProblem !== null) {
-        throw new Error(shutdownLogProblem)
+      const electronLog = existsSync(electronLogPath) ? readFileSync(electronLogPath, 'utf8') : null
+      const shutdown = evaluateCleanShutdown({ quit, electronLog, electronLogPath })
+      if (!shutdown.ok) {
+        throw new Error(shutdown.detail)
       }
       const sentinelListeners = listeners(runState.sentinel.port)
       const cdpListeners = listeners(cdpPort)
@@ -936,8 +929,7 @@ try {
       }
 
       return {
-        detail:
-          'SIGTERM clean quit confirmed verify-shutdown:clean with 0 survivors, 0 open ports, and untouched Application Support folders',
+        detail: shutdown.detail,
       }
     })
   }

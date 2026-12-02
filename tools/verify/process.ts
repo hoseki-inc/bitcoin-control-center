@@ -409,7 +409,13 @@ export async function runAsync(
     timeoutMs,
     detached = true,
     onSpawn,
-  }: BaseProcessOptions & { timeoutMs?: number; detached?: boolean; onSpawn?: (child: ChildProcess) => void },
+    onBeforeTimeoutKill,
+  }: BaseProcessOptions & {
+    timeoutMs?: number
+    detached?: boolean
+    onSpawn?: (child: ChildProcess) => void
+    onBeforeTimeoutKill?: (pid: number) => void
+  },
 ): Promise<AsyncCommandResult> {
   return new Promise((done) => {
     recordSpawn()
@@ -447,6 +453,13 @@ export async function runAsync(
         ? null
         : setTimeout(() => {
             timedOut = true
+            if (child.pid !== undefined) {
+              try {
+                onBeforeTimeoutKill?.(child.pid)
+              } catch {
+                void child.pid
+              }
+            }
             try {
               if (child.pid !== undefined) {
                 process.kill(-child.pid, 'SIGKILL')

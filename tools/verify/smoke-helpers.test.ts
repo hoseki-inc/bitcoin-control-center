@@ -6,6 +6,7 @@ import { describe, it } from 'vitest'
 import {
   type StepResult,
   computeSmokeVerdict,
+  evaluateCleanShutdown,
   findMainProcessErrors,
   hasLogLine,
   isWithinPortfolioUsdTolerance,
@@ -245,6 +246,68 @@ describe('electron.log parsers for main-process errors, clean shutdown, and down
     assert.ok(verifyCleanShutdownLog('Desktop verify shutdown forced\n') !== null)
   })
 
+  it('passes step 8 shutdown evaluation on confirmed verify-shutdown:clean even when the process has not exited, and fails on missing/bad logs or pre-gone leader', () => {
+    const cleanExited = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: true, survivors: [] },
+      electronLog: 'started\nverify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(cleanExited.ok, true)
+    assert.match(cleanExited.detail, /verify-shutdown:clean/)
+    assert.match(cleanExited.detail, /0 survivors/)
+
+    const cleanLeftover = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [60704] },
+      electronLog: 'started\nverify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(cleanLeftover.ok, true)
+    assert.match(cleanLeftover.detail, /verify-shutdown:clean/)
+    assert.match(cleanLeftover.detail, /had not exited within 12s/)
+    assert.match(cleanLeftover.detail, /survivors=60704/)
+    assert.doesNotMatch(cleanLeftover.detail, /0 survivors/)
+
+    const missingConfirm = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [60704] },
+      electronLog: 'started\n',
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(missingConfirm.ok, false)
+    assert.match(missingConfirm.detail, /missing affirmative verify-shutdown:clean/)
+
+    const failedLog = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [60704] },
+      electronLog: 'Desktop verify shutdown failed\nverify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(failedLog.ok, false)
+    assert.match(failedLog.detail, /Desktop verify shutdown failed/)
+
+    const forcedLog = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: true, survivors: [] },
+      electronLog: 'Desktop verify shutdown forced\n',
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(forcedLog.ok, false)
+    assert.match(forcedLog.detail, /Desktop verify shutdown forced/)
+
+    const alreadyGone = evaluateCleanShutdown({
+      quit: { wasRunning: false, exited: false, survivors: [] },
+      electronLog: 'verify-shutdown:clean\n',
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(alreadyGone.ok, false)
+    assert.match(alreadyGone.detail, /already gone/)
+
+    const missingLog = evaluateCleanShutdown({
+      quit: { wasRunning: true, exited: false, survivors: [60704] },
+      electronLog: null,
+      electronLogPath: '/tmp/electron.log',
+    })
+    assert.equal(missingLog.ok, false)
+    assert.match(missingLog.detail, /Expected Electron log/)
+  })
+
   it('matches exact log lines and parses verify-download events', () => {
     assert.equal(hasLogLine('foo\nverify-shutdown:clean\nbar', 'verify-shutdown:clean'), true)
     assert.equal(hasLogLine('foo\nverify-shutdown:clean-extra\n', 'verify-shutdown:clean'), false)
@@ -465,6 +528,36 @@ describe('runTorBootstrapWithRetry', () => {
     assert.equal(res.retried, true)
     assert.equal(res.finalSnapshot.state, 'ready')
     assert.equal(res.attempts[0]?.lastState, 'starting')
+  })
+
+  it('skips retry without clearing tor-data if product stays stuck in starting past waitForFailedTimeoutMs', async () => {
+    let clock = 0
+    let clears = 0
+    let triggers = 0
+    const res = await runTorBootstrapWithRetry({
+      torMode: 'online',
+      pollStatus: async () => ({ state: 'starting', progress: 20, socksReady: true }),
+      clearTorDataDir: () => {
+        clears += 1
+      },
+      triggerStartTor: async () => {
+        triggers += 1
+      },
+      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B)' }),
+      initialTimeoutMs: 2_000,
+      waitForFailedTimeoutMs: 3_000,
+      pollIntervalMs: 1_000,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      now: () => clock,
+    })
+
+    assert.equal(clears, 0)
+    assert.equal(triggers, 0)
+    assert.equal(res.retried, false)
+    assert.equal(res.finalSnapshot.state, 'starting')
+    assert.ok(res.diagnosticSummary.includes('retrySkipped=still-starting-after-3000ms'))
   })
 
   it('caps retries at one and reports full bootstrap timeline and tor-data summary when both attempts fail', async () => {

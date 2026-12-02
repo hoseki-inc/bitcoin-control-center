@@ -380,7 +380,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
 
   let shot = 0
   const traceLines: string[] = ['# Trace: add-ledger (Playwright with Chrome)']
-  const journeyBudget: JourneyBudget = ctx.journeyBudget ?? { startedAtMs: Date.now(), timeoutMs: 420_000 }
+  const journeyBudget: JourneyBudget = ctx.journeyBudget ?? { startedAtMs: Date.now(), timeoutMs: 240_000 }
   const logPhase = (phase: string): void => {
     const line = formatJourneyPhaseBudget(phase, journeyBudget)
     log(line)

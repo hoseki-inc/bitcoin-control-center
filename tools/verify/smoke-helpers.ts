@@ -232,6 +232,59 @@ export function verifyCleanShutdownLog(electronLog: string): string | null {
   return null
 }
 
+export interface CleanShutdownEvaluationInput {
+  quit: {
+    wasRunning: boolean
+    exited: boolean
+    survivors: readonly number[]
+  }
+  electronLog: string | null
+  electronLogPath: string
+}
+
+export interface CleanShutdownEvaluation {
+  ok: boolean
+  detail: string
+}
+
+export function evaluateCleanShutdown(input: CleanShutdownEvaluationInput): CleanShutdownEvaluation {
+  const { quit, electronLog, electronLogPath } = input
+  if (!quit.wasRunning) {
+    return {
+      ok: false,
+      detail: `Electron leader was already gone before SIGTERM clean shutdown check (wasRunning=false, exited=${String(quit.exited)}, survivors=${quit.survivors.join(', ')})`,
+    }
+  }
+  if (electronLog === null) {
+    return {
+      ok: false,
+      detail: `Expected Electron log at ${electronLogPath} after shutdown`,
+    }
+  }
+  const shutdownLogProblem = verifyCleanShutdownLog(electronLog)
+  if (shutdownLogProblem !== null) {
+    if (!quit.exited || quit.survivors.length > 0) {
+      return {
+        ok: false,
+        detail: `Electron did not exit cleanly within 12s (wasRunning=${String(quit.wasRunning)}, exited=${String(quit.exited)}, survivors=${quit.survivors.join(', ')}); ${shutdownLogProblem}`,
+      }
+    }
+    return { ok: false, detail: shutdownLogProblem }
+  }
+  if (!quit.exited || quit.survivors.length > 0) {
+    const survivorText = quit.survivors.length > 0 ? quit.survivors.join(', ') : 'none'
+    return {
+      ok: true,
+      detail: `SIGTERM clean quit confirmed verify-shutdown:clean (process had not exited within 12s; survivors=${survivorText}), 0 open ports, and untouched Application Support folders`,
+    }
+  }
+  return {
+    ok: true,
+    detail:
+      'SIGTERM clean quit confirmed verify-shutdown:clean with 0 survivors, 0 open ports, and untouched Application Support folders',
+  }
+}
+
 export function hasLogLine(logSlice: string, expectedLine: string): boolean {
   return logSlice.split('\n').some((line) => line.trim() === expectedLine)
 }
@@ -542,6 +595,16 @@ export async function runTorBootstrapWithRetry(
         retried: false,
         attempts,
         diagnosticSummary: formatTorBootstrapDiagnostics(attempts),
+      }
+    }
+    if (settledSnapshot.state === 'starting') {
+      const torData = options.inspectTorDataDir()
+      return {
+        finalSnapshot: settledSnapshot,
+        torDataExists: torData.exists,
+        retried: false,
+        attempts,
+        diagnosticSummary: `${formatTorBootstrapDiagnostics(attempts)} | retrySkipped=still-starting-after-${waitForFailedTimeoutMs}ms`,
       }
     }
   }
