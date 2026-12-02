@@ -36,11 +36,16 @@ const keyArbitrary = (network: NetworkName): fc.Arbitrary<Key> =>
     })
 
 const networkArbitrary = fc.constantFrom<NetworkName>('mainnet', 'testnet')
-// Wallets export either one receive path or both receive and change paths.
-const rangeArbitrary = fc.constantFrom('/<0;1>/*', '/0/*')
+const rangeArbitrary = fc.constantFrom('/<0;1>/*', '/**', '/0/*', '/1/*')
 
 function changes(range: string): (0 | 1)[] {
-  return range === '/0/*' ? [0] : [0, 1]
+  if (range === '/0/*') {
+    return [0]
+  }
+  if (range === '/1/*') {
+    return [1]
+  }
+  return [0, 1]
 }
 
 function withChecksum(descriptor: string, add: boolean): string {
@@ -204,5 +209,62 @@ describe('private keys in descriptors', () => {
       ),
     )
     // Key derivation is slow, and other suites run alongside.
+  }, 60_000)
+})
+
+const invalidPathArbitrary = fc.oneof(
+  fc.integer({ min: 2, max: 99 }).map((n) => `/${n}/*`),
+  fc.tuple(fc.integer({ min: 0, max: 9 }), fc.integer({ min: 0, max: 9 })).map(([a, b]) => `/${a}/${b}/*`),
+  fc.constantFrom("/0'/*", '/0h/*', '/0H/*', '/0/*h', '/<0;1>/*h', '/0/1', '/*', '/', '/<1;0>/*', '/<0;1;2>/*', ''),
+)
+
+const mixedKindRangesArbitrary = fc.constantFrom<readonly [string, string]>(
+  ['/0/*', '/1/*'],
+  ['/0/*', '/<0;1>/*'],
+  ['/0/*', '/**'],
+  ['/1/*', '/<0;1>/*'],
+  ['/1/*', '/**'],
+)
+
+describe('invalid and mixed descriptor key paths', () => {
+  it('rejects generated invalid key paths in singlesig descriptors', () => {
+    fc.assert(
+      fc.property(singlesigArbitrary, invalidPathArbitrary, ({ key, script, checksummed }, invalidPath) => {
+        const descriptor = withChecksum(singlesigDescriptor(script, `${key.publicKey}${invalidPath}`), checksummed)
+        expect(SingleSigAccount.fromDescriptor(descriptor).isErr()).toBe(true)
+      }),
+    )
+  }, 60_000)
+
+  it('rejects a generated invalid key path on any cosigner in multisig descriptors', () => {
+    fc.assert(
+      fc.property(
+        multisigArbitrary,
+        invalidPathArbitrary,
+        fc.nat(),
+        ({ keys, script, sorted, threshold, range, checksummed }, invalidPath, position) => {
+          const at = position % keys.length
+          const keyExpressions = keys.map((key, index) => `${key.publicKey}${index === at ? invalidPath : range}`)
+          const descriptor = withChecksum(multisigDescriptor(script, sorted, threshold, keyExpressions), checksummed)
+          expect(MultiSigAccount.fromDescriptor(descriptor).isErr()).toBe(true)
+        },
+      ),
+    )
+  }, 60_000)
+
+  it('rejects multisig descriptors mixing key path kinds across cosigners', () => {
+    fc.assert(
+      fc.property(
+        multisigArbitrary.filter(({ keys }) => keys.length >= 2),
+        mixedKindRangesArbitrary,
+        fc.nat(),
+        ({ keys, script, sorted, threshold, checksummed }, [firstRange, otherRange], position) => {
+          const at = position % keys.length
+          const keyExpressions = keys.map((key, index) => `${key.publicKey}${index === at ? firstRange : otherRange}`)
+          const descriptor = withChecksum(multisigDescriptor(script, sorted, threshold, keyExpressions), checksummed)
+          expect(MultiSigAccount.fromDescriptor(descriptor).isErr()).toBe(true)
+        },
+      ),
+    )
   }, 60_000)
 })
