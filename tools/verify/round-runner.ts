@@ -1958,7 +1958,11 @@ export async function launchManagedChromium(): Promise<ManagedBrowser> {
     handleSIGINT: false,
     handleSIGTERM: false,
     handleSIGHUP: false,
-    args: ['--disable-background-networking', '--no-first-run', '--host-resolver-rules=MAP *.trezor.io ~NOTFOUND'],
+    args: [
+      '--disable-background-networking',
+      '--no-first-run',
+      '--host-resolver-rules=MAP trezor.io ~NOTFOUND, MAP *.trezor.io ~NOTFOUND',
+    ],
   }
   if (executablePath !== undefined) {
     launchOptions.executablePath = executablePath
@@ -2415,6 +2419,8 @@ async function executePlannedRun(
           }
           if (recipe === 'hardware-test-page-trezor') {
             await runHardwareTestPageTrezorRecipe(exCtx)
+          } else {
+            throw new Error(`Unhandled Trezor mapped recipe: ${recipe}`)
           }
           await runHelperChecked(['doctor', '--run', runId], helperOpts())
           doctorPassed = true
@@ -3122,7 +3128,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   if (hasInjection) {
     partialReasons.push('diagnostic --inject-* active')
   }
-  const trezorConcurrency = options.trezorConcurrency ?? options.ledgerConcurrency
+  const trezorConcurrency = options.trezorConcurrency ?? 3
   if (
     options.webConcurrency > 6 ||
     options.ledgerConcurrency > 3 ||
@@ -3377,6 +3383,24 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   process.on('SIGINT', onSignal)
   process.on('SIGTERM', onSignal)
 
+  let decoyServer: TcpServer | null = null
+  let decoyBound = false
+  let decoyConnections: number | undefined
+  let decoyNote: string | undefined
+
+  const closeDecoy = async (): Promise<void> => {
+    if (decoyServer === null) {
+      return
+    }
+    const server = decoyServer
+    decoyServer = null
+    await new Promise<void>((done) => {
+      server.close(() => {
+        done()
+      })
+    })
+  }
+
   try {
     if (existsSync(options.outDir) && readdirSync(options.outDir).length > 0) {
       throw new RoundUsageError(`Output directory ${options.outDir} is not empty; pass a fresh --out directory`)
@@ -3387,6 +3411,28 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       }
     }
     mkdirSync(options.outDir, { recursive: true })
+
+    try {
+      const candidate = createTcpServer((socket) => {
+        decoyConnections = (decoyConnections ?? 0) + 1
+        socket.destroy()
+      })
+      await new Promise<void>((resolveBind, rejectBind) => {
+        candidate.once('error', rejectBind)
+        candidate.listen(21_335, '127.0.0.1', () => {
+          candidate.off('error', rejectBind)
+          resolveBind()
+        })
+      })
+      decoyServer = candidate
+      decoyBound = true
+      decoyConnections = 0
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? String(err.code) : 'unknown'
+      decoyBound = false
+      decoyConnections = undefined
+      decoyNote = `port 21335 unavailable (${code}): quit Trezor Suite Desktop and rerun`
+    }
 
     if (process.platform === 'darwin') {
       try {
@@ -3520,8 +3566,6 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     }
 
     const stallProbe = createStallProbe()
-    let decoyConnections: number | undefined
-    let decoyNote: string | undefined
     const roundSpawnsBefore = processSpawnCount()
     if (!isAborted()) {
       const s4Start = utcNow()
@@ -3534,26 +3578,6 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       const smokeItems = electronItems.filter((item) => item.recipe === 'packaged-smoke')
       const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
       let smokePhaseTiming: PhaseTiming | undefined
-
-      let decoyServer: TcpServer | null = null
-      decoyConnections = 0
-      try {
-        const candidate = createTcpServer((socket) => {
-          decoyConnections = (decoyConnections ?? 0) + 1
-          socket.destroy()
-        })
-        await new Promise<void>((resolveBind, rejectBind) => {
-          candidate.once('error', rejectBind)
-          candidate.listen(21_335, '127.0.0.1', () => {
-            candidate.off('error', rejectBind)
-            resolveBind()
-          })
-        })
-        decoyServer = candidate
-      } catch (err) {
-        const code = err instanceof Error && 'code' in err ? String(err.code) : 'unknown'
-        decoyNote = `port 21335 unavailable on host (${code})`
-      }
 
       stallProbe.start()
       try {
@@ -3645,13 +3669,6 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         }
       } finally {
         stallProbe.stop()
-        if (decoyServer !== null) {
-          await new Promise<void>((done) => {
-            decoyServer.close(() => {
-              done()
-            })
-          })
-        }
       }
     }
 
@@ -3720,6 +3737,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         electron: options.electronConcurrency,
       },
     }
+    leftovers.decoyPort21335Bound = decoyBound
     if (decoyConnections !== undefined) {
       leftovers.decoyPort21335Connections = decoyConnections
     }
@@ -3903,6 +3921,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     writeFileSync(join(options.outDir, 'round-summary.json'), `${JSON.stringify(crashSummary, null, 2)}\n`)
     throw error
   } finally {
+    await closeDecoy().catch(() => {})
     setActiveHelperBundle(undefined)
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)

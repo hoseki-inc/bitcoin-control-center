@@ -515,15 +515,74 @@ class EmulatorRuntime:
                 "signature_hex": res.signature.hex(),
             }
 
+    def _is_bolt_quit_dialog(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
+        if before.get("layout_type") != "Bolt" or after.get("layout_type") != "Bolt":
+            return False
+        if after.get("main_component") != "IconDialog":
+            return False
+        comps = set(after.get("all_components") or [])
+        blocked = {"Lockscreen", "PinKeyboard", "PassphraseKeyboard"}
+        if comps & blocked:
+            return False
+        required = {"IconDialog", "FixedHeightBar", "Split", "Button"}
+        allowed = required | {"BlendedImage", "Paragraphs"}
+        if not required.issubset(comps) or not comps.issubset(allowed):
+            return False
+        if after.get("page_count") != 1:
+            return False
+        return after.get("button_request_code") == before.get("button_request_code")
+
+    def _wait_layout_change(self, before_fp: tuple[Any, ...], timeout_s: float = 3.0) -> dict[str, Any]:
+        assert self.debug is not None
+        deadline = time.monotonic() + timeout_s
+        last = self._layout_dict(self.debug.read_layout())
+        while time.monotonic() < deadline:
+            fp = (
+                last.get("layout_type"),
+                last.get("main_component"),
+                last.get("title"),
+                last.get("subtitle"),
+                last.get("text_content"),
+                tuple(last.get("all_components") or []),
+                last.get("page_count"),
+            )
+            if fp != before_fp and last.get("main_component") not in ("", "no main component"):
+                return last
+            time.sleep(0.05)
+            last = self._layout_dict(self.debug.read_layout())
+        return last
+
     def cancel(self) -> dict[str, Any]:
         assert self.debug is not None
         with self.debug_lock:
+            before = self._layout_dict(self.debug.read_layout())
+            if before.get("main_component") == "Homescreen":
+                return {"ok": True, "screen": before}
+            before_fp = (
+                before.get("layout_type"),
+                before.get("main_component"),
+                before.get("title"),
+                before.get("subtitle"),
+                before.get("text_content"),
+                tuple(before.get("all_components") or []),
+                before.get("page_count"),
+            )
             self.debug.press_no(wait=False)
-            layout = self.debug.read_layout()
-            if MODEL_HINT == "T2T1" and layout.main_component() == "IconDialog":
+            after = self._wait_layout_change(before_fp, timeout_s=3.0)
+            if MODEL_HINT == "T2T1" and self._is_bolt_quit_dialog(before, after):
+                quit_fp = (
+                    after.get("layout_type"),
+                    after.get("main_component"),
+                    after.get("title"),
+                    after.get("subtitle"),
+                    after.get("text_content"),
+                    tuple(after.get("all_components") or []),
+                    after.get("page_count"),
+                )
                 self.debug.press_yes(wait=False)
-                layout = self.debug.read_layout()
-            return {"ok": True, "screen": self._layout_dict(layout)}
+                after = self._wait_layout_change(quit_fp, timeout_s=3.0)
+            cleared = after.get("main_component") == "Homescreen"
+            return {"ok": cleared, "screen": after}
 
     def shutdown(self) -> None:
         if self.proc is not None and self.proc.poll() is None:

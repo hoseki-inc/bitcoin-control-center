@@ -583,7 +583,6 @@ export function bridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'ledger-bridge.json')
 }
 
-/** Where the Trezor bridge writes its ports and token, readable only by this user. */
 export function trezorBridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-bridge.json')
 }
@@ -646,7 +645,7 @@ export function liveStartProblem(paths: RunPaths): string | null {
  */
 export interface RunTracking {
   recordProcess: (recorded: RecordedProcess) => void
-  forgetLedgerBridges: (gone: readonly RecordedProcess[]) => void
+  forgetEmulatorBridges: (gone: readonly RecordedProcess[]) => void
   /** Refuses an ID that is not 64 lowercase hex characters, a record without its daemon, and a corrupt file. */
   recordContainer: (recorded: PinnedContainer) => void
   /** Drops these IDs from containers.json. Does nothing when it is missing; refuses a corrupt one. */
@@ -686,7 +685,7 @@ function trackingFor(paths: RunPaths): TrackingHandle {
     recordProcess: (recorded) => {
       write(paths.processesFile, [...readProcesses(paths), recorded])
     },
-    forgetLedgerBridges: (gone) => {
+    forgetEmulatorBridges: (gone) => {
       const goneKeys = new Set(
         gone
           .filter((entry) => entry.name === 'ledger-bridge' || entry.name === 'trezor-bridge')
@@ -799,9 +798,9 @@ export async function recordProcess(paths: RunPaths, recorded: RecordedProcess):
   })
 }
 
-export async function forgetLedgerBridges(paths: RunPaths, gone: readonly RecordedProcess[]): Promise<void> {
+export async function forgetEmulatorBridges(paths: RunPaths, gone: readonly RecordedProcess[]): Promise<void> {
   await withRunLock(paths, (tracking) => {
-    tracking.forgetLedgerBridges(gone)
+    tracking.forgetEmulatorBridges(gone)
   })
 }
 
@@ -2612,7 +2611,7 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
   })
   errors.push(...removal.errors)
   if (processesFile.status === 'ok' && confirmedGoneBridges.length > 0) {
-    tracking.forgetLedgerBridges(confirmedGoneBridges)
+    tracking.forgetEmulatorBridges(confirmedGoneBridges)
   }
 
   let keptLogsDir: string | null = null

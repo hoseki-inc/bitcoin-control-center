@@ -41,7 +41,7 @@ import {
   cleanupRunResources,
   createTrackedContainer,
   forgetContainer,
-  forgetLedgerBridges,
+  forgetEmulatorBridges,
   groupState,
   inspectContainer,
   invalidMessage,
@@ -2129,12 +2129,12 @@ describe('process identity, stopProcess and journal pruning', () => {
     })
   }, 15_000)
 
-  it('forgetLedgerBridges prunes exact (pid, startedAt) ledger-bridge rows only and refuses corrupt files', async () => {
+  it('forgetEmulatorBridges prunes exact (pid, startedAt) ledger-bridge rows only and refuses corrupt files', async () => {
     await withRun('verify-forget-bridges-', 'forget-bridges-run', async (paths) => {
       await recordProcess(paths, { name: 'sentinel', pid: 100, startedAt: 't1' })
       await recordProcess(paths, { name: 'ledger-bridge', pid: 200, startedAt: 't-old' })
       await recordProcess(paths, { name: 'ledger-bridge', pid: 200, startedAt: 't-new' })
-      await forgetLedgerBridges(paths, [
+      await forgetEmulatorBridges(paths, [
         { name: 'sentinel', pid: 100, startedAt: 't1' },
         { name: 'ledger-bridge', pid: 200, startedAt: 't-old' },
       ])
@@ -2144,7 +2144,7 @@ describe('process identity, stopProcess and journal pruning', () => {
       ])
       writeFileSync(paths.processesFile, '{bad')
       await assert.rejects(
-        forgetLedgerBridges(paths, [{ name: 'ledger-bridge', pid: 200, startedAt: 't-new' }]),
+        forgetEmulatorBridges(paths, [{ name: 'ledger-bridge', pid: 200, startedAt: 't-new' }]),
         /processes\.json does not parse/,
       )
     })

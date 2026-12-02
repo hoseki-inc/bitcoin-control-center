@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { CORE_CALL, CORE_CALL_CANCEL, ERRORS, POPUP, getSerializedPath, validatePath } from '@trezor/connect-common'
 import { getScriptType } from '@trezor/connect-common/lib/utils/pathUtils.js'
@@ -54,6 +55,109 @@ export interface TrezorSuite {
   inFlightMethod: () => string | null
   callLog: () => readonly SuiteCallLogEntry[]
 }
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+const BASE58_MAP = new Map<string, number>(Array.from(BASE58_ALPHABET, (ch, idx) => [ch, idx]))
+const XPUB_VERSION_PLAIN = Buffer.from([0x04, 0x88, 0xb2, 0x1e])
+const XPUB_VERSION_YPUB = Buffer.from([0x04, 0x9d, 0x7c, 0xb2])
+const XPUB_VERSION_ZPUB = Buffer.from([0x04, 0xb2, 0x47, 0x46])
+
+function decodeBase58Check(encoded: string): Buffer | null {
+  if (encoded.length === 0) {
+    return null
+  }
+  let value = 0n
+  for (const ch of encoded) {
+    const digit = BASE58_MAP.get(ch)
+    if (digit === undefined) {
+      return null
+    }
+    value = value * 58n + BigInt(digit)
+  }
+  const bytes: number[] = []
+  while (value > 0n) {
+    bytes.push(Number(value & 0xffn))
+    value >>= 8n
+  }
+  bytes.reverse()
+  let leadingZeros = 0
+  for (const ch of encoded) {
+    if (ch === '1') {
+      leadingZeros += 1
+    } else {
+      break
+    }
+  }
+  const raw = Buffer.concat([Buffer.alloc(leadingZeros), Buffer.from(bytes)])
+  if (raw.length !== 82) {
+    return null
+  }
+  const payload = raw.subarray(0, 78)
+  const checksum = raw.subarray(78)
+  const expected = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest().subarray(0, 4)
+  return checksum.equals(expected) ? payload : null
+}
+
+function encodeBase58Check(payload: Buffer): string {
+  const checksum = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest().subarray(0, 4)
+  const raw = Buffer.concat([payload, checksum])
+  let value = 0n
+  for (const byte of raw) {
+    value = (value << 8n) | BigInt(byte)
+  }
+  const chars: string[] = []
+  while (value > 0n) {
+    chars.push(BASE58_ALPHABET[Number(value % 58n)] ?? '')
+    value /= 58n
+  }
+  for (const byte of raw) {
+    if (byte === 0) {
+      chars.push('1')
+    } else {
+      break
+    }
+  }
+  return chars.reverse().join('')
+}
+
+function reencodeXpub(encoded: string, version: Buffer): string {
+  const payload = decodeBase58Check(encoded)
+  if (payload === null) {
+    return encoded
+  }
+  return encodeBase58Check(Buffer.concat([version, payload.subarray(4)]))
+}
+
+interface FormattedConnectXpubs {
+  xpub: string
+  xpubSegwit?: string
+  displayablePublicKey: string
+}
+
+function formatConnectXpubs(firmwareXpub: string, scriptType: string, ignoreXpubMagic: boolean): FormattedConnectXpubs {
+  const plainXpub = reencodeXpub(firmwareXpub, XPUB_VERSION_PLAIN)
+  if (ignoreXpubMagic) {
+    return { xpub: plainXpub, displayablePublicKey: plainXpub }
+  }
+  if (scriptType === 'SPENDWITNESS') {
+    const segwit = reencodeXpub(firmwareXpub, XPUB_VERSION_ZPUB)
+    return { xpub: plainXpub, xpubSegwit: segwit, displayablePublicKey: segwit }
+  }
+  if (scriptType === 'SPENDP2SHWITNESS') {
+    const segwit = reencodeXpub(firmwareXpub, XPUB_VERSION_YPUB)
+    return { xpub: plainXpub, xpubSegwit: segwit, displayablePublicKey: segwit }
+  }
+  return { xpub: plainXpub, displayablePublicKey: plainXpub }
+}
+
+const CancelPayloadSchema = z
+  .object({
+    callId: z
+      .union([z.string(), z.number()])
+      .transform((v) => String(v))
+      .optional(),
+  })
+  .passthrough()
 
 const WireMessageSchema = z.object({
   id: z.union([z.string(), z.number()]).transform((v) => String(v)),
@@ -166,7 +270,7 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
     method: string
     socketId: string
     cancelled: boolean
-    onCancel?: () => void
+    reachedDevice: boolean
   } | null = null
 
   let pendingPickResolver: ((decision: TrezorPickDecision) => void) | null = null
@@ -189,13 +293,20 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       return
     }
     activeCall.cancelled = true
-    activeCall.onCancel?.()
+    const reachedDevice = activeCall.reachedDevice
     if (pendingPickResolver !== null) {
       const resolve = pendingPickResolver
       pendingPickResolver = null
       resolve({ cancel: true })
     }
-    await api.cancel().catch(() => undefined)
+    if (!reachedDevice) {
+      return
+    }
+    try {
+      await api.cancel()
+    } catch (error) {
+      log(`suite cancel device error: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   const waitForPick = async (): Promise<TrezorPickDecision> => {
@@ -215,6 +326,9 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
 
   const executeMethod = async (method: string, payload: RawCallPayload): Promise<MethodResult> => {
     if (method === 'getFeatures') {
+      if (activeCall !== null) {
+        activeCall.reachedDevice = true
+      }
       const features = await api.features()
       const device = deviceMetaFromFeatures(features)
       cachedDeviceMeta = device
@@ -238,6 +352,9 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       }
       const spec = ACCOUNT_TYPE_SPEC[accountType]
       const serializedPath = `m/${spec.purpose}'/0'/${index}'`
+      if (activeCall !== null) {
+        activeCall.reachedDevice = true
+      }
       options.onPromptCallStart?.('selectAccount')
       try {
         const key = await api.publicKey({
@@ -246,13 +363,14 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
           script_type: spec.scriptType,
           show_display: true,
         })
+        const formatted = formatConnectXpubs(key.xpub, spec.scriptType, false)
         const device = await ensureDeviceMeta()
         return {
           payload: [
             {
               symbol: 'btc',
               path: serializedPath,
-              xpub: key.xpub,
+              xpub: formatted.xpub,
               accountType,
             },
           ],
@@ -284,18 +402,24 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       if (items === null) {
         throw ERRORS.TypedError('Method_InvalidParameter', 'getPublicKey requires path or bundle')
       }
-      const results: Array<{
+      interface HdNodeOut {
         path: number[]
         serializedPath: string
         xpub: string
+        xpubSegwit?: string
+        displayablePublicKey: string
         chainCode: string
         childNum: number
         depth: number
         fingerprint: number
         publicKey: string
-        descriptor?: string | null
-      }> = []
+        descriptor?: string
+      }
+      const results: HdNodeOut[] = []
       const showsPrompt = items.some((item) => item.showOnTrezor === true)
+      if (activeCall !== null) {
+        activeCall.reachedDevice = true
+      }
       if (showsPrompt) {
         options.onPromptCallStart?.('getPublicKey')
       }
@@ -306,24 +430,34 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
           }
           const pathArray = validatePath(item.path)
           const serializedPath = getSerializedPath(pathArray)
+          const scriptType = toAgentScriptType(pathArray)
+          const ignoreMagic = item.ignoreXpubMagic === true
           const key = await api.publicKey({
             path: serializedPath,
             coin_name: toCoinName(item.coin ?? params.coin),
-            script_type: toAgentScriptType(pathArray),
+            script_type: scriptType,
             show_display: item.showOnTrezor === true,
-            ignore_xpub_magic: item.ignoreXpubMagic === true,
+            ignore_xpub_magic: ignoreMagic,
           })
-          results.push({
+          const formatted = formatConnectXpubs(key.xpub, scriptType, ignoreMagic)
+          const out: HdNodeOut = {
             path: pathArray,
             serializedPath,
-            xpub: key.xpub,
+            xpub: formatted.xpub,
+            displayablePublicKey: formatted.displayablePublicKey,
             chainCode: key.node.chain_code,
             childNum: key.node.child_num,
             depth: key.node.depth,
             fingerprint: key.node.fingerprint,
             publicKey: key.node.public_key,
-            descriptor: key.descriptor,
-          })
+          }
+          if (formatted.xpubSegwit !== undefined) {
+            out.xpubSegwit = formatted.xpubSegwit
+          }
+          if (key.descriptor !== undefined && key.descriptor !== null && key.descriptor.length > 0) {
+            out.descriptor = key.descriptor
+          }
+          results.push(out)
         }
       } finally {
         if (showsPrompt) {
@@ -346,6 +480,9 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       const pathArray = validatePath(params.path)
       const serializedPath = getSerializedPath(pathArray)
       const scriptType = toAgentScriptType(pathArray)
+      if (activeCall !== null) {
+        activeCall.reachedDevice = true
+      }
       options.onPromptCallStart?.('signMessage')
       try {
         const signed = await api.signMessage({
@@ -393,7 +530,11 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
         return { id: msg.id, success: true }
       }
       if (msg.type === CORE_CALL_CANCEL) {
-        await cancelActiveCall()
+        const cancelParsed = msg.payload === undefined ? null : parseUnknown(CancelPayloadSchema, msg.payload)
+        const targetCallId = cancelParsed?.isOk() === true ? cancelParsed.unwrap().callId : undefined
+        if (activeCall?.socketId === socketId && (targetCallId === undefined || activeCall.id === targetCallId)) {
+          await cancelActiveCall()
+        }
         return { id: msg.id, success: true }
       }
       if (msg.type !== CORE_CALL) {
@@ -436,9 +577,12 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       }
       logEntries.push(entry)
       log(`suite call ${method} (id=${msg.id})`)
-      activeCall = { id: msg.id, method, socketId, cancelled: false }
+      activeCall = { id: msg.id, method, socketId, cancelled: false, reachedDevice: false }
       try {
         const result = await executeMethod(method, callPayload)
+        if (activeCall.cancelled) {
+          throw ERRORS.TypedError('Method_Cancel', 'Call cancelled')
+        }
         entry.finishedAt = new Date().toISOString()
         entry.success = true
         return {

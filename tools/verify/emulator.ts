@@ -122,7 +122,7 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
   }
   const { gone, unresolved } = await stopRecordedGroups(bridges)
   if ((device === 'ledger' || device === 'trezor') && gone.length > 0) {
-    tracking.forgetLedgerBridges(gone)
+    tracking.forgetEmulatorBridges(gone)
   }
   if (unresolved.length > 0) {
     // Its page could still reach the device: keep its journal entry, control record, reservation and containers.

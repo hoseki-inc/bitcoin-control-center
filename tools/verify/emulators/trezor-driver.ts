@@ -395,6 +395,7 @@ export interface TrezorDriveOptions {
   stepTimeoutMs?: number
   pollMs?: number
   maxSteps?: number
+  shouldContinue?: () => boolean
 }
 
 const DEFAULT_WAIT_PROMPT_MS = 5_000
@@ -644,6 +645,15 @@ export async function driveTrezorPrompt(
 
   let steps = 0
   while (steps < maxSteps) {
+    if (options.shouldContinue?.() === false) {
+      return {
+        kind: 'stopped',
+        detail: 'auto-approve cancelled by manual takeover or bridge shutdown',
+        ended: screen,
+        trace,
+        screenshot: null,
+      }
+    }
     const role = approveRoleForScreen(screen)
     const button = approveButtonForScreen(screen)
     if (role === 'unknown' || role === 'idle' || button === null) {

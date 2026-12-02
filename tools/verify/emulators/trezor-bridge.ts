@@ -138,6 +138,9 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
   let latchedManual = options.mode === 'manual'
   const state = { closed: false }
   let promptCallsInFlight = 0
+  let promptCallSeq = 0
+  let watcherRunning = false
+  let autoStoppedForSeq = 0
   const currentMode = (): BridgeMode => (latchedManual ? 'manual' : 'auto')
 
   let driving: Promise<unknown> = Promise.resolve()
@@ -148,25 +151,49 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
   }
 
   const watchAutoApprove = async (): Promise<void> => {
-    while (!state.closed && promptCallsInFlight > 0) {
-      if (currentMode() === 'auto') {
-        await drive(async () => {
-          if (state.closed || promptCallsInFlight === 0 || currentMode() !== 'auto') {
-            return
-          }
-          const screen = await api.screen().catch(() => null)
-          if (screen === null || currentMode() !== 'auto') {
-            return
-          }
-          const classified = classifyTrezorScreen(screen)
-          if (classified.kind === 'review' || classified.kind === 'confirm') {
-            const outcome = await driveTrezorPrompt(api, 'approve', options.driveOptions)
-            const summary = outcome.kind === 'decided' ? 'ok' : outcome.kind === 'stepped' ? 'stepped' : outcome.detail
-            log(`auto-approved Trezor prompt: ${summary}`)
-          }
-        })
+    if (watcherRunning) {
+      return
+    }
+    watcherRunning = true
+    try {
+      while (!state.closed && promptCallsInFlight > 0) {
+        const callSeq = promptCallSeq
+        if (currentMode() === 'auto' && autoStoppedForSeq !== callSeq) {
+          await drive(async () => {
+            if (
+              state.closed ||
+              promptCallsInFlight === 0 ||
+              currentMode() !== 'auto' ||
+              autoStoppedForSeq === callSeq
+            ) {
+              return
+            }
+            const screen = await api.screen().catch(() => null)
+            if (screen === null || currentMode() !== 'auto' || autoStoppedForSeq === callSeq) {
+              return
+            }
+            const classified = classifyTrezorScreen(screen)
+            if (classified.kind === 'review' || classified.kind === 'confirm') {
+              const outcome = await driveTrezorPrompt(api, 'approve', {
+                ...options.driveOptions,
+                shouldContinue: () => !state.closed && currentMode() === 'auto' && autoStoppedForSeq !== callSeq,
+              })
+              if (outcome.kind === 'stopped') {
+                autoStoppedForSeq = callSeq
+              }
+              const summary =
+                outcome.kind === 'decided' ? 'ok' : outcome.kind === 'stepped' ? 'stepped' : outcome.detail
+              log(`auto-approved Trezor prompt: ${summary}`)
+            }
+          })
+        }
+        await wait(pollMs)
       }
-      await wait(pollMs)
+    } finally {
+      watcherRunning = false
+      if (!state.closed && promptCallsInFlight > 0 && currentMode() === 'auto' && autoStoppedForSeq !== promptCallSeq) {
+        void watchAutoApprove()
+      }
     }
   }
 
@@ -174,10 +201,9 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
     api,
     mode: currentMode,
     onPromptCallStart: () => {
+      promptCallSeq += 1
       promptCallsInFlight += 1
-      if (promptCallsInFlight === 1) {
-        void watchAutoApprove()
-      }
+      void watchAutoApprove()
     },
     onPromptCallEnd: () => {
       promptCallsInFlight = Math.max(0, promptCallsInFlight - 1)
@@ -204,14 +230,16 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       reply(res, 200, options.shim, 'text/javascript; charset=utf-8')
       return
     }
-    proxyToTarget(target, req, res, injectTrezorShim)
+    proxyToTarget(target, req, res, injectTrezorShim, { strictHtml: true })
   })
 
   const wss = new WebSocketServer({ noServer: true })
+  const activeSockets = new Set<string>()
   let socketSeq = 0
   wss.on('connection', (ws) => {
     socketSeq += 1
     const socketId = `trezor-ws-${socketSeq}`
+    activeSockets.add(socketId)
     ws.on('message', (data) => {
       const text = Buffer.isBuffer(data)
         ? data.toString('utf8')
@@ -225,6 +253,7 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       })
     })
     ws.on('close', () => {
+      activeSockets.delete(socketId)
       void suite.handleDisconnect(socketId)
     })
   })
@@ -306,9 +335,11 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
     mode: currentMode,
     close: async () => {
       state.closed = true
+      const disconnecting = [...activeSockets].map(async (socketId) => suite.handleDisconnect(socketId))
       for (const client of wss.clients) {
         client.terminate()
       }
+      await Promise.all(disconnecting)
       wss.close()
       await closeServers([driveServer, controlServer])
     },

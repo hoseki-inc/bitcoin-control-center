@@ -82,7 +82,7 @@ export async function runHardwareTestPageTrezorRecipe(ctx: TrezorExerciseContext
           args: [
             '--disable-background-networking',
             '--no-first-run',
-            '--host-resolver-rules=MAP *.trezor.io ~NOTFOUND',
+            '--host-resolver-rules=MAP trezor.io ~NOTFOUND, MAP *.trezor.io ~NOTFOUND',
           ],
         })
       : null
@@ -94,13 +94,13 @@ export async function runHardwareTestPageTrezorRecipe(ctx: TrezorExerciseContext
 
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
   const trezorIoRequests: string[] = []
+  context.on('request', (req) => {
+    if (isTrezorIoHost(req.url())) {
+      trezorIoRequests.push(req.url())
+    }
+  })
   try {
     const page = await context.newPage()
-    page.on('request', (req) => {
-      if (isTrezorIoHost(req.url())) {
-        trezorIoRequests.push(req.url())
-      }
-    })
 
     await page.goto(`${driveUrl}/test/hardware-wallets`, { waitUntil: 'networkidle', timeout: 30_000 })
 

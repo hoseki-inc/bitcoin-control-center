@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readArgs } from '../args'
 import {
+  BridgeRecordSchema,
   TREZOR_MODELS,
   TrezorAgentRecordSchema,
   checkId,
@@ -21,6 +22,8 @@ const { values } = readArgs({
   agent: { type: 'string' },
   target: { type: 'string' },
   mode: { type: 'string' },
+  'agent-token-file': { type: 'string' },
+  'record-file': { type: 'string' },
 })
 const model =
   TREZOR_MODELS.find((candidate) => candidate === values.model) ?? fail('--model safe5|safe3|modelt is required')
@@ -31,17 +34,31 @@ const loopback = (url: string | undefined): string =>
     ? url
     : fail(`expected an http://127.0.0.1:<port> URL, got ${String(url)}`)
 
-const agentRecordResult = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
-if (agentRecordResult.status !== 'ok') {
-  fail(`missing or invalid trezor-agent.json in ${paths.runDir}`)
-}
-const agentRecord = agentRecordResult.value
+const agentToken = ((): string => {
+  if (values['agent-token-file'] !== undefined) {
+    const raw = readFileSync(values['agent-token-file'], 'utf8').trim()
+    if (raw === '') {
+      fail(`empty agent token file ${values['agent-token-file']}`)
+    }
+    return raw
+  }
+  const agentRecordResult = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+  if (agentRecordResult.status !== 'ok') {
+    fail(`missing or invalid trezor-agent.json in ${paths.runDir}`)
+  }
+  return agentRecordResult.value.token
+})()
 
 const token = randomBytes(32).toString('hex')
+const myPid = processGroup(process.pid) ?? process.pid
+const canonicalFile = trezorBridgeRecordFile(paths)
+const recordFile = values['record-file'] ?? canonicalFile
+const temp = `${recordFile}.${process.pid}.tmp`
+
 const bridge = await startTrezorBridge({
   target: loopback(values.target),
   agentUrl: loopback(values.agent),
-  agentToken: agentRecord.token,
+  agentToken,
   model,
   mode,
   token,
@@ -51,23 +68,36 @@ const bridge = await startTrezorBridge({
   },
 })
 
-const file = trezorBridgeRecordFile(paths)
-const temp = `${file}.${process.pid}.tmp`
-writeFileSync(
-  temp,
-  `${JSON.stringify({ pid: processGroup(process.pid) ?? process.pid, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })}\n`,
-  { mode: 0o600 },
-)
-renameSync(temp, file)
-console.log(
-  `Trezor bridge for ${model} (${mode}): drive http://127.0.0.1:${bridge.drivePort}, control port ${bridge.controlPort}`,
-)
+const cleanupRecordIfOwned = (): void => {
+  if (recordFile !== canonicalFile) {
+    rmSync(recordFile, { force: true })
+  }
+  const canonical = readJsonFile(BridgeRecordSchema, canonicalFile)
+  if (canonical.status === 'ok' && canonical.value.pid === myPid) {
+    rmSync(canonicalFile, { force: true })
+  }
+}
 
+let shuttingDown = false
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
   process.once(signal, () => {
+    if (shuttingDown) {
+      return
+    }
+    shuttingDown = true
     void bridge.close().finally(() => {
-      rmSync(file, { force: true })
+      cleanupRecordIfOwned()
       process.exit(0)
     })
   })
 }
+
+writeFileSync(
+  temp,
+  `${JSON.stringify({ pid: myPid, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })}\n`,
+  { mode: 0o600 },
+)
+renameSync(temp, recordFile)
+console.log(
+  `Trezor bridge for ${model} (${mode}): drive http://127.0.0.1:${bridge.drivePort}, control port ${bridge.controlPort}`,
+)

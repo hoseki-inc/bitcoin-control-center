@@ -12,7 +12,7 @@ import { startTrezor } from './emulators/trezor-launch'
 import { describeBundle } from './evidence-record'
 import { withLock } from './lock'
 import { ChildEnv, runToLog, startGroup } from './process'
-import { type LiveLedger, launchDecision, webBuildEnv } from './rules'
+import { type LiveEmulator, launchDecision, webBuildEnv } from './rules'
 import {
   BridgeRecordSchema,
   type BundleProvenance,
@@ -162,8 +162,7 @@ recordHelperStats(paths.runId)
 const existing = requireJsonFile(readRunState(paths))
 const alive = existing && isOurProcess(existing.sentinel) && isOurProcess(existing.fakes) ? existing : null
 
-/** The live run's Ledger, with its bridge's mode as the bridge reports it now (a manual press turns auto off). */
-async function liveLedger(state: RunState): Promise<LiveLedger> {
+async function liveLedger(state: RunState): Promise<LiveEmulator> {
   const ledger = state.emulators?.find((entry) => entry.device === 'ledger')
   if (ledger === undefined) {
     return null
@@ -177,8 +176,7 @@ async function liveLedger(state: RunState): Promise<LiveLedger> {
   return 'mode' in now ? { ...live, mode: now.mode } : { ...live, mode: 'unknown', problem: now.problem }
 }
 
-/** The live run's Trezor, with its bridge's mode as the bridge reports it now. */
-async function liveTrezor(state: RunState): Promise<LiveLedger> {
+async function liveTrezor(state: RunState): Promise<LiveEmulator> {
   const trezor = state.emulators?.find((entry) => entry.device === 'trezor')
   if (trezor === undefined) {
     return null

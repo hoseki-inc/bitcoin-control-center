@@ -16,13 +16,23 @@ import {
 import type { TrezorAgentApi, TrezorLayout } from './trezor-driver'
 
 const IDLE_LAYOUT: TrezorLayout = {
-  layout_type: 'Homescreen',
+  layout_type: 'Delizia',
   main_component: 'Homescreen',
   title: '',
   subtitle: '',
   text_content: '',
   all_components: ['Homescreen'],
   page_count: 1,
+}
+
+const REVIEW_LAYOUT: TrezorLayout = {
+  layout_type: 'Delizia',
+  main_component: 'Frame',
+  title: 'Review',
+  subtitle: '',
+  text_content: '',
+  all_components: ['Frame', 'SwipeContent'],
+  page_count: 2,
 }
 
 const CONFIRM_LAYOUT: TrezorLayout = {
@@ -44,7 +54,7 @@ interface BridgeApiFixture {
 const WsReplySchema = z.object({ id: z.string(), success: z.boolean() })
 type WsReply = z.infer<typeof WsReplySchema>
 
-function makeBridgeApi(): BridgeApiFixture {
+function makeBridgeApi(overrides: Partial<TrezorAgentApi> = {}): BridgeApiFixture {
   let screen = IDLE_LAYOUT
   const pressed: string[] = []
   const api: TrezorAgentApi = {
@@ -59,7 +69,7 @@ function makeBridgeApi(): BridgeApiFixture {
       initialized: true,
       pin_protection: false,
       passphrase_protection: false,
-      model: 'T',
+      model: 'Safe 5',
       internal_model: 'T3T1',
       fw_vendor: 'SatoshiLabs',
       unlocked: true,
@@ -93,6 +103,7 @@ function makeBridgeApi(): BridgeApiFixture {
     cancel: async () => {
       screen = IDLE_LAYOUT
     },
+    ...overrides,
   }
   return {
     api,
@@ -104,15 +115,27 @@ function makeBridgeApi(): BridgeApiFixture {
 }
 
 describe('trezor-bridge', () => {
-  it('injects the shim at head-start, serves it, refuses missing-<head> HTML with 502, and enforces same-origin WS', async () => {
+  it('injects the shim at real head-start, ignores commented head, and refuses missing-<head> or undecodable HTML with 502', async () => {
+    const seenAcceptEncoding: string[] = []
     const sentinel = createServer((req, res) => {
+      seenAcceptEncoding.push(req.headers['accept-encoding'] ?? '')
       if (req.url === '/no-head') {
         res.writeHead(200, { 'content-type': 'text/html' })
         res.end('<body>broken</body>')
         return
       }
+      if (req.url === '/comment-head') {
+        res.writeHead(200, { 'content-type': 'text/html' })
+        res.end('<!-- <head> --><!doctype html><html><head><title>App</title></head><body>ok</body></html>')
+        return
+      }
+      if (req.url === '/zstd') {
+        res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'zstd' })
+        res.end('raw-zstd-bytes')
+        return
+      }
       res.writeHead(200, { 'content-type': 'text/html' })
-      res.end('<html><head><title>BCC</title></head><body>ok</body></html>')
+      res.end('<!doctype html><html><head><script src="/app.js"></script></head><body>ok</body></html>')
     })
     const sentinelPort = await listenLoopback(sentinel)
     const { api } = makeBridgeApi()
@@ -132,30 +155,63 @@ describe('trezor-bridge', () => {
       const pageRes = await fetch(`http://127.0.0.1:${bridge.drivePort}/`)
       assert.equal(pageRes.status, 200)
       const html = await pageRes.text()
-      assert.ok(html.includes(`<head><script src="${TREZOR_SHIM_FILE}"></script><title>BCC</title>`))
+      assert.ok(html.includes(`<head><script src="${TREZOR_SHIM_FILE}"></script><script src="/app.js">`))
+      assert.equal(seenAcceptEncoding[0], 'identity')
 
-      const shimRes = await fetch(`http://127.0.0.1:${bridge.drivePort}${TREZOR_SHIM_FILE}`)
-      assert.equal(shimRes.status, 200)
-      assert.ok((await shimRes.text()).includes('__bccVerifyTrezor'))
+      const commentRes = await fetch(`http://127.0.0.1:${bridge.drivePort}/comment-head`)
+      assert.equal(commentRes.status, 200)
+      const commentHtml = await commentRes.text()
+      assert.ok(commentHtml.includes(`<html><head><script src="${TREZOR_SHIM_FILE}"></script><title>App</title>`))
 
       const noHead = await fetch(`http://127.0.0.1:${bridge.drivePort}/no-head`)
       assert.equal(noHead.status, 502)
 
-      // Cross-origin WebSocket upgrade must be rejected with 403.
-      await assert.rejects(
-        new Promise<void>((resolve, reject) => {
-          const ws = new WebSocket(`ws://127.0.0.1:${bridge.drivePort}${TREZOR_WS_ROUTE}`, {
-            headers: { origin: 'https://evil.example' },
-          })
-          ws.once('open', () => {
-            ws.close()
-            resolve()
-          })
-          ws.once('error', reject)
-        }),
-      )
+      const zstdRes = await fetch(`http://127.0.0.1:${bridge.drivePort}/zstd`)
+      assert.equal(zstdRes.status, 502)
 
-      // Same-origin WebSocket works and logs the call in control /status.
+      const shimRes = await fetch(`http://127.0.0.1:${bridge.drivePort}${TREZOR_SHIM_FILE}`)
+      assert.equal(shimRes.status, 200)
+      assert.ok((await shimRes.text()).includes('__bccVerifyTrezor'))
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('rejects cross-origin WebSocket upgrades with 403 and accepts same-origin upgrades', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    const { api } = makeBridgeApi()
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      log: () => {},
+    })
+    try {
+      let rejectedStatus: number | undefined
+      await new Promise<void>((resolve) => {
+        const evilWs = new WebSocket(`ws://127.0.0.1:${bridge.drivePort}${TREZOR_WS_ROUTE}`, {
+          headers: { origin: 'http://evil.example' },
+        })
+        evilWs.once('unexpected-response', (_req, res) => {
+          rejectedStatus = res.statusCode
+          resolve()
+        })
+        evilWs.once('error', () => {
+          resolve()
+        })
+      })
+      assert.equal(rejectedStatus, 403)
+
       const ws = new WebSocket(`ws://127.0.0.1:${bridge.drivePort}${TREZOR_WS_ROUTE}`, {
         headers: { origin: `http://127.0.0.1:${bridge.drivePort}` },
       })
@@ -208,7 +264,7 @@ describe('trezor-bridge', () => {
     }
   })
 
-  it('switches auto mode to manual on first manual press and serves screenshot and pick over control API', async () => {
+  it('switches auto mode to manual on first manual press and serves screenshot and pick 409', async () => {
     const sentinel = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' })
       res.end('<html><head></head><body>ok</body></html>')
@@ -245,6 +301,148 @@ describe('trezor-bridge', () => {
       assert.equal((await control.status()).mode, 'manual')
 
       await assert.rejects(control.pick({ accountType: 'normal' }), /409/)
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('stops auto-approve after a stuck prompt without restarting on the same call', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    let pressCount = 0
+    let releaseCall: () => void = () => {}
+    const { api } = makeBridgeApi({
+      screen: async () => CONFIRM_LAYOUT,
+      press: async () => {
+        pressCount += 1
+        return CONFIRM_LAYOUT
+      },
+      signMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        return { address: 'bc1qstuck', signature: 'c2ln', signature_hex: '736967' }
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      pollMs: 25,
+      driveOptions: { stepTimeoutMs: 60, pollMs: 15, waitPromptMs: 100 },
+      log: () => {},
+    })
+    try {
+      const callP = bridge.suite.handleMessage(
+        JSON.stringify({
+          id: 'stuck-1',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'stuck' },
+        }),
+        's1',
+      )
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 260)
+      })
+      assert.equal(pressCount, 1)
+      releaseCall()
+      await callP
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('aborts an in-flight multi-step auto-approval when manual /reject takes over', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    let current = REVIEW_LAYOUT
+    const buttons: string[] = []
+    let releaseFirstPress: () => void = () => {}
+    let markFirstPress: () => void = () => {}
+    const firstPressHit = new Promise<void>((resolve) => {
+      markFirstPress = resolve
+    })
+    let releaseCall: () => void = () => {}
+    const { api } = makeBridgeApi({
+      screen: async () => current,
+      press: async (btn) => {
+        buttons.push(btn)
+        if (btn === 'next') {
+          markFirstPress()
+          await new Promise<void>((resolve) => {
+            releaseFirstPress = resolve
+          })
+          current = CONFIRM_LAYOUT
+          return current
+        }
+        if (btn === 'no') {
+          current = IDLE_LAYOUT
+          return current
+        }
+        current = IDLE_LAYOUT
+        return current
+      },
+      signMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        return { address: 'bc1q', signature: 'c2ln', signature_hex: '736967' }
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      pollMs: 20,
+      driveOptions: { stepTimeoutMs: 500, pollMs: 15, waitPromptMs: 200 },
+      log: () => {},
+    })
+    try {
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
+      const callP = bridge.suite.handleMessage(
+        JSON.stringify({
+          id: 'takeover-1',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'takeover' },
+        }),
+        's1',
+      )
+      await firstPressHit
+      const rejectP = control.reject()
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 40)
+      })
+      releaseFirstPress()
+      const rejectOutcome = await rejectP
+      assert.equal(rejectOutcome.kind, 'decided')
+      assert.equal(rejectOutcome.action, 'reject')
+      assert.deepEqual(buttons, ['next', 'no'])
+      assert.equal((await control.status()).mode, 'manual')
+      releaseCall()
+      await callP
     } finally {
       await bridge.close()
       await closeServers([sentinel])

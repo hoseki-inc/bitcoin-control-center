@@ -9,7 +9,7 @@ import { z } from 'zod'
 import {
   type Attempt,
   type EmulatorProbe,
-  type LiveLedger,
+  type LiveEmulator,
   LiveRun,
   MAP_FILE,
   type Outcome,
@@ -287,10 +287,10 @@ type AliveInput = Pick<Parameters<typeof launchDecision>[0], 'alive'>
 describe('launchDecision', () => {
   describe('with --emulator ledger', () => {
     const base = { folderExists: true, evidenceExists: true, fresh: false, desktop: false, pin: false }
-    const running = (ledger: LiveLedger): AliveInput => ({
+    const running = (ledger: LiveEmulator): AliveInput => ({
       alive: { fresh: false, desktop: false, pin: false, ledger },
     })
-    const flexPrimary: LiveLedger = { model: 'flex', seed: 'primary', mode: 'manual' }
+    const flexPrimary: LiveEmulator = { model: 'flex', seed: 'primary', mode: 'manual' }
     const ask = { model: 'flex', seed: 'primary', autoApprove: false }
 
     it('refuses a run with no Ledger, or another model or seed, naming what runs and what was asked', () => {
@@ -339,7 +339,7 @@ describe('launchDecision', () => {
     })
 
     it('refuses an explicit request when the bridge is missing or does not answer, but not a plain reopen', () => {
-      const dead: LiveLedger = {
+      const dead: LiveEmulator = {
         ...flexPrimary,
         mode: 'unknown',
         problem: 'control port 61118 is not held by the bridge',

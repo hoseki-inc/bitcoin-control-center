@@ -312,13 +312,11 @@ export function latestRecorded(attempts: Attempt[]): Array<Attempt & { outcome: 
 
 export type LaunchDecision = { action: 'start' } | { action: 'running' } | { action: 'refuse'; reason: string }
 
-/** A Ledger as launch asks for it, or as a live run has it (`mode` read from its bridge now, null without one). */
-export interface LaunchLedger {
+export interface LaunchEmulator {
   model: string
   seed: string
 }
-/** `unknown` means the bridge is recorded but doesn't answer or isn't the run's; `problem` says why. */
-export type LiveLedger = (LaunchLedger & { mode: 'manual' | 'auto' | 'unknown' | null; problem?: string }) | null
+export type LiveEmulator = (LaunchEmulator & { mode: 'manual' | 'auto' | 'unknown' | null; problem?: string }) | null
 
 /** What launch should do with a run ID, given what already exists for it. */
 export function launchDecision(run: {
@@ -329,10 +327,8 @@ export function launchDecision(run: {
     electron?: boolean
     setupPinInUi?: boolean
     releaseTag?: string
-    /** The run's Ledger, or null when it has none. */
-    ledger?: LiveLedger
-    /** The run's Trezor, or null when it has none. */
-    trezor?: LiveLedger
+    ledger?: LiveEmulator
+    trezor?: LiveEmulator
   } | null
   folderExists: boolean
   evidenceExists: boolean
@@ -342,10 +338,8 @@ export function launchDecision(run: {
   electron?: boolean
   setupPinInUi?: boolean
   releaseTag?: string
-  /** What `--emulator ledger` asked for; undefined without the flag. */
-  ledger?: LaunchLedger & { autoApprove: boolean }
-  /** What `--emulator trezor` asked for; undefined without the flag. */
-  trezor?: LaunchLedger & { autoApprove: boolean }
+  ledger?: LaunchEmulator & { autoApprove: boolean }
+  trezor?: LaunchEmulator & { autoApprove: boolean }
 }): LaunchDecision {
   if (run.alive !== null) {
     if (run.fresh && !run.alive.fresh) {
@@ -395,12 +389,11 @@ export function launchDecision(run: {
   return { action: 'start' }
 }
 
-/** Why a live run's emulator is not the one `--emulator <device>` asked for, or null when it is. */
 function emulatorMismatch(
   label: 'Ledger' | 'Trezor',
   device: 'ledger' | 'trezor',
-  wanted: LaunchLedger & { autoApprove: boolean },
-  live: LiveLedger,
+  wanted: LaunchEmulator & { autoApprove: boolean },
+  live: LiveEmulator,
 ): string | null {
   const asked = `the requested ${label} ${wanted.model} with seed ${wanted.seed}${wanted.autoApprove ? ' and --auto-approve' : ''}`
   const newRun = 'Launch a new run ID.'

@@ -9,18 +9,30 @@ import { REPO_ROOT, boundPort } from '../run'
 
 export type ScriptInjectPosition = 'head-end' | 'head-start'
 
+function findRealHeadOpen(html: string): { start: number; end: number } | null {
+  const tokenRe = /<!--[\s\S]*?-->|<head(?:\s[^>]*)?>/gi
+  for (let match = tokenRe.exec(html); match !== null; match = tokenRe.exec(html)) {
+    if (!match[0].startsWith('<!--')) {
+      return { start: match.index, end: match.index + match[0].length }
+    }
+  }
+  return null
+}
+
 export function injectScriptTag(html: string, scriptPath: string, position: ScriptInjectPosition = 'head-end'): string {
   const tag = `<script src="${scriptPath}"></script>`
-  if (html.includes(tag)) {
-    return html
-  }
   if (position === 'head-start') {
-    const headOpen = /<head(?:\s[^>]*)?>/i.exec(html)
+    const headOpen = findRealHeadOpen(html)
     if (headOpen === null) {
       throw new Error(`Refusing HTML without <head> for head-start script injection (${scriptPath})`)
     }
-    const insertAt = headOpen.index + headOpen[0].length
-    return `${html.slice(0, insertAt)}${tag}${html.slice(insertAt)}`
+    if (html.slice(headOpen.end).startsWith(tag)) {
+      return html
+    }
+    return `${html.slice(0, headOpen.end)}${tag}${html.slice(headOpen.end)}`
+  }
+  if (html.includes(tag)) {
+    return html
   }
   const at = /<\/head>/i.exec(html) ?? /<\/body>/i.exec(html)
   return at === null ? `${html}${tag}` : `${html.slice(0, at.index)}${tag}${html.slice(at.index)}`
@@ -51,14 +63,20 @@ function headerPairs(raw: readonly string[]): Array<[string, string]> {
   return pairs
 }
 
+export interface ProxyOptions {
+  strictHtml?: boolean
+}
+
 export function proxyToTarget(
   target: URL,
   req: IncomingMessage,
   res: ServerResponse,
   transformHtml: (html: string) => string,
+  options: ProxyOptions = {},
 ): void {
+  const upstreamHeaders = options.strictHtml === true ? { ...req.headers, 'accept-encoding': 'identity' } : req.headers
   const upstream = request(
-    { hostname: target.hostname, port: target.port, path: req.url, method: req.method, headers: req.headers },
+    { hostname: target.hostname, port: target.port, path: req.url, method: req.method, headers: upstreamHeaders },
     (answer) => {
       const status = answer.statusCode ?? 502
       const html = /^text\/html\b/i.test(answer.headers['content-type'] ?? '')
@@ -88,6 +106,14 @@ export function proxyToTarget(
           page = null
         }
         if (page === null) {
+          if (options.strictHtml === true) {
+            reply(
+              res,
+              502,
+              `Refusing HTML with undecodable content-encoding (${answer.headers['content-encoding'] ?? 'unknown'})`,
+            )
+            return
+          }
           res.writeHead(status, answer.statusMessage, answer.rawHeaders)
           res.end(raw)
           return

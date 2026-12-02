@@ -83,10 +83,24 @@ describe('bridge-core injectScriptTag', () => {
     assert.equal(injectScriptTag(injected, '/__bcc_verify/b.js', 'head-start'), injected)
   })
 
-  it('throws on head-start injection when no <head> tag is present (including <header>-only HTML)', () => {
+  it('throws on head-start injection when no <head> tag is present (including <header>-only or commented <head> HTML)', () => {
     assert.throws(
       () => injectScriptTag('<html><header>Top</header><body>Hi</body></html>', '/__bcc_verify/b.js', 'head-start'),
       /Refusing HTML without <head>/,
+    )
+    assert.throws(
+      () => injectScriptTag('<!-- <head> --><body>Hi</body>', '/__bcc_verify/b.js', 'head-start'),
+      /Refusing HTML without <head>/,
+    )
+  })
+
+  it('ignores <head> and shim tags inside HTML comments when injecting at head-start', () => {
+    const html =
+      '<!-- <head><script src="/__bcc_verify/b.js"></script> --><html><head><title>App</title></head><body>Hi</body></html>'
+    const injected = injectScriptTag(html, '/__bcc_verify/b.js', 'head-start')
+    assert.equal(
+      injected,
+      '<!-- <head><script src="/__bcc_verify/b.js"></script> --><html><head><script src="/__bcc_verify/b.js"></script><title>App</title></head><body>Hi</body></html>',
     )
   })
 })

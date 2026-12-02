@@ -673,11 +673,13 @@ describe('round-parity', () => {
     })
   })
 
-  it('routes hardware-test-page-trezor to the trezor lane and fails if the port 21335 decoy logs a connection', () => {
+  it('routes hardware-test-page-trezor to the trezor lane, excludes driver=agent rows from scripted dispatch, and enforces port 21335 decoy', () => {
     const mapped = loadMappedRecipeIds()
     assert.equal(mapped.includes('hardware-test-page-trezor'), true)
+    assert.equal(mapped.includes('trezor-bridge-agent-walks'), false)
     assert.equal(laneForRecipe('hardware-test-page-trezor'), 'trezor')
     withPassingInput(mapped, (input) => {
+      input.leftovers.decoyPort21335Bound = true
       input.leftovers.decoyPort21335Connections = 0
       assert.equal(evaluateRoundParity(input).ok, true)
 
@@ -686,6 +688,16 @@ describe('round-parity', () => {
       assert.equal(leaked.ok, false)
       assert.equal(
         leaked.failures.some((line) => line.includes('Port 21335 decoy received 1 connection')),
+        true,
+      )
+
+      input.leftovers.decoyPort21335Bound = false
+      input.leftovers.decoyPort21335Connections = undefined
+      input.leftovers.decoyPort21335Note = 'port 21335 unavailable (EADDRINUSE): quit Trezor Suite Desktop and rerun'
+      const unbound = evaluateRoundParity(input)
+      assert.equal(unbound.ok, false)
+      assert.equal(
+        unbound.failures.some((line) => line.includes('port 21335 decoy was not bound')),
         true,
       )
     })

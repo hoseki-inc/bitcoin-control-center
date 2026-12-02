@@ -151,11 +151,28 @@
               "kind": "failure",
               "does": "Prints an error when the Trezor cannot be read",
               "needs": "trezor-emulator"
+            },
+            {
+              "id": "trezor-manual-prompt",
+              "kind": "happy",
+              "does": "Manual-mode Trezor bridge prompt walk via pick, press, and reject on Safe 5 and Safe 3",
+              "needs": "trezor-emulator"
+            },
+            {
+              "id": "trezor-auto-approve-parity",
+              "kind": "edge",
+              "does": "Trezor auto-approve completes prompting calls and latches to manual on first manual press/reject, matching Ledger parity",
+              "needs": "trezor-emulator"
             }
           ],
           "recipes": [
             { "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] },
-            { "file": "hardware-test-page-trezor.md", "proves": ["trezor-details"], "driver": "scripted" }
+            { "file": "hardware-test-page-trezor.md", "proves": ["trezor-details"], "driver": "scripted" },
+            {
+              "file": "trezor-bridge-agent-walks.md",
+              "proves": ["trezor-manual-prompt", "trezor-auto-approve-parity"],
+              "driver": "agent"
+            }
           ]
         }
       ]

@@ -130,6 +130,7 @@ export interface LeftoversAuditResult {
   checkedPids: number
   stage4aClean?: boolean
   stage4aDetail?: string
+  decoyPort21335Bound?: boolean
   decoyPort21335Connections?: number
   decoyPort21335Note?: string
 }
@@ -835,7 +836,18 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
     )
   }
 
-  if (input.leftovers.decoyPort21335Connections !== undefined) {
+  if (input.leftovers.decoyPort21335Bound === false) {
+    const detail = input.leftovers.decoyPort21335Note ?? 'port 21335 decoy could not bind'
+    addRow(
+      'Isolation',
+      'Suite Desktop port 21335 decoy',
+      'bound with 0 connections',
+      `unbound (${detail})`,
+      '0 connections',
+      false,
+      `Suite Desktop port 21335 decoy was not bound: ${detail}`,
+    )
+  } else if (input.leftovers.decoyPort21335Connections !== undefined) {
     const decoyOk = input.leftovers.decoyPort21335Connections === 0
     addRow(
       'Isolation',

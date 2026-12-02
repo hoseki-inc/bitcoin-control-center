@@ -18,7 +18,7 @@ import {
   bridgeRecordFile,
   createTrackedContainer,
   discardContainer,
-  forgetLedgerBridges,
+  forgetEmulatorBridges,
   invalidMessage,
   isOurProcess,
   ownStartedAt,
@@ -222,7 +222,7 @@ async function launchBridgeChecked(
   const stopGroup = deps.stopGroup ?? stopOwnGroup
   const stopBridge = deps.stopBridge ?? stopProcess
   const record = deps.record ?? recordProcess
-  const forget = deps.forget ?? forgetLedgerBridges
+  const forget = deps.forget ?? forgetEmulatorBridges
   mkdirSync(paths.logsDir, { recursive: true })
   const log = openSync(join(paths.logsDir, 'ledger-bridge.log'), 'a')
   const { pid } = startGroup(
@@ -416,7 +416,7 @@ async function startReserved(
       }
       rmSync(bridgeRecordFile(paths), { force: true })
       try {
-        await forgetLedgerBridges(paths, [bridge])
+        await forgetEmulatorBridges(paths, [bridge])
       } catch (error) {
         const pruneErr = error instanceof Error ? error.message : String(error)
         pruneSuffix = `; could not prune ${paths.processesFile} (${pruneErr})`

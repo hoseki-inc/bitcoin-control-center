@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Ok } from '@hoseki/packages/result'
+import { Err, Ok } from '@hoseki/packages/result'
 import { describe, it } from 'vitest'
 import { EMULATOR_PRIMARY, EMULATOR_SECONDARY } from '../emulator-seeds'
 import type { CommandResult } from '../process'
 import {
+  BridgeRecordSchema,
   type DockerCommandRunner,
   type DockerDaemon,
   type EmulatorState,
@@ -21,6 +22,7 @@ import {
   runPaths,
   trackContainers,
   trezorAgentRecordFile,
+  trezorBridgeRecordFile,
   withRunLock,
   writeJson,
 } from '../run'
@@ -579,6 +581,123 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       assert.equal(record.status, 'ok')
       assert.equal(record.value.containerId, replacementCid)
       assert.equal(record.value.token, replacementToken)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('bridged start that loses reservation before commit never overwrites or deletes the winner credentials', async () => {
+    const { root, paths } = makeFakeRun('trezor-bridged-lost-res')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'elf-bytes')
+      const winnerCid = '8'.repeat(64)
+      const winnerToken = 'c'.repeat(64)
+      const winnerBridge = { pid: 77777, drivePort: 41001, controlPort: 41002, token: 'd'.repeat(64) }
+      const calls: string[][] = []
+      const stoppedBridges: number[] = []
+      const stageDir = mkdtempSync(join(paths.runDir, 'stage-loser-'))
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+          bridge: { target: 'http://127.0.0.1:4000', mode: 'auto' },
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          launchBridge: async () => {
+            assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+            assert.equal(existsSync(trezorBridgeRecordFile(paths)), false)
+            writeJson(
+              trezorAgentRecordFile(paths),
+              { containerId: winnerCid, apiPort: 45099, token: winnerToken, daemon: DAEMON },
+              0o600,
+            )
+            writeJson(trezorBridgeRecordFile(paths), winnerBridge, 0o600)
+            await withRunLock(paths, (tracking) => {
+              tracking.writeReservation(null)
+            })
+            return Ok({
+              state: {
+                name: 'trezor-bridge',
+                pid: 88888,
+                startedAt: 't-loser',
+                port: 42001,
+                url: 'http://127.0.0.1:42001',
+                controlPort: 42002,
+                mode: 'auto' as const,
+              },
+              record: { pid: 88888, drivePort: 42001, controlPort: 42002, token: 'e'.repeat(64) },
+              stageDir,
+            })
+          },
+          stopBridge: async (proc) => {
+            stoppedBridges.push(proc.pid)
+            return { state: 'stopped', detail: 'stopped in test' }
+          },
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /lost its Trezor start reservation/)
+      assert.deepEqual(stoppedBridges, [88888])
+      assert.equal(existsSync(stageDir), false)
+      const agentAfter = readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+      assert.equal(agentAfter.status, 'ok')
+      assert.equal(agentAfter.value.containerId, winnerCid)
+      assert.equal(agentAfter.value.token, winnerToken)
+      const bridgeAfter = readJsonFile(BridgeRecordSchema, trezorBridgeRecordFile(paths))
+      assert.equal(bridgeAfter.status, 'ok')
+      assert.equal(bridgeAfter.value.pid, winnerBridge.pid)
+      assert.equal(bridgeAfter.value.token, winnerBridge.token)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('bridged start keeps container and recovery state when bridge stop cannot be confirmed during launch or rollback', async () => {
+    const { root, paths } = makeFakeRun('trezor-bridged-unconfirmed-stop')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'elf-bytes')
+      const calls: string[][] = []
+      const resLaunch = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+          bridge: { target: 'http://127.0.0.1:4000', mode: 'auto' },
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          launchBridge: async () =>
+            Err({
+              message: 'bridge startup failed',
+              unresolvedBridge: { pid: 99991, detail: 'still running after SIGTERM' },
+            }),
+        },
+      )
+      assert.ok(resLaunch.isErr())
+      assert.match(resLaunch.unwrapErr(), /could not confirm Trezor bridge \(PID 99991\) stopped/)
+      assert.equal(
+        calls.some((args) => args[0] === 'rm'),
+        false,
+      )
+      const containersAfter = readContainersFile(paths)
+      assert.equal(containersAfter.status, 'ok')
+      assert.equal(containersAfter.value.length, 1)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
