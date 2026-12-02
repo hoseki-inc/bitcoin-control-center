@@ -673,6 +673,23 @@ switch (command.action) {
     }
   }
 
+  case 'takeover': {
+    const paths = runPaths(selectRunId(values.run))
+    const { emulator } = recordedTrezor(paths)
+    if (emulator.bridge === undefined) {
+      fail(
+        `Trezor takeover needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+      )
+    }
+    try {
+      const status = await trezorControlOf(paths, emulator.bridge).takeover()
+      console.log(`Trezor: manual takeover active (mode=${status.mode}).`)
+      process.exit(0)
+    } catch (error) {
+      fail(`Trezor takeover failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   case 'screenshot': {
     if (command.device !== 'ledger' && command.device !== 'trezor') {
       notYet(command.device, command.action)

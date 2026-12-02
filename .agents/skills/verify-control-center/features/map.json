@@ -168,11 +168,8 @@
           "recipes": [
             { "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] },
             { "file": "hardware-test-page-trezor.md", "proves": ["trezor-details"], "driver": "scripted" },
-            {
-              "file": "trezor-bridge-agent-walks.md",
-              "proves": ["trezor-manual-prompt", "trezor-auto-approve-parity"],
-              "driver": "agent"
-            }
+            { "file": "trezor-manual-prompt.md", "proves": ["trezor-manual-prompt"], "driver": "agent" },
+            { "file": "trezor-auto-approve-parity.md", "proves": ["trezor-auto-approve-parity"], "driver": "agent" }
           ]
         }
       ]

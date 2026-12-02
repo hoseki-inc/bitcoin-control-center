@@ -639,6 +639,7 @@ export const EMULATOR_ACTIONS = [
   'press',
   'reject',
   'pick',
+  'takeover',
   'screenshot',
   'disconnect',
   'fault',
@@ -688,6 +689,7 @@ export type EmulatorCommand =
       accountType: TrezorPickAccountType
       index: number
     }
+  | { action: 'takeover'; device: 'trezor' }
   | { action: 'screenshot'; device: EmulatorDevice; recipe: string | undefined; step: string }
   | { action: 'disconnect'; device: EmulatorDevice }
   | { action: 'fault'; device: 'ledger'; mode: LedgerFault }
@@ -851,6 +853,12 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
         return { ok: false, error: `--index must be a non-negative integer, got ${rawIndex}` }
       }
       return { ok: true, command: { action: 'pick', device: 'trezor', cancel: false, accountType, index: parsedIndex } }
+    }
+    case 'takeover': {
+      if (input.device !== 'trezor') {
+        return { ok: false, error: 'emulator takeover is only for --device trezor' }
+      }
+      return { ok: true, command: { action: 'takeover', device: 'trezor' } }
     }
     case 'disconnect':
       return { ok: true, command: { action: 'disconnect', device: input.device } }

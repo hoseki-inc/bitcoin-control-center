@@ -137,11 +137,13 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
   const target = new URL(options.target)
   let latchedManual = options.mode === 'manual'
   const state = { closed: false }
+  const manualInFlight = new Set<symbol>()
   let promptCallsInFlight = 0
   let promptCallSeq = 0
   let watcherRunning = false
   let autoStoppedForSeq = 0
-  const currentMode = (): BridgeMode => (latchedManual ? 'manual' : 'auto')
+  const currentMode = (): BridgeMode => (latchedManual || manualInFlight.size > 0 ? 'manual' : 'auto')
+  const reportedMode = (): BridgeMode => (latchedManual ? 'manual' : 'auto')
 
   let driving: Promise<unknown> = Promise.resolve()
   const drive = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -163,27 +165,44 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
             if (
               state.closed ||
               promptCallsInFlight === 0 ||
+              promptCallSeq !== callSeq ||
               currentMode() !== 'auto' ||
               autoStoppedForSeq === callSeq
             ) {
               return
             }
             const screen = await api.screen().catch(() => null)
-            if (screen === null || currentMode() !== 'auto' || autoStoppedForSeq === callSeq) {
+            if (
+              screen === null ||
+              promptCallsInFlight === 0 ||
+              promptCallSeq !== callSeq ||
+              currentMode() !== 'auto' ||
+              autoStoppedForSeq === callSeq
+            ) {
               return
             }
             const classified = classifyTrezorScreen(screen)
             if (classified.kind === 'review' || classified.kind === 'confirm') {
-              const outcome = await driveTrezorPrompt(api, 'approve', {
-                ...options.driveOptions,
-                shouldContinue: () => !state.closed && currentMode() === 'auto' && autoStoppedForSeq !== callSeq,
-              })
-              if (outcome.kind === 'stopped') {
+              try {
+                const outcome = await driveTrezorPrompt(api, 'approve', {
+                  ...options.driveOptions,
+                  shouldContinue: () =>
+                    !state.closed &&
+                    currentMode() === 'auto' &&
+                    promptCallSeq === callSeq &&
+                    promptCallsInFlight > 0 &&
+                    autoStoppedForSeq !== callSeq,
+                })
+                if (outcome.kind === 'stopped') {
+                  autoStoppedForSeq = callSeq
+                }
+                const summary =
+                  outcome.kind === 'decided' ? 'ok' : outcome.kind === 'stepped' ? 'stepped' : outcome.detail
+                log(`auto-approved Trezor prompt: ${summary}`)
+              } catch (error) {
                 autoStoppedForSeq = callSeq
+                log(`auto-approve Trezor prompt threw: ${error instanceof Error ? error.message : String(error)}`)
               }
-              const summary =
-                outcome.kind === 'decided' ? 'ok' : outcome.kind === 'stepped' ? 'stepped' : outcome.detail
-              log(`auto-approved Trezor prompt: ${summary}`)
             }
           })
         }
@@ -191,15 +210,12 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       }
     } finally {
       watcherRunning = false
-      if (!state.closed && promptCallsInFlight > 0 && currentMode() === 'auto' && autoStoppedForSeq !== promptCallSeq) {
-        void watchAutoApprove()
-      }
     }
   }
 
   const suite = createTrezorSuite({
     api,
-    mode: currentMode,
+    mode: reportedMode,
     onPromptCallStart: () => {
       promptCallSeq += 1
       promptCallsInFlight += 1
@@ -213,7 +229,7 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
 
   const statusPayload = (): TrezorBridgeStatus => ({
     model,
-    mode: currentMode(),
+    mode: reportedMode(),
     inFlight: suite.inFlightMethod(),
     awaitingPick: suite.awaitingPick(),
     calls: [...suite.callLog()],
@@ -296,6 +312,15 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
       return
     }
+    if (path === '/takeover' && req.method === 'POST') {
+      const wasAuto = !latchedManual
+      latchedManual = true
+      if (wasAuto) {
+        log('explicit manual takeover turned Trezor auto-approve off')
+      }
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
     if ((path === '/press' || path === '/reject') && req.method === 'POST') {
       const rawBody = await readBody(req)
       const parsed = rawBody.trim() === '' ? {} : parseStrictJson(TrezorButtonBodySchema, rawBody)
@@ -303,19 +328,38 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
         reply(res, 400, `expected {"button"?: "${TREZOR_BUTTONS.join('|')}"}`)
         return
       }
-      const wasAuto = !latchedManual
-      latchedManual = true
-      if (wasAuto) {
+      const manualToken = Symbol('manual-drive')
+      manualInFlight.add(manualToken)
+      let outcome: TrezorDriveOutcome
+      try {
+        outcome = await drive(async (): Promise<TrezorDriveOutcome> => {
+          if (parsed.button === undefined && promptCallsInFlight === 0) {
+            const layout = await api.screen()
+            const classified = classifyTrezorScreen(layout)
+            if (classified.kind === 'idle') {
+              return {
+                kind: 'stopped',
+                detail: 'no active prompt on the Trezor (device is idle)',
+                ended: classified,
+                trace: [],
+                screenshot: null,
+              }
+            }
+          }
+          if (path === '/reject') {
+            return driveTrezorPrompt(api, 'reject', options.driveOptions)
+          }
+          return parsed.button === undefined
+            ? driveTrezorPrompt(api, 'approve', options.driveOptions)
+            : pressTrezorOnce(api, parsed.button)
+        })
+      } finally {
+        manualInFlight.delete(manualToken)
+      }
+      if ((outcome.kind === 'decided' || outcome.kind === 'stepped') && !latchedManual) {
+        latchedManual = true
         log('a manual press or reject turned Trezor auto-approve off')
       }
-      const outcome = await drive(async (): Promise<TrezorDriveOutcome> => {
-        if (path === '/reject') {
-          return driveTrezorPrompt(api, 'reject', options.driveOptions)
-        }
-        return parsed.button === undefined
-          ? driveTrezorPrompt(api, 'approve', options.driveOptions)
-          : pressTrezorOnce(api, parsed.button)
-      })
       reply(res, 200, JSON.stringify(outcome), 'application/json')
       return
     }
@@ -332,7 +376,7 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
     drivePort,
     controlPort,
     suite,
-    mode: currentMode,
+    mode: reportedMode,
     close: async () => {
       state.closed = true
       const disconnecting = [...activeSockets].map(async (socketId) => suite.handleDisconnect(socketId))
@@ -351,6 +395,7 @@ export interface TrezorBridgeControl {
   press: (button?: string) => Promise<TrezorDriveOutcome>
   reject: () => Promise<TrezorDriveOutcome>
   pick: (decision: TrezorPickDecision) => Promise<TrezorBridgeStatus>
+  takeover: () => Promise<TrezorBridgeStatus>
   screenshot: () => Promise<Buffer>
 }
 
@@ -394,6 +439,7 @@ export function trezorBridgeControl(record: BridgeRecord, timeoutMs = 120_000): 
     reject: async () => parseOutcome(await call('/reject', { method: 'POST', body: '{}' }), '/reject'),
     pick: async (decision) =>
       parseStatus(await call('/pick', { method: 'POST', body: JSON.stringify(decision) }), '/pick'),
+    takeover: async () => parseStatus(await call('/takeover', { method: 'POST', body: '{}' }), '/takeover'),
     screenshot: async () => Buffer.from(await (await call('/screenshot')).arrayBuffer()),
   }
 }

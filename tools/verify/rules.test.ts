@@ -1013,6 +1013,11 @@ describe('parseEmulatorCommand', () => {
       parseEmulatorCommand({ ...emptyInput, action: 'status', device: 'trezor', account: 'normal' }).ok,
       false,
     )
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'takeover', device: 'trezor' }), {
+      ok: true,
+      command: { action: 'takeover', device: 'trezor' },
+    })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'takeover', device: 'ledger' }).ok, false)
   })
 })
 

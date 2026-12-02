@@ -676,7 +676,8 @@ describe('round-parity', () => {
   it('routes hardware-test-page-trezor to the trezor lane, excludes driver=agent rows from scripted dispatch, and enforces port 21335 decoy', () => {
     const mapped = loadMappedRecipeIds()
     assert.equal(mapped.includes('hardware-test-page-trezor'), true)
-    assert.equal(mapped.includes('trezor-bridge-agent-walks'), false)
+    assert.equal(mapped.includes('trezor-manual-prompt'), false)
+    assert.equal(mapped.includes('trezor-auto-approve-parity'), false)
     assert.equal(laneForRecipe('hardware-test-page-trezor'), 'trezor')
     withPassingInput(mapped, (input) => {
       input.leftovers.decoyPort21335Bound = true
