@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Err, Ok } from '@hoseki/packages/result'
@@ -202,6 +212,14 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       }
       if (args[0] === 'rm') {
         return okCmd(`${CID}\n`)
+      }
+      if (args[0] === 'logs') {
+        return {
+          status: 0,
+          stdout: 'emulator booted\n',
+          stderr: "agent: Expected Features but Trezor sent <Failure 'Unknown message'>\n",
+          error: null,
+        }
       }
       if (args[0] === 'inspect') {
         return { status: 1, stdout: '', stderr: 'No such object', error: null }
@@ -409,6 +427,18 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       assert.match(res.unwrapErr(), /ENOSPC writing trezor-agent\.json/)
       assert.ok(calls.some((c) => c[0] === 'rm' && c.includes(CID)))
       assert.equal(existsSync(trezorAgentRecordFile(paths)), false)
+      // The failed container's output is saved before the container is removed.
+      const logsAt = calls.findIndex((c) => c[0] === 'logs' && c.includes(CID))
+      const rmAt = calls.findIndex((c) => c[0] === 'rm' && c.includes(CID))
+      assert.ok(logsAt >= 0 && logsAt < rmAt)
+      const saved = readdirSync(paths.logsDir).filter((name) => name.startsWith('trezor-container-'))
+      const [savedName, ...extra] = saved
+      assert.ok(savedName !== undefined && extra.length === 0)
+      const text = readFileSync(join(paths.logsDir, savedName), 'utf8')
+      assert.match(text, /emulator booted/)
+      assert.match(text, /Unknown message/)
+      assert.match(res.unwrapErr(), /container output saved to .*trezor-container-/)
+      assert.match(res.unwrapErr(), /Unknown message/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

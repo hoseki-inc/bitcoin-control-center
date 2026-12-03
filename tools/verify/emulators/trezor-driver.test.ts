@@ -836,7 +836,7 @@ class _FakeEnum:
     SPENDTAPROOT = 4
 
 trezorlib = types.ModuleType("trezorlib")
-for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "protocol_v1", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
     mod = types.ModuleType(f"trezorlib.{sub}")
     sys.modules[f"trezorlib.{sub}"] = mod
     setattr(trezorlib, sub.split(".")[-1], mod)
@@ -850,6 +850,9 @@ sys.modules["trezorlib.debuglink"].DebugLink = object
 sys.modules["trezorlib.transport.udp"].UdpTransport = object
 sys.modules["trezorlib.exceptions"].Cancelled = Exception
 sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+sys.modules["trezorlib.exceptions"].UnexpectedMessageError = Exception
+sys.modules["trezorlib.protocol_v1"].TrezorClientV1 = object
+sys.modules["trezorlib.transport"].Timeout = Exception
 sys.modules["trezorlib.thp.pairing"].default_pairing_flow = lambda *a, **kw: None
 
 spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
@@ -883,6 +886,145 @@ print(json.dumps({"held": held["ok"], "released": released["ok"]}))
     assert.equal(res.status, 0, res.stderr)
     const parsed: unknown = JSON.parse(res.stdout.trim())
     assert.deepEqual(parsed, { held: false, released: true })
+  })
+
+  it('agent.py load_seed on Trezor One: handshake first, presses only a pending ButtonRequest, drains one stray Failure', () => {
+    const agentPath = join(REPO_ROOT, 'tools/verify/emulators/trezor-image/agent.py')
+    const pyScript = `
+import importlib.util, json, sys, threading, time, types
+
+trezorlib = types.ModuleType("trezorlib")
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "protocol_v1", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
+    mod = types.ModuleType(f"trezorlib.{sub}")
+    sys.modules[f"trezorlib.{sub}"] = mod
+    setattr(trezorlib, sub.split(".")[-1], mod)
+sys.modules["trezorlib"] = trezorlib
+
+class Timeout(Exception):
+    pass
+
+class UnexpectedMessageError(Exception):
+    def __init__(self, expected, actual):
+        super().__init__(f"Expected Features but Trezor sent {actual}")
+        self.actual = actual
+
+class FailureType:
+    UnexpectedMessage = 1
+
+class Failure:
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+    def __repr__(self):
+        return f"<Failure {self.message}>"
+
+class TrezorClientV1:
+    pass
+
+events = []
+sys.modules["trezorlib.messages"].InputScriptType = type("E", (), {"SPENDADDRESS": 0, "SPENDMULTISIG": 1, "SPENDWITNESS": 2, "SPENDP2SHWITNESS": 3, "SPENDTAPROOT": 4})
+sys.modules["trezorlib.messages"].Failure = Failure
+sys.modules["trezorlib.messages"].FailureType = FailureType
+sys.modules["trezorlib.tools"].parse_path = lambda p: []
+sys.modules["trezorlib.client"].AppManifest = object
+sys.modules["trezorlib.client"].TrezorClient = object
+sys.modules["trezorlib.client"].get_client = lambda **kw: None
+sys.modules["trezorlib.debuglink"].DebugLink = object
+sys.modules["trezorlib.transport"].Timeout = Timeout
+sys.modules["trezorlib.transport.udp"].UdpTransport = object
+sys.modules["trezorlib.exceptions"].Cancelled = Exception
+sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+sys.modules["trezorlib.exceptions"].UnexpectedMessageError = UnexpectedMessageError
+sys.modules["trezorlib.protocol_v1"].TrezorClientV1 = TrezorClientV1
+sys.modules["trezorlib.thp.pairing"].default_pairing_flow = lambda *a, **kw: None
+
+stale = ["late Features"]
+def fake_read(transport, timeout=None, _ignore_bad_magic=False):
+    if stale:
+        events.append("drained " + stale.pop())
+        return (17, b"")
+    raise Timeout()
+sys.modules["trezorlib.protocol_v1"].read = fake_read
+sys.modules["trezorlib.device"].wipe = lambda session: events.append("wipe")
+
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+assert agent.LEGACY
+
+rt = agent.EmulatorRuntime.__new__(agent.EmulatorRuntime)
+rt.wire_lock = threading.Lock()
+rt.debug_lock = threading.Lock()
+rt.button_requests = 0
+rt.answered_button_requests = 0
+rt.last_button_request_code = None
+rt.transport = object()
+
+class Features:
+    initialized = False
+    label = "Verify Trezor"
+    model = "1"
+    internal_model = None
+
+class Client(TrezorClientV1):
+    def __init__(self):
+        self.calls = 0
+        self.features = Features()
+    def refresh_features(self):
+        self.calls += 1
+        events.append("features")
+        if self.calls == 1:
+            raise UnexpectedMessageError(None, Failure(FailureType.UnexpectedMessage, "messages.c:256:Unknown message"))
+        return self.features
+    def get_session(self, passphrase=None):
+        events.append("session")
+        return object()
+
+class Debug:
+    def press_yes(self, wait=None):
+        events.append("press yes")
+    def read_layout(self, *a, **kw):
+        # What trezorlib returns for Trezor One: no layout tokens at all.
+        return types.SimpleNamespace(main_component=lambda: "no main component", all_components=lambda: [])
+
+def load_device(session, **kw):
+    time.sleep(0.5)  # idle: the confirming thread must not press
+    rt.button_requests += 1
+    events.append("button request")
+    deadline = time.monotonic() + 5
+    while rt.answered_button_requests < rt.button_requests and time.monotonic() < deadline:
+        time.sleep(0.02)
+    events.append("loaded")
+sys.modules["trezorlib.debuglink"].load_device = load_device
+
+rt.client = Client()
+rt.debug = Debug()
+result = rt.load_seed("all all all all all all all all all all all all")
+print(json.dumps({"events": events, "model": result["internal_model"]}))
+`
+    const res = runCommandResult('python3', ['-c', pyScript, agentPath], {
+      env: ChildEnv.with({ TREZOR_MODEL: 'T1B1' }),
+      timeoutMs: 20_000,
+    })
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(
+      res.stderr,
+      /first Features got <Failure messages\.c:256:Unknown message>; drained 1 more wire message/,
+    )
+    const parsed: unknown = JSON.parse(res.stdout.trim())
+    assert.deepEqual(parsed, {
+      events: [
+        'features',
+        'drained late Features',
+        'features',
+        'session',
+        'button request',
+        'press yes',
+        'loaded',
+        'features',
+      ],
+      model: 'T1B1',
+    })
   })
 
   it('fails closed when a prompt buttonRequestCode mismatches expectedMethod', async () => {

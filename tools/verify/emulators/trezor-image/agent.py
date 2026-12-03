@@ -27,12 +27,14 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from trezorlib import btc, debuglink, device, messages, models
+from trezorlib import btc, debuglink, device, messages, models, protocol_v1
 from trezorlib.client import AppManifest, TrezorClient, get_client
 from trezorlib.debuglink import DebugLink
 from trezorlib.thp.pairing import default_pairing_flow
-from trezorlib.exceptions import Cancelled, TrezorFailure
+from trezorlib.exceptions import Cancelled, TrezorFailure, UnexpectedMessageError
 from trezorlib.tools import parse_path
+from trezorlib.protocol_v1 import TrezorClientV1
+from trezorlib.transport import Timeout
 from trezorlib.transport.udp import UdpTransport
 
 AGENT_PORT = int(os.environ.get("TREZOR_AGENT_PORT", "5050"))
@@ -45,6 +47,8 @@ UDP_PORT = int(os.environ.get("TREZOR_UDP_PORT", "21324"))
 MODEL_HINT = os.environ.get("TREZOR_MODEL", "T3T1")
 # Trezor One runs the separate legacy emulator: no structured layouts, a 128x64 framebuffer instead.
 LEGACY = MODEL_HINT == "T1B1"
+FIRST_FEATURES_ATTEMPTS = 3
+FIRST_FEATURES_DRAIN_MAX = 16
 # Caesar layout (Safe 3, both chips) has left/right buttons instead of swipes.
 CAESAR = MODEL_HINT in ("T3B1", "T2B1")
 TROPIC_DIR = "/opt/tropic"
@@ -411,12 +415,18 @@ class EmulatorRuntime:
             raise RuntimeError(f"Trezor One DebugLink returned a {0 if frame is None else len(frame)}-byte framebuffer, expected 1024")
         return bytes(frame)
 
+    def _legacy_prompt_pending(self) -> bool:
+        # A wire call whose ButtonRequest no press has answered: the firmware is in its button wait, the only
+        # place it accepts a DebugLinkDecision. Anywhere else the main reader has no entry for DebugLinkDecision
+        # (wire_no_fsm) and answers "Unknown message" on the wire, not on DebugLink.
+        return self.wire_lock.locked() and self.button_requests > self.answered_button_requests
+
     def _legacy_layout(self) -> dict[str, Any]:
         # The legacy firmware has no layout tokens. A wire call with an unanswered ButtonRequest is a prompt;
         # one whose request a press answered is in transition; anything else is the home screen.
         frame = self._legacy_framebuffer()
         in_call = self.wire_lock.locked()
-        if in_call and self.button_requests > self.answered_button_requests:
+        if self._legacy_prompt_pending():
             main = "LegacyPrompt"
         elif in_call and self.last_button_request_code is not None:
             main = ""
@@ -546,6 +556,38 @@ class EmulatorRuntime:
                 ],
             }
 
+    def _drain_wire(self) -> int:
+        # Reads protocol-v1 replies nobody asked for until the wire stays quiet for half a second.
+        drained = 0
+        for _ in range(FIRST_FEATURES_DRAIN_MAX):
+            try:
+                protocol_v1.read(self.transport, timeout=0.5, _ignore_bad_magic=True)
+            except Timeout:
+                break
+            drained += 1
+        return drained
+
+    def _first_features(self) -> None:
+        # One stray reply left on the wire must not fail the start: on a protocol-v1 device a Failure answering
+        # nothing we sent is drained with whatever followed it, and the handshake is asked again. THP channels
+        # carry their own sequencing, so they are not drained.
+        assert self.client is not None
+        for attempt in range(1, FIRST_FEATURES_ATTEMPTS + 1):
+            try:
+                self.client.refresh_features()
+                return
+            except UnexpectedMessageError as exc:
+                actual = exc.actual
+                stray = isinstance(actual, messages.Failure) and actual.code == messages.FailureType.UnexpectedMessage
+                if not stray or not isinstance(self.client, TrezorClientV1) or attempt == FIRST_FEATURES_ATTEMPTS:
+                    raise
+                drained = self._drain_wire()
+                print(
+                    f"agent: first Features got {actual}; drained {drained} more wire message(s), asking again",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
     def load_seed(self, mnemonic: str, label: str = "Verify Trezor") -> dict[str, Any]:
         assert self.client is not None
         assert self.debug is not None
@@ -557,6 +599,13 @@ class EmulatorRuntime:
                     time.sleep(0.12)
                     with self.debug_lock:
                         try:
+                            if LEGACY:
+                                # Trezor One's idle screen reads as "no main component", so the core test below
+                                # would press on it. Press only while a ButtonRequest waits.
+                                if self._legacy_prompt_pending():
+                                    self.debug.press_yes(wait=False)
+                                    self.answered_button_requests = self.button_requests
+                                continue
                             layout = self.debug.read_layout()
                             mc = layout.main_component()
                             if mc == "Homescreen":
@@ -569,10 +618,11 @@ class EmulatorRuntime:
                         except Exception:  # noqa: BLE001
                             pass
 
+            # The handshake needs no press, so the confirming thread starts only after it has answered.
+            self._first_features()
             helper = threading.Thread(target=_confirm_setup, daemon=True)
             helper.start()
             try:
-                self.client.refresh_features()
                 session = self.client.get_session(passphrase=None)
                 if self.client.features.initialized:
                     device.wipe(session)

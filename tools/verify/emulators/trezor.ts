@@ -589,11 +589,12 @@ async function startReserved(
       rmSync(stagedBridge.stageDir, { recursive: true, force: true })
       await forgetEmulatorBridges(paths, [stagedBridge.state]).catch(() => undefined)
     }
+    const output = saveContainerOutput(paths, containerId, start.daemon, docker)
     const removal = removeContainer(containerId, start.daemon, docker)
     if (!removal.removed) {
-      return Err(`${reason}; ${removal.detail}; it stays recorded, so run ${HELPER} cleanup`)
+      return Err(`${reason}; ${output}; ${removal.detail}; it stays recorded, so run ${HELPER} cleanup`)
     }
-    const cleanupNotes: string[] = [removal.detail]
+    const cleanupNotes: string[] = [output, removal.detail]
     try {
       await withRunLock(paths, (tracking) => {
         tracking.forgetContainers(new Set([containerId]))
@@ -741,6 +742,37 @@ async function startReserved(
   } catch (error) {
     return rollback(error instanceof Error ? error.message : String(error))
   }
+}
+
+const CONTAINER_OUTPUT_TAIL_LINES = 12
+
+/**
+ * Saves a failed start's container output (the agent and the emulator both write there) into the run logs before
+ * the container is removed, and returns a note with the file and its last lines for the start error.
+ */
+export function saveContainerOutput(
+  paths: RunPaths,
+  containerId: string,
+  daemon: DockerDaemon,
+  docker: DockerCommandRunner,
+): string {
+  const logs = docker(['logs', containerId], daemon)
+  if (logs.error !== null || logs.status !== 0) {
+    const detail = (logs.stderr !== '' ? logs.stderr : (logs.error ?? 'docker logs failed')).trim()
+    return `could not save the container output: ${detail}`
+  }
+  const output = `${logs.stdout}${logs.stderr}`
+  mkdirSync(paths.logsDir, { recursive: true })
+  const file = join(
+    paths.logsDir,
+    `trezor-container-${containerId.slice(0, 12)}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`,
+  )
+  writeFileSync(file, output, { mode: 0o600 })
+  const tail = output
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .slice(-CONTAINER_OUTPUT_TAIL_LINES)
+  return `container output saved to ${file}${tail.length === 0 ? ' (empty)' : `, last lines:\n${tail.join('\n')}`}`
 }
 
 export interface TrezorHealthProbeResult {
