@@ -1371,4 +1371,85 @@ describe('trezor-bridge', () => {
       await closeServers([sentinel])
     }
   })
+
+  it('quarantines with cancel-failed through control /disconnect when an in-flight signMessage is frozen (paused container) and refuses /fault ok with 409', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    const release = {
+      sign: (): void => {},
+    }
+    const { api } = makeBridgeApi({
+      screen: async () => REVIEW_LAYOUT,
+      signMessage: async () =>
+        new Promise((_resolve, reject) => {
+          release.sign = () => {
+            reject(new Error('aborted on teardown'))
+          }
+        }),
+      cancel: async () => {
+        throw new Error('The operation was aborted due to timeout')
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'manual',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      log: () => {},
+    })
+    const control = trezorBridgeControl({
+      pid: process.pid,
+      drivePort: bridge.drivePort,
+      controlPort: bridge.controlPort,
+      token: 'bridge-secret',
+    })
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${bridge.drivePort}${TREZOR_WS_ROUTE}`)
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => {
+          resolve()
+        })
+        ws.once('error', reject)
+      })
+      ws.send(
+        JSON.stringify({
+          id: 'paused-sign-1',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'hello' },
+        }),
+      )
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline) {
+        if ((await control.status()).inFlight === 'signMessage') {
+          break
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 20)
+        })
+      }
+      assert.equal((await control.status()).inFlight, 'signMessage')
+
+      const disconnected = await control.disconnect()
+      assert.equal(disconnected.attached, false)
+      assert.equal(disconnected.generation, 2)
+      assert.equal(disconnected.quarantine?.reason, 'cancel-failed')
+      assert.equal(disconnected.quarantine.generation, 2)
+
+      await assert.rejects(async () => control.fault('ok'), /HTTP 409.*quarantined/)
+
+      ws.close()
+      release.sign()
+    } finally {
+      release.sign()
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
 })
