@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Err, Ok } from '@hoseki/packages/result'
@@ -708,6 +708,10 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       assert.equal(containersAfter.value.length, 1)
 
       const blockedCleanup = await cleanupRunResources(paths, {
+        readGroupSnapshot: (leader) => ({
+          ok: true,
+          rows: [{ pid: leader, pgid: leader, stat: 'S', lstart: 'Tue Jan  1 00:00:00 2026' }],
+        }),
         stopProcess: async (rec) =>
           rec.pid === 99991 ? { state: 'still-running', detail: 'refused SIGTERM' } : { state: 'stopped' },
         removeContainer: () => {
@@ -723,6 +727,10 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       )
 
       const clearedCleanup = await cleanupRunResources(paths, {
+        readGroupSnapshot: (leader) => ({
+          ok: true,
+          rows: [{ pid: leader, pgid: leader, stat: 'S', lstart: 'Tue Jan  1 00:00:00 2026' }],
+        }),
         stopProcess: async () => ({ state: 'not-running' }),
         removeContainer: (cid) => ({ containerId: cid, removed: true, detail: 'removed container' }),
         log: () => undefined,
@@ -735,96 +743,301 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
     }
   })
 
-  it('never signals a reused PID on unresolved bridge cleanup or when start time is null, and blocks emulator stop', async () => {
-    const stopRunId = `trezor-unresolved-pid-reuse-${process.pid}-${Date.now()}`
-    const paths = runPaths(stopRunId)
-    mkdirSync(paths.runDir, { recursive: true })
-    const decoy = spawnDetached(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
-      env: ChildEnv.with(),
-      stdio: 'ignore',
-    })
-    assert.ok(decoy.pid !== undefined)
-    const decoyStartedAt = processStartTime(decoy.pid)
-    assert.ok(decoyStartedAt !== null)
-    const decoyRec = { name: 'decoy', pid: decoy.pid, startedAt: decoyStartedAt }
-    try {
-      writeJson(paths.containersFile, [
-        {
-          name: 'emulator:trezor',
-          containerId: CID,
-          image: 'img',
-          startedAt: '2026-01-01T00:00:00.000Z',
-          daemon: DAEMON,
-        },
-      ])
-      writeJson(
-        unresolvedTrezorBridgeFile(paths),
-        {
-          name: 'trezor-bridge',
-          pid: decoy.pid,
-          startedAt: null,
-          detail: 'start time could not be read',
-          recordedAt: new Date().toISOString(),
-        },
-        0o600,
-      )
+  const recoveryCases: ReadonlyArray<{
+    name:
+      | 'live-match'
+      | 'live-mismatch'
+      | 'esrch-empty'
+      | 'esrch-live-members'
+      | 'ps-failure'
+      | 'legacy-empty'
+      | 'legacy-live'
+    expectSignal: boolean
+    expectRecordCleared: boolean
+    expectContainerRemoved: boolean
+  }> = [
+    { name: 'live-match', expectSignal: true, expectRecordCleared: true, expectContainerRemoved: true },
+    { name: 'live-mismatch', expectSignal: false, expectRecordCleared: true, expectContainerRemoved: true },
+    { name: 'esrch-empty', expectSignal: false, expectRecordCleared: true, expectContainerRemoved: true },
+    { name: 'esrch-live-members', expectSignal: false, expectRecordCleared: false, expectContainerRemoved: false },
+    { name: 'ps-failure', expectSignal: false, expectRecordCleared: false, expectContainerRemoved: false },
+    { name: 'legacy-empty', expectSignal: false, expectRecordCleared: true, expectContainerRemoved: true },
+    { name: 'legacy-live', expectSignal: false, expectRecordCleared: false, expectContainerRemoved: false },
+  ]
 
-      const stopRes = await runAsync(
-        join(REPO_ROOT, '.agents/skills/verify-control-center/helpers/verify'),
-        ['emulator', 'stop', '--device', 'trezor', '--run', stopRunId],
-        {
-          cwd: REPO_ROOT,
-          env: verifyHelperEnv(),
-        },
-      )
-      assert.notEqual(stopRes.code, 0)
-      assert.match(`${stopRes.stdout}\n${stopRes.stderr}`, /refusing to signal/)
-      assert.equal(isOurProcess(decoyRec), true)
-      assert.equal(existsSync(unresolvedTrezorBridgeFile(paths)), true)
-      const stillTracked = readContainersFile(paths)
-      assert.equal(stillTracked.status, 'ok')
-      assert.equal(stillTracked.value.length, 1)
-
-      const blockedCleanup = await cleanupRunResources(paths, {
-        removeContainer: () => {
-          throw new Error(
-            'cleanup must not remove container when unresolved bridge start time is null and PID is alive',
-          )
-        },
-        log: () => undefined,
-      })
-      assert.equal(blockedCleanup.ok, false)
-      assert.equal(isOurProcess(decoyRec), true)
-      assert.equal(existsSync(unresolvedTrezorBridgeFile(paths)), true)
-
-      writeJson(
-        unresolvedTrezorBridgeFile(paths),
-        {
-          name: 'trezor-bridge',
-          pid: decoy.pid,
-          startedAt: 'Mon Jan  1 00:00:00 1990',
-          detail: 'stale snapshot of reused PID',
-          recordedAt: new Date().toISOString(),
-        },
-        0o600,
-      )
-      const reusedCleanup = await cleanupRunResources(paths, {
-        removeContainer: (cid) => ({ containerId: cid, removed: true, detail: 'removed container' }),
-        log: () => undefined,
-      })
-      assert.equal(reusedCleanup.ok, true)
-      assert.equal(reusedCleanup.removedContainers.length, 1)
-      assert.equal(reusedCleanup.removedRunDir, true)
-      assert.equal(isOurProcess(decoyRec), true)
-    } finally {
-      try {
-        process.kill(-decoy.pid, 'SIGTERM')
-      } catch {
-        // already exited
+  for (const tc of recoveryCases) {
+    it(`deferred bridge recovery [${tc.name}] enforces positive proof through cleanup and emulator stop`, async () => {
+      const helperPath = join(REPO_ROOT, '.agents/skills/verify-control-center/helpers/verify')
+      const waitForFile = async (file: string, timeoutMs = 5_000): Promise<string> => {
+        const deadline = Date.now() + timeoutMs
+        while (Date.now() < deadline) {
+          if (existsSync(file)) {
+            const text = readFileSync(file, 'utf8').trim()
+            if (text !== '') {
+              return text
+            }
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25)
+          })
+        }
+        throw new Error(`Timed out waiting for ${file}`)
       }
-      rmSync(paths.runDir, { recursive: true, force: true })
-    }
-  })
+      const spawnLeaderlessGroup = async (
+        scratch: string,
+      ): Promise<{ pgid: number; childPid: number; childStartedAt: string }> => {
+        const childPidFile = join(
+          scratch,
+          `child-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.pid`,
+        )
+        const script = [
+          'const fs = require("node:fs");',
+          'const { spawn } = require("node:child_process");',
+          'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });',
+          'const tmp = process.argv[1] + ".tmp";',
+          'fs.writeFileSync(tmp, String(child.pid));',
+          'fs.renameSync(tmp, process.argv[1]);',
+          'process.exit(0);',
+        ].join(' ')
+        const leader = spawnDetached(process.execPath, ['-e', script, childPidFile], {
+          env: ChildEnv.with(),
+          stdio: 'ignore',
+        })
+        assert.ok(leader.pid !== undefined)
+        const pgid = leader.pid
+        const childPid = Number(await waitForFile(childPidFile))
+        assert.ok(Number.isInteger(childPid) && childPid > 0)
+        const deadline = Date.now() + 5_000
+        while (Date.now() < deadline && processStartTime(pgid) !== null) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25)
+          })
+        }
+        assert.equal(processStartTime(pgid), null)
+        const childStartedAt = processStartTime(childPid)
+        assert.ok(childStartedAt !== null)
+        return { pgid, childPid, childStartedAt }
+      }
+      const spawnExitedPid = async (): Promise<number> => {
+        const short = spawnDetached(process.execPath, ['-e', 'process.exit(0)'], {
+          env: ChildEnv.with(),
+          stdio: 'ignore',
+        })
+        assert.ok(short.pid !== undefined)
+        const pid = short.pid
+        const deadline = Date.now() + 5_000
+        while (Date.now() < deadline && processStartTime(pid) !== null) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 25)
+          })
+        }
+        assert.equal(processStartTime(pid), null)
+        return pid
+      }
+
+      for (const entrypoint of ['cleanup', 'emulator-stop'] as const) {
+        const scratch = mkdtempSync(join(tmpdir(), `bcc-trezor-rec-${tc.name}-${entrypoint}-`))
+        const runId = `trezor-rec-${tc.name}-${entrypoint}-${process.pid}-${Date.now()}`
+        const paths = runPaths(runId)
+        mkdirSync(paths.runDir, { recursive: true })
+        const killTargets: number[] = []
+        try {
+          writeJson(paths.containersFile, [
+            {
+              name: 'emulator:trezor',
+              containerId: CID,
+              image: 'img',
+              startedAt: '2026-01-01T00:00:00.000Z',
+              daemon: DAEMON,
+            },
+          ])
+
+          let watchRec: { name: string; pid: number; startedAt: string } | null = null
+          let failPs = false
+          const unresolvedPath = unresolvedTrezorBridgeFile(paths)
+
+          if (
+            tc.name === 'live-match' ||
+            tc.name === 'live-mismatch' ||
+            tc.name === 'ps-failure' ||
+            tc.name === 'legacy-live'
+          ) {
+            const proc = spawnDetached(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+              env: ChildEnv.with(),
+              stdio: 'ignore',
+            })
+            assert.ok(proc.pid !== undefined)
+            killTargets.push(proc.pid)
+            const startedAt = processStartTime(proc.pid)
+            assert.ok(startedAt !== null)
+            watchRec = { name: 'decoy', pid: proc.pid, startedAt }
+            if (tc.name === 'live-match') {
+              writeJson(
+                unresolvedPath,
+                {
+                  name: 'trezor-bridge',
+                  pid: proc.pid,
+                  startedAt,
+                  detail: 'matched live leader',
+                  recordedAt: new Date().toISOString(),
+                },
+                0o600,
+              )
+            } else if (tc.name === 'live-mismatch') {
+              writeJson(
+                unresolvedPath,
+                {
+                  name: 'trezor-bridge',
+                  pid: proc.pid,
+                  startedAt: 'Mon Jan  1 00:00:00 1990',
+                  detail: 'mismatched leader',
+                  recordedAt: new Date().toISOString(),
+                },
+                0o600,
+              )
+            } else if (tc.name === 'ps-failure') {
+              failPs = true
+              writeJson(
+                unresolvedPath,
+                {
+                  name: 'trezor-bridge',
+                  pid: proc.pid,
+                  startedAt: null,
+                  detail: 'null start time under ps failure',
+                  recordedAt: new Date().toISOString(),
+                },
+                0o600,
+              )
+            } else {
+              writeFileSync(
+                unresolvedPath,
+                `${JSON.stringify({ pid: proc.pid, detail: 'legacy live', recordedAt: new Date().toISOString() })}\n`,
+                { mode: 0o600 },
+              )
+            }
+          } else if (tc.name === 'esrch-empty' || tc.name === 'legacy-empty') {
+            const gonePid = await spawnExitedPid()
+            if (tc.name === 'esrch-empty') {
+              writeJson(
+                unresolvedPath,
+                {
+                  name: 'trezor-bridge',
+                  pid: gonePid,
+                  startedAt: 'Mon Jan  1 00:00:00 1990',
+                  detail: 'exited empty group',
+                  recordedAt: new Date().toISOString(),
+                },
+                0o600,
+              )
+            } else {
+              writeFileSync(
+                unresolvedPath,
+                `${JSON.stringify({ pid: gonePid, detail: 'legacy exited', recordedAt: new Date().toISOString() })}\n`,
+                { mode: 0o600 },
+              )
+            }
+          } else {
+            const grp = await spawnLeaderlessGroup(scratch)
+            killTargets.push(grp.pgid, grp.childPid)
+            watchRec = { name: 'xc1-child', pid: grp.childPid, startedAt: grp.childStartedAt }
+            writeJson(
+              unresolvedPath,
+              {
+                name: 'trezor-bridge',
+                pid: grp.pgid,
+                startedAt: 'Mon Jan  1 00:00:00 1990',
+                detail: 'stale snapshot of recycled leaderless group',
+                recordedAt: new Date().toISOString(),
+              },
+              0o600,
+            )
+          }
+
+          if (entrypoint === 'cleanup') {
+            const removedIds: string[] = []
+            const summary = await cleanupRunResources(paths, {
+              readGroupSnapshot: failPs ? () => ({ ok: false, detail: 'simulated ps error' }) : undefined,
+              removeContainer: (cid) => {
+                removedIds.push(cid)
+                return { containerId: cid, removed: true, detail: 'removed container' }
+              },
+              log: () => undefined,
+            })
+            assert.equal(summary.ok, tc.expectRecordCleared, `${tc.name}/${entrypoint} ok`)
+            assert.equal(existsSync(unresolvedPath), !tc.expectRecordCleared, `${tc.name}/${entrypoint} record`)
+            assert.equal(removedIds.length === 1, tc.expectContainerRemoved, `${tc.name}/${entrypoint} container`)
+            if (watchRec !== null) {
+              assert.equal(isOurProcess(watchRec), !tc.expectSignal, `${tc.name}/${entrypoint} signal`)
+            }
+            if (tc.name === 'esrch-live-members') {
+              assert.equal(
+                summary.errors.some((e) => e.includes(String(watchRec?.pid)) && e.includes('confirm')),
+                true,
+                `${tc.name}/${entrypoint} errors=${JSON.stringify(summary.errors)}`,
+              )
+            }
+          } else {
+            const fakeBin = join(scratch, 'bin')
+            mkdirSync(fakeBin, { recursive: true })
+            const dockerLog = join(scratch, 'docker.log')
+            const fakeDocker = join(fakeBin, 'docker')
+            writeFileSync(
+              fakeDocker,
+              `#!/bin/sh\necho "$*" >> "${dockerLog}"\nif echo "$*" | grep -q "info"; then echo "daemon-test-1"; fi\nexit 0\n`,
+            )
+            chmodSync(fakeDocker, 0o755)
+            if (failPs) {
+              const fakePs = join(fakeBin, 'ps')
+              writeFileSync(fakePs, '#!/bin/sh\necho "simulated ps error" >&2\nexit 2\n')
+              chmodSync(fakePs, 0o755)
+            }
+            const basePath = ChildEnv.with().vars['PATH'] ?? ''
+            const stopRes = await runAsync(helperPath, ['emulator', 'stop', '--device', 'trezor', '--run', runId], {
+              cwd: REPO_ROOT,
+              env: verifyHelperEnv({ PATH: `${fakeBin}:${basePath}` }),
+            })
+            assert.equal(
+              stopRes.code === 0,
+              tc.expectRecordCleared,
+              `${tc.name}/${entrypoint} exit=${String(stopRes.code)} out=${stopRes.stdout} err=${stopRes.stderr}`,
+            )
+            assert.equal(existsSync(unresolvedPath), !tc.expectRecordCleared, `${tc.name}/${entrypoint} record`)
+            const dockerCalls = existsSync(dockerLog) ? readFileSync(dockerLog, 'utf8') : ''
+            assert.equal(
+              dockerCalls.includes(`rm -f -- ${CID}`),
+              tc.expectContainerRemoved,
+              `${tc.name}/${entrypoint} container dockerCalls=${dockerCalls}`,
+            )
+            if (watchRec !== null) {
+              assert.equal(isOurProcess(watchRec), !tc.expectSignal, `${tc.name}/${entrypoint} signal`)
+            }
+            if (tc.name === 'esrch-live-members') {
+              const combined = `${stopRes.stdout}\n${stopRes.stderr}`
+              assert.ok(
+                combined.includes(String(watchRec?.pid)) && combined.includes('confirm'),
+                `${tc.name}/${entrypoint} out=${combined}`,
+              )
+            }
+          }
+        } finally {
+          for (const target of killTargets) {
+            try {
+              process.kill(-target, 'SIGTERM')
+            } catch {
+              // already exited
+            }
+            try {
+              process.kill(target, 'SIGTERM')
+            } catch {
+              // already exited
+            }
+          }
+          rmSync(paths.runDir, { recursive: true, force: true })
+          rmSync(scratch, { recursive: true, force: true })
+        }
+      }
+    })
+  }
 
   it('rollback keeps container and recovery state when stopBridge returns still-running', async () => {
     const { root, paths } = makeFakeRun('trezor-rollback-still-running')

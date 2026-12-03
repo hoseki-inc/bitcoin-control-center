@@ -134,7 +134,7 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
   if (device === 'trezor') {
     const unresolvedRecovery = await resolveUnresolvedTrezorBridge(paths)
     if (!unresolvedRecovery.ok) {
-      return [`${unresolvedRecovery.error}; nothing else was removed. Stop it, then run emulator stop again.`]
+      return [`${unresolvedRecovery.error}; nothing else was removed.`]
     }
   }
   if (device === 'ledger') {

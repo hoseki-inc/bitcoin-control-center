@@ -584,9 +584,9 @@ export function bridgeRecordFile(paths: RunPaths): string {
 }
 
 export const UnresolvedTrezorBridgeSchema = z.object({
-  name: z.literal('trezor-bridge'),
+  name: z.literal('trezor-bridge').default('trezor-bridge'),
   pid: z.number().int().positive(),
-  startedAt: z.string().nullable(),
+  startedAt: z.string().nullable().default(null),
   detail: z.string(),
   recordedAt: z.string(),
 })
@@ -601,12 +601,33 @@ export function unresolvedTrezorBridgeFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-bridge-unresolved.json')
 }
 
+function formatGroupMembers(rows: readonly ScopedProcessRow[]): string {
+  return rows.map((row) => `PID ${row.pid} (started ${row.lstart})`).join(', ')
+}
+
+function probeLeaderEsrch(pid: number): 'esrch' | 'alive' | 'unknown' {
+  try {
+    process.kill(pid, 0)
+    return 'alive'
+  } catch (error) {
+    if (parseUnknown(NoSuchProcessSchema, error).isOk()) {
+      return 'esrch'
+    }
+    if (parseUnknown(NotPermittedSchema, error).isOk()) {
+      return 'alive'
+    }
+    return 'unknown'
+  }
+}
+
+export interface UnresolvedBridgeDeps {
+  stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
+  readGroupSnapshot?: (leader: number) => ScopedProcessSnapshot
+}
+
 export async function resolveUnresolvedTrezorBridge(
   paths: RunPaths,
-  deps: {
-    stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
-    probeStartTime?: (pid: number) => string | null
-  } = {},
+  deps: UnresolvedBridgeDeps = {},
 ): Promise<{ ok: true; stopped?: RecordedProcess } | { ok: false; error: string }> {
   const file = unresolvedTrezorBridgeFile(paths)
   const record = readJsonFile(UnresolvedTrezorBridgeSchema, file)
@@ -617,24 +638,62 @@ export async function resolveUnresolvedTrezorBridge(
     return { ok: false, error: `trezor-bridge recovery record is unreadable (${invalidMessage(record)})` }
   }
   const { name, pid, startedAt } = record.value
-  if (startedAt === null) {
-    const alive = (deps.probeStartTime ?? processStartTime)(pid)
-    if (alive === null) {
+  const snap = (deps.readGroupSnapshot ?? readScopedGroupSnapshot)(pid)
+  if (!snap.ok) {
+    return {
+      ok: false,
+      error: `trezor-bridge recovery (PGID ${pid}): ${snap.detail}; confirm whether any process in PGID ${pid} is the Trezor bridge before stopping it, or delete ${file}`,
+    }
+  }
+  const leaderRow = snap.rows.find((row) => row.pid === pid)
+  const liveMembers = snap.rows.filter((row) => row.pgid === pid && !row.stat.startsWith('Z'))
+
+  if (leaderRow !== undefined) {
+    if (startedAt !== null && leaderRow.lstart !== startedAt) {
       rmSync(file, { force: true })
       return { ok: true }
     }
+    if (leaderRow.stat.startsWith('Z')) {
+      if (liveMembers.length === 0) {
+        rmSync(file, { force: true })
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        error: `trezor-bridge recovery (PGID ${pid}): leader is a zombie and group still has live members [${formatGroupMembers(liveMembers)}]; confirm whether they are the Trezor bridge before stopping them, or delete ${file}`,
+      }
+    }
+    if (startedAt === null) {
+      const listed = liveMembers.length > 0 ? liveMembers : [leaderRow]
+      return {
+        ok: false,
+        error: `trezor-bridge recovery (PGID ${pid}): start time was not recorded and live processes exist [${formatGroupMembers(listed)}]; confirm whether they are the Trezor bridge before stopping them, or delete ${file}`,
+      }
+    }
+    const recorded: RecordedProcess = { name, pid, startedAt }
+    const outcome = await (deps.stopProcess ?? stopProcess)(recorded)
+    if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+      return { ok: false, error: `trezor-bridge (PGID ${pid}): ${outcome.detail}` }
+    }
+    rmSync(file, { force: true })
+    return { ok: true, stopped: recorded }
+  }
+
+  const leaderState = probeLeaderEsrch(pid)
+  if (leaderState !== 'esrch') {
     return {
       ok: false,
-      error: `trezor-bridge (unresolved PID ${pid}): start time was not captured, refusing to signal a potentially reused PID`,
+      error: `trezor-bridge recovery (PGID ${pid}): leader probe was inconclusive (${leaderState}); confirm whether any process in PGID ${pid} is the Trezor bridge before stopping it, or delete ${file}`,
     }
   }
-  const recorded: RecordedProcess = { name, pid, startedAt }
-  const outcome = await (deps.stopProcess ?? stopProcess)(recorded)
-  if (outcome.state === 'unknown' || outcome.state === 'still-running') {
-    return { ok: false, error: `trezor-bridge (unresolved PID ${pid}): ${outcome.detail}` }
+  if (liveMembers.length === 0) {
+    rmSync(file, { force: true })
+    return { ok: true }
   }
-  rmSync(file, { force: true })
-  return { ok: true, stopped: recorded }
+  return {
+    ok: false,
+    error: `trezor-bridge recovery (PGID ${pid}): leader exited but group still has live members [${formatGroupMembers(liveMembers)}] whose ownership cannot be proven; confirm whether they are the Trezor bridge before stopping them, or delete ${file}`,
+  }
 }
 
 /** Where a Trezor emulator's container token and API port are stored, readable only by this user. */
@@ -2549,7 +2608,7 @@ export async function discardContainer(
 
 export interface CleanupDeps {
   stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
-  probeStartTime?: (pid: number) => string | null
+  readGroupSnapshot?: (leader: number) => ScopedProcessSnapshot
   removeContainer?: (containerId: string, daemon: DockerDaemon | undefined) => ContainerRemoveResult
   docker?: DockerCommandRunner
   evidenceRoot?: string
@@ -2655,7 +2714,7 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
   }
   const unresolvedBridge = await resolveUnresolvedTrezorBridge(paths, {
     stopProcess: stop,
-    probeStartTime: deps.probeStartTime,
+    readGroupSnapshot: deps.readGroupSnapshot,
   })
   if (!unresolvedBridge.ok) {
     trezorBridgeUnresolved = true
