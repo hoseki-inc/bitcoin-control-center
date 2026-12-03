@@ -81,12 +81,16 @@
     "@emotion/cache": "11.14.0",
     "@ladle/react": "5.1.1",
     "@oxlint/plugins": "1.94.0",
+    "@trezor/connect-common": "10.0.1",
+    "@trezor/protobuf": "10.0.1",
+    "@trezor/schema-utils": "10.0.1",
     "@types/jsdom": "30.0.0",
     "@types/node": "22.20.1",
     "@types/qrcode": "1.5.6",
     "@types/react": "18.3.31",
     "@types/react-dom": "18.3.7",
     "@types/w3c-web-hid": "1.0.7",
+    "@types/ws": "8.18.2",
     "@typescript-eslint/eslint-plugin": "8.73.0",
     "@typescript-eslint/parser": "8.73.0",
     "@typescript/native": "npm:typescript@7.0.2",
@@ -113,7 +117,8 @@
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "vite": "8.3.8",
     "vite-plugin-node-polyfills": "0.28.0",
-    "vitest": "5.1.1"
+    "vitest": "5.1.1",
+    "ws": "8.21.0"
   },
   "lint-staged": {
     "*": [

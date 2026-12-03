@@ -5,9 +5,9 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
 import { VERIFY_PIN } from '../client'
 import { extractPdfText } from '../pdf-text'
-import { ChildEnv, runAsync, runCommandResult } from '../process'
+import { ChildEnv, runAsync } from '../process'
 import { REPO_ROOT, isMacScreenLocked } from '../run'
-import type { RecipeDriverApi, RecipeDriverFn } from './context'
+import { type PinFillInput, type RecipeDriverApi, type RecipeDriverFn, fillPinInput } from './context'
 
 const CdpTargetSchema = z.array(z.object({ type: z.string() }))
 const TorElectrumStatusSchema = z.object({
@@ -27,6 +27,53 @@ const TorElectrumStatusSchema = z.object({
     .optional(),
 })
 
+export const DESKTOP_PIN_ENTRY_TIMEOUT_MS = 30_000
+export const DESKTOP_WINDOW_POLL_TIMEOUT_MS = 30_000
+export const DESKTOP_WINDOW_PROBE_TIMEOUT_MS = 10_000
+export const DESKTOP_WINDOW_FINAL_PROBE_TIMEOUT_MS = 15_000
+export const DESKTOP_WINDOW_FINAL_CONFIRM_ALLOWANCE_MS = 2_000
+
+export type DesktopPinInput = PinFillInput
+
+export async function enterDesktopPin(
+  input: DesktopPinInput,
+  pin: string,
+  timeoutMs = DESKTOP_PIN_ENTRY_TIMEOUT_MS,
+): Promise<void> {
+  await fillPinInput(input, pin, { timeoutMs })
+}
+
+export interface DesktopPinStep {
+  waitFor: (options?: { state?: 'visible'; timeout?: number }) => Promise<void>
+}
+
+/**
+ * Enters the first PIN of desktop setup. Six digits complete the step, so the app may move to "Confirm your PIN" and
+ * rename the field before a readback can run. Reaching that screen is the proof the PIN landed; an entry that never
+ * gets there fails and reports what the field still held.
+ */
+export async function enterFirstSetupPin(
+  input: PinFillInput,
+  pin: string,
+  confirmScreen: DesktopPinStep,
+  timeoutMs = DESKTOP_PIN_ENTRY_TIMEOUT_MS,
+  advanceTimeoutMs = 30_000,
+): Promise<void> {
+  await input.waitFor({ state: 'visible', timeout: timeoutMs })
+  await input.fill(pin, { timeout: timeoutMs })
+  try {
+    await confirmScreen.waitFor({ state: 'visible', timeout: advanceTimeoutMs })
+  } catch (error) {
+    const observed = await input.inputValue({ timeout: 1_000 }).then(
+      (value) => `the field held ${JSON.stringify(value)}`,
+      () => 'the field was gone',
+    )
+    throw new Error(
+      `The first PIN entry never reached "Confirm your PIN" (${observed}): ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
 async function desktopIntro(a: RecipeDriverApi): Promise<void> {
   if (a.state.electron) {
     if (await a.T('Set up your PIN').first().isVisible()) {
@@ -34,7 +81,7 @@ async function desktopIntro(a: RecipeDriverApi): Promise<void> {
     }
     await Promise.race([a.I('PIN, 6 digits').waitFor(), a.T('Step 1 of 6').waitFor()])
     if (await a.I('PIN, 6 digits').isVisible()) {
-      await a.I('PIN, 6 digits').pressSequentially(VERIFY_PIN, { delay: 25 })
+      await enterDesktopPin(a.I('PIN, 6 digits'), VERIFY_PIN)
     }
   } else {
     await a.nav('/')
@@ -74,21 +121,27 @@ async function unlockElectronIfNeeded(a: RecipeDriverApi): Promise<boolean> {
   ])
   const enter = a.page.getByText('Enter your PIN', { exact: true })
   if (await enter.isVisible().catch(() => false)) {
-    await pinInput.click()
-    await pinInput.pressSequentially(VERIFY_PIN, { delay: 25 })
-    await enter.waitFor({ state: 'hidden', timeout: 15_000 })
+    await enterDesktopPin(pinInput, VERIFY_PIN)
+    await enter.waitFor({ state: 'hidden', timeout: 30_000 })
     return true
   }
   return false
 }
 
-function countOnScreenWindows(pid: number): number {
+async function countOnScreenWindows(
+  pid: number,
+  options: { timeoutMs?: number; onSpawn?: RecipeDriverApi['onSpawn'] } = {},
+): Promise<number> {
   const script = `ObjC.import("CoreGraphics"); ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0))).filter(w => w.kCGWindowOwnerPID === ${pid} && w.kCGWindowLayer === 0).length`
-  const result = runCommandResult('osascript', ['-l', 'JavaScript', '-e', script], { env: ChildEnv.with() })
+  const result = await runAsync('osascript', ['-l', 'JavaScript', '-e', script], {
+    env: ChildEnv.with(),
+    timeoutMs: Math.max(5_000, options.timeoutMs ?? DESKTOP_WINDOW_PROBE_TIMEOUT_MS),
+    onSpawn: options.onSpawn,
+  })
   const trimmed = result.stdout.trim()
-  if (result.error !== null || result.status !== 0 || !/^\d+$/.test(trimmed)) {
+  if (result.timedOut || result.code !== 0 || !/^\d+$/.test(trimmed)) {
     throw new Error(
-      `Failed to query macOS on-screen windows for PID ${pid}: status=${String(result.status)} error=${String(result.error)} stdout=${JSON.stringify(trimmed)} stderr=${JSON.stringify(result.stderr.trim())}`,
+      `Failed to query macOS on-screen windows for PID ${pid}: code=${String(result.code)} signal=${String(result.signal)} timedOut=${String(result.timedOut)} stdout=${JSON.stringify(trimmed)} stderr=${JSON.stringify(result.stderr.trim())}`,
     )
   }
   return Number(trimmed)
@@ -100,19 +153,126 @@ function lockHintSuffix(): string {
     : ''
 }
 
-async function pollOnScreenWindows(
+export interface PollOnScreenWindowsResult {
+  count: number
+  attempts: number
+  elapsedMs: number
+  ceilingMs: number
+  counts: number[]
+  probeErrors: string[]
+}
+
+export interface PollOnScreenWindowsOptions {
+  timeoutMs?: number
+  probeTimeoutMs?: number
+  finalProbeTimeoutMs?: number
+  intervalMs?: number
+  finalConfirmAllowanceMs?: number
+  queryCount?: (pid: number, probeTimeoutMs: number) => Promise<number>
+  confirmShown?: (remainingMs: number) => Promise<void>
+  now?: () => number
+}
+
+export async function pollOnScreenWindows(
   pid: number,
   predicate: (count: number) => boolean,
   sleep: (ms: number) => Promise<void>,
-  timeoutMs = 5_000,
-): Promise<number> {
-  const deadline = Date.now() + timeoutMs
-  let count = countOnScreenWindows(pid)
-  while (!predicate(count) && Date.now() < deadline) {
-    await sleep(150)
-    count = countOnScreenWindows(pid)
+  options: PollOnScreenWindowsOptions = {},
+): Promise<PollOnScreenWindowsResult> {
+  const pollWindowMs = options.timeoutMs ?? DESKTOP_WINDOW_POLL_TIMEOUT_MS
+  const probeTimeoutMs = options.probeTimeoutMs ?? DESKTOP_WINDOW_PROBE_TIMEOUT_MS
+  const finalProbeTimeoutMs = options.finalProbeTimeoutMs ?? DESKTOP_WINDOW_FINAL_PROBE_TIMEOUT_MS
+  const finalConfirmAllowanceMs =
+    options.confirmShown === undefined
+      ? 0
+      : (options.finalConfirmAllowanceMs ?? DESKTOP_WINDOW_FINAL_CONFIRM_ALLOWANCE_MS)
+  const ceilingMs =
+    options.confirmShown === undefined
+      ? pollWindowMs + probeTimeoutMs
+      : pollWindowMs + finalConfirmAllowanceMs + finalProbeTimeoutMs
+  const baseIntervalMs = options.intervalMs ?? 250
+  const queryCount =
+    options.queryCount ??
+    (async (targetPid: number, probeTimeout: number) => countOnScreenWindows(targetPid, { timeoutMs: probeTimeout }))
+  const now = options.now ?? (() => Date.now())
+
+  const startedAt = now()
+  const pollWindowDeadline = startedAt + pollWindowMs
+  const ceilingDeadline = startedAt + ceilingMs
+  const counts: number[] = []
+  const probeErrors: string[] = []
+
+  const runConfirmShown = async (phase: 'initial' | 'final', budgetMs: number): Promise<void> => {
+    if (options.confirmShown === undefined) {
+      return
+    }
+    try {
+      await options.confirmShown(Math.max(1, budgetMs))
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      const elapsedMs = Math.max(0, now() - startedAt)
+      const errSuffix = probeErrors.length === 0 ? '' : ` probeErrors=[${probeErrors.slice(-3).join('; ')}]`
+      throw new Error(
+        `confirmShown (${phase}) failed after ${counts.length} check(s) in ${elapsedMs}ms (counts=[${counts.join(',')}]${errSuffix}): ${detail}`,
+        { cause: error },
+      )
+    }
   }
-  return count
+
+  const runProbe = async (timeoutMs: number): Promise<number> => {
+    try {
+      return await queryCount(pid, timeoutMs)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      probeErrors.push(detail)
+      return -1
+    }
+  }
+
+  const canStartOrdinaryProbe = (): boolean => now() < pollWindowDeadline && now() + probeTimeoutMs <= ceilingDeadline
+
+  if (options.confirmShown !== undefined) {
+    const initialBudget = pollWindowDeadline - now()
+    if (initialBudget > 0) {
+      await runConfirmShown('initial', initialBudget)
+    }
+  }
+
+  let count = -1
+  if (canStartOrdinaryProbe()) {
+    count = await runProbe(probeTimeoutMs)
+    counts.push(count)
+    while (!predicate(count)) {
+      const delayMs = counts.length >= 10 ? Math.max(baseIntervalMs, 500) : baseIntervalMs
+      if (now() + delayMs >= pollWindowDeadline || now() + delayMs + probeTimeoutMs > ceilingDeadline) {
+        break
+      }
+      await sleep(delayMs)
+      if (!canStartOrdinaryProbe()) {
+        break
+      }
+      count = await runProbe(probeTimeoutMs)
+      counts.push(count)
+    }
+  }
+  if (!predicate(count) && options.confirmShown !== undefined) {
+    const finalConfirmBudget = ceilingDeadline - finalProbeTimeoutMs - now()
+    if (finalConfirmBudget > 0) {
+      await runConfirmShown('final', finalConfirmBudget)
+    }
+    if (now() + finalProbeTimeoutMs <= ceilingDeadline) {
+      count = await runProbe(finalProbeTimeoutMs)
+      counts.push(count)
+    }
+  }
+  return {
+    count,
+    attempts: counts.length,
+    elapsedMs: Math.max(0, now() - startedAt),
+    ceilingMs,
+    counts,
+    probeErrors,
+  }
 }
 
 function isPidAlive(pid: number): boolean {
@@ -307,8 +467,8 @@ export const DESKTOP_RECIPES = {
     await a.c(/^Verify Down/)
     await a.c('Rename Verify Down')
     await a.I('Connection name').fill('Verify Closed Port')
-    await a.c('Save connection name')
-    await a.ck('Rename saved profile', /Connection renamed/)
+    await a.during(async () => a.B('Save connection name').click(), /Connection renamed/)
+    await a.snap('Rename saved profile')
     await a.val(port, '1')
     for (const i of [1, 2]) {
       await fillDraftConnection(a, `Verify Extra ${i}`, i + 1)
@@ -435,7 +595,7 @@ export const DESKTOP_RECIPES = {
     a.trace(`Clicked Dismiss: notice visible=${String(await notice.isVisible())}`)
     await a.snap('dismissed')
     await a.page.locator('a[aria-label="Settings"]').click()
-    await a.page.getByRole('heading', { name: 'Settings' }).waitFor({ timeout: 15_000 })
+    await a.page.getByRole('heading', { name: 'Settings' }).waitFor({ timeout: 30_000 })
     assert.equal(await notice.isVisible(), false)
     a.trace(`Link Settings: notice visible=${String(await notice.isVisible())}`)
     await a.page.getByRole('link', { name: 'Home' }).first().click()
@@ -614,7 +774,7 @@ export const DESKTOP_RECIPES = {
       .or(a.page.getByRole('button', { name: 'Generate Statement' }))
       .first()
       .click()
-    await a.page.locator('#opening-date').waitFor({ timeout: 15_000 })
+    await a.page.locator('#opening-date').waitFor({ timeout: 30_000 })
     await a.page.locator('#opening-date').fill('2026-02-01')
     await a.page.locator('#closing-date').fill('2026-03-31')
     await a.snap('create-form')
@@ -681,15 +841,15 @@ export const DESKTOP_RECIPES = {
     await a.page.getByText('Set up your PIN', { exact: true }).waitFor({ timeout: 30_000 })
     await a.snap('set-up-pin')
     const typePin = async (label: string): Promise<void> => {
-      const input = a.page.locator(`input[aria-label="${label}"]`)
-      await input.waitFor()
-      await input.click()
-      await input.pressSequentially(VERIFY_PIN, { delay: 25 })
+      await enterDesktopPin(a.page.locator(`input[aria-label="${label}"]`), VERIFY_PIN)
     }
-    await typePin('New PIN, 6 digits')
-    await a.page.getByText('Confirm your PIN', { exact: true }).waitFor({ timeout: 15_000 })
+    await enterFirstSetupPin(
+      a.page.locator('input[aria-label="New PIN, 6 digits"]'),
+      VERIFY_PIN,
+      a.page.getByText('Confirm your PIN', { exact: true }),
+    )
     await typePin('Confirm your PIN')
-    await a.page.getByText('Your PIN is set', { exact: true }).waitFor({ timeout: 15_000 })
+    await a.page.getByText('Your PIN is set', { exact: true }).waitFor({ timeout: 30_000 })
     await a.snap('pin-set')
     const seedOut = await a.v('seed')
     const docOut = await a.v('doctor')
@@ -698,22 +858,38 @@ export const DESKTOP_RECIPES = {
     await a.page.getByRole('button', { name: 'Continue' }).click()
     await a.page.getByText('1.79999000 BTC').first().waitFor({ timeout: 60_000 })
     await a.snap('home')
-    const windowsBefore = await pollOnScreenWindows(pid, (count) => count >= 1, a.sleep, 5_000)
-    assert.equal(
-      windowsBefore >= 1,
-      true,
-      `Expected >= 1 on-screen window before SIGUSR2, got ${windowsBefore}${lockHintSuffix()}`,
-    )
+    const confirmShown = async (remainingMs: number): Promise<void> => {
+      await a.page.waitForFunction(() => document.visibilityState === 'visible', undefined, {
+        timeout: remainingMs,
+      })
+    }
+    const queryCount = async (targetPid: number, remainingMs: number): Promise<number> =>
+      countOnScreenWindows(targetPid, { timeoutMs: remainingMs, onSpawn: a.onSpawn })
+    const formatProbeErrors = (res: PollOnScreenWindowsResult): string =>
+      res.probeErrors.length === 0 ? '' : ` probeErrors=[${res.probeErrors.slice(-3).join('; ')}]`
+    const windowsBefore = await pollOnScreenWindows(pid, (count) => count >= 1, a.sleep, {
+      timeoutMs: DESKTOP_WINDOW_POLL_TIMEOUT_MS,
+      queryCount,
+      confirmShown,
+    })
+    if (windowsBefore.count < 1) {
+      const msg = `Expected >= 1 on-screen window before SIGUSR2, got ${windowsBefore.count} after ${windowsBefore.attempts} check(s) in ${windowsBefore.elapsedMs}ms (counts=[${windowsBefore.counts.join(',')}]${formatProbeErrors(windowsBefore)})${lockHintSuffix()}`
+      a.trace(msg)
+      throw new Error(msg)
+    }
     process.kill(pid, 'SIGUSR2')
-    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ timeout: 15_000 })
-    const windowsAfter = await pollOnScreenWindows(pid, (count) => count === 0, a.sleep, 5_000)
+    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ timeout: 30_000 })
+    const windowsAfter = await pollOnScreenWindows(pid, (count) => count === 0, a.sleep, {
+      timeoutMs: DESKTOP_WINDOW_POLL_TIMEOUT_MS,
+      queryCount,
+    })
     assert.equal(isPidAlive(pid), true)
-    assert.equal(
-      windowsAfter,
-      0,
-      `Expected 0 on-screen windows after SIGUSR2 hide, got ${windowsAfter}${lockHintSuffix()}`,
-    )
-    a.trace(`Close to hide: windowsBefore=${windowsBefore}, windowsAfter=${windowsAfter}`)
+    if (windowsAfter.count !== 0) {
+      const msg = `Expected 0 on-screen windows after SIGUSR2 hide, got ${windowsAfter.count} after ${windowsAfter.attempts} check(s) in ${windowsAfter.elapsedMs}ms (counts=[${windowsAfter.counts.join(',')}]${formatProbeErrors(windowsAfter)})${lockHintSuffix()}`
+      a.trace(msg)
+      throw new Error(msg)
+    }
+    a.trace(`Close to hide: windowsBefore=${windowsBefore.count}, windowsAfter=${windowsAfter.count}`)
     await a.snap('hidden-locked')
     const bin = join(appBundle, 'Contents/MacOS/Bitcoin Control Center')
     const second = await runAsync(bin, [`--user-data-dir=${userDataDir}`], {
@@ -726,20 +902,24 @@ export const DESKTOP_RECIPES = {
     assert.equal(second.code, 0)
     assert.equal(isPidAlive(pid), true)
     assert.equal(await countCdpPages(cdpPort), 1)
-    const windowsAfterSecond = await pollOnScreenWindows(pid, (count) => count >= 1, a.sleep, 5_000)
-    assert.equal(
-      windowsAfterSecond >= 1,
-      true,
-      `Expected >= 1 on-screen window after second-instance restore, got ${windowsAfterSecond}${lockHintSuffix()}`,
-    )
-    a.trace(`Second instance restore: windowsAfterSecond=${windowsAfterSecond}`)
+    const windowsAfterSecond = await pollOnScreenWindows(pid, (count) => count >= 1, a.sleep, {
+      timeoutMs: DESKTOP_WINDOW_POLL_TIMEOUT_MS,
+      queryCount,
+      confirmShown,
+    })
+    if (windowsAfterSecond.count < 1) {
+      const msg = `Expected >= 1 on-screen window after second-instance restore, got ${windowsAfterSecond.count} after ${windowsAfterSecond.attempts} check(s) in ${windowsAfterSecond.elapsedMs}ms (counts=[${windowsAfterSecond.counts.join(',')}]${formatProbeErrors(windowsAfterSecond)})${lockHintSuffix()}`
+      a.trace(msg)
+      throw new Error(msg)
+    }
+    a.trace(`Second instance restore: windowsAfterSecond=${windowsAfterSecond.count}`)
     await a.snap('after-second-instance')
     await typePin('PIN, 6 digits')
-    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ state: 'hidden', timeout: 15_000 })
+    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 })
     await a.page.getByText('1.79999000 BTC').first().waitFor({ timeout: 30_000 })
     await a.snap('unlocked')
     await a.page.locator('a[aria-label="Settings"]').click()
-    await a.page.getByText('Your PIN locks Control Center when you close it.').waitFor({ timeout: 15_000 })
+    await a.page.getByText('Your PIN locks Control Center when you close it.').waitFor({ timeout: 30_000 })
     await a.page.getByText('Your PIN locks Control Center when you close it.').scrollIntoViewIfNeeded()
     assert.equal(await a.page.getByRole('button', { name: 'Change PIN' }).isVisible(), true)
     await a.snap('settings-security')

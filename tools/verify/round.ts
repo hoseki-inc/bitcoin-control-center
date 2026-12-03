@@ -1,6 +1,12 @@
 import { resolve } from 'node:path'
 import { readArgs } from './args'
-import { RoundUsageError, formatDuration, runVerificationRound } from './round-runner'
+import {
+  RoundUsageError,
+  detectHostLaneCaps,
+  formatDuration,
+  resolveLaneConcurrency,
+  runVerificationRound,
+} from './round-runner'
 import { EVIDENCE_ROOT, checkId, newRunId } from './run'
 
 const { values } = readArgs({
@@ -8,6 +14,7 @@ const { values } = readArgs({
   out: { type: 'string' },
   'web-concurrency': { type: 'string' },
   'ledger-concurrency': { type: 'string' },
+  'trezor-concurrency': { type: 'string' },
   'electron-concurrency': { type: 'string' },
   compare: { type: 'string' },
   only: { type: 'string' },
@@ -21,9 +28,9 @@ const { values } = readArgs({
   'inject-watchdog-ms': { type: 'string' },
 })
 
-function parsePositiveInt(raw: string | undefined, fallback: number, flag: string): number {
+function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {
   if (raw === undefined) {
-    return fallback
+    return undefined
   }
   const value = Number(raw)
   if (!Number.isInteger(value) || value < 1 || value > 16) {
@@ -47,9 +54,18 @@ function parseOptionalMs(raw: string | undefined, flag: string): number | undefi
 
 const prefix = checkId('Prefix', values.prefix ?? `round-${newRunId()}`)
 const outDir = resolve(values.out ?? resolve(EVIDENCE_ROOT, prefix))
-const webConcurrency = parsePositiveInt(values['web-concurrency'], 6, '--web-concurrency')
-const ledgerConcurrency = parsePositiveInt(values['ledger-concurrency'], 3, '--ledger-concurrency')
-const electronConcurrency = parsePositiveInt(values['electron-concurrency'], 2, '--electron-concurrency')
+const laneCapsInfo = resolveLaneConcurrency(detectHostLaneCaps(), {
+  web: parseOptionalPositiveInt(values['web-concurrency'], '--web-concurrency'),
+  ledger: parseOptionalPositiveInt(values['ledger-concurrency'], '--ledger-concurrency'),
+  trezor: parseOptionalPositiveInt(values['trezor-concurrency'], '--trezor-concurrency'),
+  electron: parseOptionalPositiveInt(values['electron-concurrency'], '--electron-concurrency'),
+})
+const {
+  web: webConcurrency,
+  ledger: ledgerConcurrency,
+  trezor: trezorConcurrency,
+  electron: electronConcurrency,
+} = laneCapsInfo.resolved
 const onlyRecipes =
   values.only === undefined
     ? undefined
@@ -65,7 +81,9 @@ try {
     outDir,
     webConcurrency,
     ledgerConcurrency,
+    trezorConcurrency,
     electronConcurrency,
+    laneCapsInfo,
     compareBaselinePath: values.compare === undefined ? undefined : resolve(values.compare),
     onlyRecipes,
     skipGates: values['skip-gates'] === true,
@@ -103,6 +121,20 @@ console.log(
 if (summary.partialReasons.length > 0) {
   console.log(`Scope:  PARTIAL (${summary.partialReasons.join('; ')})`)
 }
+if (summary.laneCaps !== undefined) {
+  const { inputs, defaults, resolved } = summary.laneCaps
+  console.log(
+    `Lanes:  web=${resolved.web} ledger=${resolved.ledger} electron=${resolved.electron} (host cpus=${inputs.cpus}, dockerCpus=${inputs.dockerCpus} [${inputs.dockerCpusSource}], defaults=${defaults.web}/${defaults.ledger}/${defaults.electron})`,
+  )
+}
+if (summary.lowHeadroomJourneys !== undefined && summary.lowHeadroomJourneys.length > 0) {
+  console.log('\nLow-headroom journeys (<25% headroom, report only):')
+  for (const item of summary.lowHeadroomJourneys) {
+    console.log(
+      `  - ${item.run} ${item.recipe} (${item.variant}): ${(item.elapsedMs / 1_000).toFixed(1)}s / ${(item.budgetMs / 1_000).toFixed(0)}s (headroom ${item.headroomPct.toFixed(1)}%)`,
+    )
+  }
+}
 console.log('\nPhase timings:')
 for (const timing of summary.phaseTimings) {
   console.log(`  - ${timing.phase}: ${formatDuration(timing.durationMs)}`)
@@ -124,6 +156,12 @@ if (summary.live !== null) {
   )
 }
 console.log(`\nParity report: ${resolve(summary.outDir, 'parity.md')}`)
+if (summary.pendingCoverage.length > 0) {
+  console.log('\nPending coverage (not counted as PASS):')
+  for (const item of summary.pendingCoverage) {
+    console.log(`  - PENDING: ${item}`)
+  }
+}
 if (!parity.ok) {
   console.error('\nParity / round failures:')
   for (const failure of parity.failures) {

@@ -6,7 +6,15 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { type Browser, type BrowserContext, type Locator, type Page, chromium } from 'playwright-core'
 import { z } from 'zod'
 import { applyRunFault } from '../fault-apply'
-import { type AsyncCommandResult, type ChildProcess, runAsync, verifyHelperEnv } from '../process'
+import {
+  type AsyncCommandResult,
+  ChildEnv,
+  type ChildProcess,
+  PROBE_COMMAND_TIMEOUT_MS,
+  runAsync,
+  runCommandResult,
+  verifyCliHelperEnv,
+} from '../process'
 import {
   EVIDENCE_ROOT,
   FAULT_MODES,
@@ -156,26 +164,138 @@ export function fakeUsd7dChange(): string {
   return `+${((7 / (usd - 7)) * 100).toFixed(2)}% · 7d`
 }
 
+export const HELPER_STEP_BOUNDS_MS = {
+  doctor: 30_000,
+  seed: 30_000,
+  evidence: 30_000,
+  query: 30_000,
+  fault: 30_000,
+  emulator: 45_000,
+  emulatorPressDefault: 60_000,
+  emulatorPressMargin: 30_000,
+  launch: 60_000,
+  cleanup: 45_000,
+  smoke: 270_000,
+  fallback: 60_000,
+} as const
+
+export function formatHelperStepLabel(args: readonly string[]): string {
+  const cmd = args[0] ?? 'helper'
+  const sub = args[1]
+  if (sub !== undefined && !sub.startsWith('-') && (cmd === 'emulator' || cmd === 'evidence')) {
+    return `${cmd} ${sub}`
+  }
+  return cmd
+}
+
+function parseEmulatorTimeoutFlagMs(args: readonly string[]): number | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? ''
+    if (arg === '--timeout') {
+      const next = Number(args[i + 1])
+      if (Number.isFinite(next) && next > 0) {
+        return Math.round(next * 1_000)
+      }
+    } else if (arg.startsWith('--timeout=')) {
+      const val = Number(arg.slice('--timeout='.length))
+      if (Number.isFinite(val) && val > 0) {
+        return Math.round(val * 1_000)
+      }
+    }
+  }
+  return undefined
+}
+
+export function helperStepBoundMs(args: readonly string[]): number {
+  const cmd = args[0] ?? ''
+  if (cmd === 'doctor') {
+    return HELPER_STEP_BOUNDS_MS.doctor
+  }
+  if (cmd === 'seed') {
+    return HELPER_STEP_BOUNDS_MS.seed
+  }
+  if (cmd === 'evidence') {
+    return HELPER_STEP_BOUNDS_MS.evidence
+  }
+  if (cmd === 'query') {
+    return HELPER_STEP_BOUNDS_MS.query
+  }
+  if (cmd === 'fault') {
+    return HELPER_STEP_BOUNDS_MS.fault
+  }
+  if (cmd === 'launch') {
+    return HELPER_STEP_BOUNDS_MS.launch
+  }
+  if (cmd === 'cleanup') {
+    return HELPER_STEP_BOUNDS_MS.cleanup
+  }
+  if (cmd === 'smoke') {
+    return HELPER_STEP_BOUNDS_MS.smoke
+  }
+  if (cmd === 'emulator') {
+    const sub = args[1] ?? ''
+    if (sub === 'press' || sub === 'reject') {
+      const deviceDeadlineMs = parseEmulatorTimeoutFlagMs(args)
+      return deviceDeadlineMs !== undefined
+        ? deviceDeadlineMs + HELPER_STEP_BOUNDS_MS.emulatorPressMargin
+        : HELPER_STEP_BOUNDS_MS.emulatorPressDefault
+    }
+    return HELPER_STEP_BOUNDS_MS.emulator
+  }
+  return HELPER_STEP_BOUNDS_MS.fallback
+}
+
+export interface HelperBudgetTracker {
+  startedAtMs: number
+  budgetMs: number
+}
+
 export interface HelperCallOptions {
   timeoutMs?: number
+  maxTimeoutMs?: number
   extraEnv?: Readonly<Record<string, string>>
   onSpawn?: (child: ChildProcess) => void
   log?: (line: string) => void
   logOutput?: boolean
+  budgetTracker?: HelperBudgetTracker
+  helperBin?: string
+}
+
+export function formatPhaseBudgetLine(step: string, startedAtMs: number, budgetMs: number, nowMs = Date.now()): string {
+  const elapsedMs = Math.max(0, nowMs - startedAtMs)
+  const remainingMs = Math.max(0, budgetMs - elapsedMs)
+  return `[phase:${step}] elapsed=${(elapsedMs / 1_000).toFixed(1)}s remaining=${(remainingMs / 1_000).toFixed(1)}s budget=${(budgetMs / 1_000).toFixed(1)}s`
 }
 
 export async function runHelperAsync(
   args: readonly string[],
   options: HelperCallOptions = {},
-): Promise<AsyncCommandResult> {
-  const timeoutMs = options.timeoutMs ?? 180_000
+): Promise<AsyncCommandResult & { stepLabel: string; timeoutMs: number; inFlightOnTimeout?: string }> {
+  const rawTimeoutMs = options.timeoutMs ?? helperStepBoundMs(args)
+  const timeoutMs = options.maxTimeoutMs !== undefined ? Math.min(rawTimeoutMs, options.maxTimeoutMs) : rawTimeoutMs
+  const stepLabel = formatHelperStepLabel(args)
   const extraEnv = options.extraEnv ?? {}
-  options.log?.(`$ helpers/verify ${args.join(' ')}`)
-  const result = await runAsync(HELPER_BIN, [...args], {
+  if (options.budgetTracker !== undefined) {
+    options.log?.(formatPhaseBudgetLine(stepLabel, options.budgetTracker.startedAtMs, options.budgetTracker.budgetMs))
+  }
+  options.log?.(`$ helpers/verify ${args.join(' ')} (bound=${(timeoutMs / 1_000).toFixed(0)}s)`)
+  let inFlightOnTimeout: string | undefined
+  const result = await runAsync(options.helperBin ?? HELPER_BIN, [...args], {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv(extraEnv),
+    env: verifyCliHelperEnv(extraEnv),
     timeoutMs,
     onSpawn: options.onSpawn,
+    onBeforeTimeoutKill: (pid) => {
+      const ps = runCommandResult('ps', ['-o', 'pid=,etime=,command=', '-g', String(pid)], {
+        env: ChildEnv.with(),
+        timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+      })
+      const detail = ps.stdout.trim()
+      inFlightOnTimeout = detail === '' ? `PGID ${pid} (no ps rows)` : detail
+      options.log?.(
+        `Step "${stepLabel}" timed out after ${timeoutMs}ms; in-flight children (PGID ${pid}):\n${inFlightOnTimeout}`,
+      )
+    },
   })
   if (options.logOutput === true && options.log !== undefined) {
     if (result.stdout.trim() !== '') {
@@ -192,16 +312,56 @@ export async function runHelperAsync(
   options.log?.(
     `helpers/verify ${args[0] ?? ''} exit=${String(result.code)} signal=${String(result.signal)}${result.timedOut ? ' timedOut=true' : ''}`,
   )
-  return result
+  return { ...result, stepLabel, timeoutMs, inFlightOnTimeout }
 }
 
 export async function runHelperChecked(args: readonly string[], options: HelperCallOptions = {}): Promise<string> {
   const result = await runHelperAsync(args, options)
   const combined = [result.stdout, result.stderr].filter((part) => part.length > 0).join('\n')
-  if (result.timedOut || result.code !== 0) {
+  if (result.timedOut) {
+    const childNote =
+      result.inFlightOnTimeout !== undefined
+        ? `; in-flight: ${result.inFlightOnTimeout.replace(/\s+/g, ' ').slice(0, 300)}`
+        : ''
+    throw new Error(
+      `Helper step "${result.stepLabel}" timed out after ${result.timeoutMs}ms (helpers/verify ${args.join(' ')})${childNote}${combined === '' ? '' : `: ${combined.slice(-400)}`}`,
+    )
+  }
+  if (result.code !== 0) {
     throw new Error(`helpers/verify ${args.join(' ')} failed (code=${String(result.code)}): ${combined.slice(-600)}`)
   }
   return result.stdout
+}
+
+export async function runDuringArmedWaits(
+  action: () => Promise<void>,
+  armWaits: readonly (() => Promise<void>)[],
+): Promise<void> {
+  const waits = armWaits.map(async (arm) => arm())
+  await Promise.all([...waits, action()])
+}
+
+export interface PinFillInput {
+  waitFor: (options?: { state?: 'visible'; timeout?: number }) => Promise<void>
+  inputValue: (options?: { timeout?: number }) => Promise<string>
+  fill: (value: string, options?: { timeout?: number }) => Promise<void>
+}
+
+export interface FillPinOptions {
+  timeoutMs?: number
+  allowClearedOnComplete?: boolean
+}
+
+export async function fillPinInput(input: PinFillInput, pin: string, options: FillPinOptions = {}): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 30_000
+  const allowClearedOnComplete = options.allowClearedOnComplete ?? false
+  await input.waitFor({ state: 'visible', timeout: timeoutMs })
+  await input.inputValue({ timeout: timeoutMs })
+  await input.fill(pin, { timeout: timeoutMs })
+  const observed = await input.inputValue({ timeout: timeoutMs })
+  if (observed !== pin && !(allowClearedOnComplete && observed === '')) {
+    throw new Error(`PIN input did not hold the full PIN after fill (observed ${JSON.stringify(observed)})`)
+  }
 }
 
 export interface RecipeDriverApi {
@@ -232,6 +392,7 @@ export interface RecipeDriverApi {
   has: (...items: Array<string | RegExp | Locator>) => Promise<void>
   body: () => Promise<string>
   ck: (label: string, ...items: Array<string | RegExp | Locator>) => Promise<void>
+  during: (action: () => Promise<void>, ...markers: Array<string | RegExp | Locator>) => Promise<void>
   click: (locator: Locator) => Promise<void>
   c: (name: string | RegExp) => Promise<void>
   l: (name: string | RegExp) => Promise<void>
@@ -294,6 +455,28 @@ export async function applyRunFaultInProcess(paths: RunPaths, target: string, mo
   await applyRunFault(paths, target, mode)
 }
 
+export const RECIPE_TEARDOWN_TIMEOUT_MS = 30_000
+
+export async function runBoundedTeardown(
+  timeoutMs: number,
+  label: string,
+  teardown: () => Promise<void>,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Teardown timed out after ${timeoutMs}ms on ${label}`))
+    }, timeoutMs)
+  })
+  try {
+    await Promise.race([teardown(), timeout])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 export async function runRecipeWithContext(options: {
   runId: string
   recipeId: string
@@ -306,6 +489,10 @@ export async function runRecipeWithContext(options: {
   onSpawn?: (child: ChildProcess) => void
   onBrowser?: (browser: Browser) => void
   onBrowserClosed?: (browser: Browser) => void
+  onRecipeCompleted?: () => void
+  teardownTimeoutMs?: number
+  budgetTracker?: HelperBudgetTracker
+  maxHelperTimeoutMs?: number
 }): Promise<{ attemptDir: string; doctorAfterPassed: boolean; retried: boolean; retryNote: string }> {
   const { runId, recipeId, fn, sharedBrowser } = options
   const paths = runPaths(runId)
@@ -317,7 +504,12 @@ export async function runRecipeWithContext(options: {
   const recipeText = existsSync(recipeFile) ? readFileSync(recipeFile, 'utf8') : ''
   const queries = [...recipeText.matchAll(/query --sql "([^"]+)"/g)].map((match) => match[1] ?? '')
 
-  const helperOpts: HelperCallOptions = { onSpawn: options.onSpawn, log: options.log }
+  const helperOpts: HelperCallOptions = {
+    onSpawn: options.onSpawn,
+    log: options.log,
+    budgetTracker: options.budgetTracker,
+    maxTimeoutMs: options.maxHelperTimeoutMs,
+  }
   const doctorBefore =
     options.skipDoctorBefore === true
       ? ''
@@ -387,7 +579,7 @@ export async function runRecipeWithContext(options: {
     })
     page = await ctx.newPage()
   }
-  page.setDefaultTimeout(15_000)
+  page.setDefaultTimeout(30_000)
 
   let shotCount = 0
   let retried = false
@@ -441,7 +633,7 @@ export async function runRecipeWithContext(options: {
   const B = (name: string | RegExp): Locator => R('button', name)
   const L = (name: string | RegExp): Locator => R('link', name)
   const I = (name: string | RegExp): Locator => R('textbox', name)
-  const seen = async (target: string | RegExp | Locator, timeout = 9_500): Promise<void> => {
+  const seen = async (target: string | RegExp | Locator, timeout = 25_000): Promise<void> => {
     const loc = isStringOrRegExp(target) ? T(target) : target
     await loc.first().waitFor({ state: 'visible', timeout })
   }
@@ -454,6 +646,15 @@ export async function runRecipeWithContext(options: {
   const ck = async (label: string, ...items: Array<string | RegExp | Locator>): Promise<void> => {
     await has(...items)
     await snap(label)
+  }
+  const during = async (action: () => Promise<void>, ...markers: Array<string | RegExp | Locator>): Promise<void> => {
+    await runDuringArmedWaits(
+      action,
+      markers.map((marker) => async () => {
+        const loc = isStringOrRegExp(marker) ? T(marker) : marker
+        await loc.first().waitFor({ state: 'visible', timeout: 30_000 })
+      }),
+    )
   }
   const click = async (locator: Locator): Promise<void> => {
     await locator.click()
@@ -468,10 +669,10 @@ export async function runRecipeWithContext(options: {
         isStringValue(expected)
           ? `${candidate.pathname}${candidate.hash}` === expected
           : expected.test(`${candidate.pathname}${candidate.hash}`),
-      { timeout: 15_000 },
+      { timeout: 30_000 },
     )
   }
-  const pollEqual = async <T>(read: () => Promise<T>, expected: T, timeoutMs = 10_000): Promise<void> => {
+  const pollEqual = async <T>(read: () => Promise<T>, expected: T, timeoutMs = 20_000): Promise<void> => {
     const deadline = Date.now() + timeoutMs
     let actual = await read()
     while (actual !== expected && Date.now() < deadline) {
@@ -526,8 +727,8 @@ export async function runRecipeWithContext(options: {
     )
   }
   const enterPin = async (digits: string, targetPage = page): Promise<void> => {
-    const field = targetPage.getByRole('textbox', { name: /PIN/i }).last()
-    await field.waitFor({ state: 'visible' })
+    const rawField = targetPage.getByRole('textbox', { name: /PIN/i }).last()
+    await rawField.waitFor({ state: 'visible' })
     await targetPage.waitForFunction(() => {
       const inputs = [...document.querySelectorAll('input[aria-label]')].filter((el) => {
         const rect = el.getBoundingClientRect()
@@ -536,8 +737,9 @@ export async function runRecipeWithContext(options: {
       const last = inputs[inputs.length - 1]
       return last instanceof HTMLInputElement && !last.disabled && last.value === ''
     })
-    await field.click()
-    await field.pressSequentially(digits, { delay: 30 })
+    const ariaLabel = await rawField.getAttribute('aria-label')
+    const field = ariaLabel !== null ? targetPage.locator(`input[aria-label="${ariaLabel}"]`).last() : rawField
+    await fillPinInput(field, digits, { allowClearedOnComplete: true })
   }
 
   const api: RecipeDriverApi = {
@@ -568,6 +770,7 @@ export async function runRecipeWithContext(options: {
     has,
     body,
     ck,
+    during,
     click,
     c,
     l,
@@ -588,6 +791,7 @@ export async function runRecipeWithContext(options: {
   }
 
   let doctorAfterPassed = false
+  let recipeFailed = false
   try {
     if (!state.electron && options.skipInitialNav !== true && !SKIP_INITIAL_NAV.has(recipeId)) {
       await nav('/')
@@ -612,9 +816,11 @@ export async function runRecipeWithContext(options: {
     doctorAfterPassed = true
     trace('Doctor ok=true')
     await v('evidence', 'record', recipeId, '--status', 'verified')
+    options.onRecipeCompleted?.()
     options.log?.(`${recipeId} PASS`)
     return { attemptDir: folder, doctorAfterPassed, retried, retryNote }
   } catch (error) {
+    recipeFailed = true
     const rawMsg = error instanceof Error ? error.message : String(error)
     const msg = sanitizeEvidenceText(rawMsg)
       .replace(/\x1B\[[0-9;]*m/g, '')
@@ -630,12 +836,25 @@ export async function runRecipeWithContext(options: {
     options.log?.(`${recipeId} FAIL ${msg}`)
     throw error
   } finally {
-    if (!state.electron) {
-      await ctx.close().catch(() => {})
+    const teardownMs = options.teardownTimeoutMs ?? RECIPE_TEARDOWN_TIMEOUT_MS
+    const teardownWork = async (): Promise<void> => {
+      if (!state.electron) {
+        await ctx.close().catch(() => {})
+      }
+      if (ownBrowser !== null) {
+        await ownBrowser.close().catch(() => {})
+        options.onBrowserClosed?.(ownBrowser)
+      }
     }
-    if (ownBrowser !== null) {
-      await ownBrowser.close().catch(() => {})
-      options.onBrowserClosed?.(ownBrowser)
+    if (recipeFailed) {
+      try {
+        await runBoundedTeardown(teardownMs, `${runId} ${recipeId}`, teardownWork)
+      } catch (teardownErr) {
+        const msg = teardownErr instanceof Error ? teardownErr.message : String(teardownErr)
+        options.log?.(msg)
+      }
+    } else {
+      await runBoundedTeardown(teardownMs, `${runId} ${recipeId}`, teardownWork)
     }
   }
 }

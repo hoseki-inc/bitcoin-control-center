@@ -1,14 +1,30 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
-import { LEDGER_MAPPED_RECIPES, launchSpecForMappedRecipe } from './round-drivers/registry'
+import {
+  EMULATOR_DEVICE_RUNNERS,
+  LEDGER_MAPPED_RECIPES,
+  TREZOR_MAPPED_RECIPES,
+  implementedEmulatorDevices,
+  launchSpecForMappedRecipe,
+} from './round-drivers/registry'
 import { readRecipes } from './rules'
+import type { EmulatorDevice } from './run'
+
+export const IMPLEMENTED_EMULATOR_DEVICES: readonly EmulatorDevice[] =
+  implementedEmulatorDevices(EMULATOR_DEVICE_RUNNERS)
+
+export const PENDING_PACKAGED_SIGN_DEVICES: Readonly<Partial<Record<EmulatorDevice, string>>> = {}
+
+export function packagedSignRecipeFor(device: EmulatorDevice): string {
+  return `packaged-sign-${device}`
+}
 
 export type GateName = 'format' | 'oxlint' | 'lint' | 'check' | 'routes' | 'test'
 
 export const REQUIRED_GATES: readonly GateName[] = ['format', 'oxlint', 'lint', 'check', 'routes', 'test']
 
-export type RoundLane = 'web' | 'ledger' | 'electron'
+export type RoundLane = 'web' | 'ledger' | 'trezor' | 'electron'
 
 export type RoundPhaseKind = 'touched' | 'manual' | 'failure' | 'smoke' | 'regression' | 'shutdown'
 
@@ -88,6 +104,9 @@ export interface RunLedgerEntry {
   result: 'Verified' | 'Failed'
   reason: string
   durationMs: number
+  budgetMs?: number
+  headroomMs?: number
+  headroomPct?: number
   doctorPassed: boolean
   evidenceExists: boolean
   cleanupClean: boolean
@@ -98,6 +117,9 @@ export interface RunLedgerEntry {
   manualCliTranscriptOk?: boolean
   retried?: boolean
   retryNote?: string
+  hostStall?: boolean
+  spawns?: number
+  loadAvg1m?: number
   logFile: string
   time: string
 }
@@ -112,6 +134,9 @@ export interface LeftoversAuditResult {
   checkedPids: number
   stage4aClean?: boolean
   stage4aDetail?: string
+  decoyPort21335Bound?: boolean
+  decoyPort21335Connections?: number
+  decoyPort21335Note?: string
 }
 
 export interface RoundStampPair {
@@ -135,6 +160,7 @@ export interface RoundExecutionMeta {
   concurrency: {
     web: number
     ledger: number
+    trezor?: number
     electron: number
   }
 }
@@ -157,6 +183,8 @@ export interface RoundParityInput {
   expectedSkippedUnitTests?: number
   expectedLiveTests?: number
   baselineCounts?: ReadonlyMap<string, number>
+  pendingPackagedSignDevices?: Readonly<Partial<Record<EmulatorDevice, string>>>
+  implementedDevices?: readonly EmulatorDevice[]
 }
 
 export interface ParityRow {
@@ -165,7 +193,7 @@ export interface ParityRow {
   expected: string
   observed: string
   baseline: string
-  status: 'PASS' | 'FAIL' | 'PARTIAL'
+  status: 'PASS' | 'FAIL' | 'PARTIAL' | 'PENDING'
 }
 
 export interface RoundParityReport {
@@ -173,6 +201,7 @@ export interface RoundParityReport {
   fullRound: boolean
   verdict: RoundVerdict
   failures: string[]
+  pendingCoverage: string[]
   rows: ParityRow[]
   markdown: string
 }
@@ -228,7 +257,10 @@ export function loadMappedRecipeIds(): string[] {
   if (invalid.length > 0) {
     throw new Error(invalid.map((entry) => `${entry.id}: ${entry.problem ?? 'invalid'}`).join('\n'))
   }
-  return [...recipes.keys()].sort((a, b) => a.localeCompare(b))
+  return [...recipes.values()]
+    .filter((entry) => entry.driver !== 'agent')
+    .map((entry) => entry.id)
+    .sort((a, b) => a.localeCompare(b))
 }
 
 const PRIORITY_WEIGHTS = {
@@ -243,10 +275,15 @@ const PRIORITY_WEIGHTS = {
   'statement-details': 55,
   'home-price-chart-error': 52,
   'packaged-smoke': 48,
+  'packaged-sign-trezor': 110,
+  'packaged-sign-ledger': 110,
   'settings-security': 44,
   'portfolio-history': 43,
   'portfolio-monthly': 43,
   'hardware-test-page': 42,
+  'hardware-test-page-trezor': 42,
+  'add-trezor': 95,
+  'multisig-verify-trezor': 115,
   'notices-release': 41,
   'settings-electrum-tor': 41,
   'statement-pdf-download': 40,
@@ -281,7 +318,14 @@ export function laneForRecipe(recipe: string): RoundLane {
   if (LEDGER_MAPPED_RECIPES.has(recipe) || LEDGER_EXTRA_RECIPES.has(recipe)) {
     return 'ledger'
   }
-  if (recipe === 'packaged-smoke' || launchSpecForMappedRecipe(recipe).electron) {
+  if (TREZOR_MAPPED_RECIPES.has(recipe)) {
+    return 'trezor'
+  }
+  if (
+    recipe === 'packaged-smoke' ||
+    recipe.startsWith('packaged-sign-') ||
+    launchSpecForMappedRecipe(recipe).electron
+  ) {
     return 'electron'
   }
   return 'web'
@@ -296,6 +340,8 @@ export function buildRoundPlan(prefix: string, mappedRecipes: readonly string[])
   const specs: Array<{ recipe: string; variant: string; phase: RoundPhaseKind }> = [
     { recipe: 'add-ledger', variant: 'flex', phase: 'touched' },
     { recipe: 'add-ledger', variant: 'nanosp', phase: 'touched' },
+    { recipe: 'add-ledger', variant: 'nanox', phase: 'touched' },
+    { recipe: 'add-ledger', variant: 'stax', phase: 'touched' },
     { recipe: 'hardware-test-page', variant: 'touched', phase: 'touched' },
     { recipe: 'lifecycle', variant: 'restart', phase: 'touched' },
     { recipe: 'manual-flex', variant: 'flex', phase: 'manual' },
@@ -427,8 +473,8 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
   const fullRound = input.execution?.fullRound ?? input.skipGateChecks !== true
   const partialReasons = input.execution?.partialReasons ?? (fullRound ? [] : ['partial execution options active'])
   const minUnitTests = input.expectedMinUnitTests ?? 300
-  const expectedSkippedUnitTests = input.expectedSkippedUnitTests ?? 8
-  const expectedLiveTests = input.expectedLiveTests ?? 8
+  const expectedSkippedUnitTests = input.expectedSkippedUnitTests ?? 20
+  const expectedLiveTests = input.expectedLiveTests ?? 19
 
   const addRow = (
     category: string,
@@ -438,7 +484,7 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
     baseline: string,
     ok: boolean,
     failureDetail?: string,
-    statusOverride?: 'PASS' | 'FAIL' | 'PARTIAL',
+    statusOverride?: 'PASS' | 'FAIL' | 'PARTIAL' | 'PENDING',
   ): void => {
     const status = statusOverride ?? (ok ? 'PASS' : 'FAIL')
     rows.push({ category, item, expected, observed, baseline, status })
@@ -546,7 +592,7 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
         : ''
     addRow(
       'Docker live',
-      'ledger-integration.test.ts',
+      'ledger-integration.test.ts + trezor-integration.test.ts',
       `exit 0, ${expectedLiveTests} passed, 0 failed, 0 bcc-verify containers, clean live tmpdir`,
       input.live === null
         ? 'missing'
@@ -735,6 +781,61 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
     )
   }
 
+  const pendingDevices = input.pendingPackagedSignDevices ?? PENDING_PACKAGED_SIGN_DEVICES
+  const implementedDevices = input.implementedDevices ?? IMPLEMENTED_EMULATOR_DEVICES
+  const pendingCoverage: string[] = []
+  if (fullRound) {
+    for (const device of implementedDevices) {
+      const recipe = packagedSignRecipeFor(device)
+      const pendingReason = pendingDevices[device]
+      const planned = input.plannedRuns.find((run) => run.recipe === recipe)
+      const entry = planned === undefined ? undefined : ledgerByRunId.get(planned.runId)
+      if (pendingReason !== undefined && planned === undefined && entry === undefined) {
+        pendingCoverage.push(`${recipe}: ${pendingReason}`)
+        addRow(
+          'Packaged signing',
+          recipe,
+          'Verified (electron lane) + doctor + evidence + clean + log',
+          `PENDING (${pendingReason})`,
+          'PENDING',
+          true,
+          undefined,
+          'PENDING',
+        )
+        continue
+      }
+      const laneOk = planned?.lane === 'electron' && entry?.lane === 'electron'
+      const tupleOk =
+        planned !== undefined &&
+        entry !== undefined &&
+        entry.recipe === planned.recipe &&
+        entry.phase === planned.phase &&
+        entry.variant === planned.variant &&
+        laneOk
+      const ok =
+        tupleOk &&
+        entry.result === 'Verified' &&
+        entry.doctorPassed &&
+        entry.evidenceExists &&
+        entry.cleanupClean &&
+        entry.logFileExists &&
+        entry.buildTreeMatch !== false
+      const observed =
+        entry === undefined
+          ? 'missing'
+          : `${entry.result} (lane=${entry.lane}, doctor=${String(entry.doctorPassed)}, evidence=${String(entry.evidenceExists)}, clean=${String(entry.cleanupClean)}, log=${String(entry.logFileExists)})`
+      addRow(
+        'Packaged signing',
+        recipe,
+        'Verified (electron lane) + doctor + evidence + clean + log',
+        observed,
+        'Verified',
+        ok,
+        `Missing, non-packaged, or failing packaged-app signature coverage for implemented emulator ${device} (${recipe}): ${observed}`,
+      )
+    }
+  }
+
   if (input.leftovers.stage4aClean !== undefined) {
     addRow(
       'Audit',
@@ -744,6 +845,32 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
       'clean',
       input.leftovers.stage4aClean,
       `Stage 4a interim leftovers audit failed: ${input.leftovers.stage4aDetail ?? 'dirty'}`,
+    )
+  }
+
+  if (input.leftovers.decoyPort21335Bound === false) {
+    const detail = input.leftovers.decoyPort21335Note ?? 'port 21335 decoy could not bind'
+    addRow(
+      'Isolation',
+      'Suite Desktop port 21335 decoy',
+      'bound with 0 connections',
+      `unbound (${detail})`,
+      '0 connections',
+      false,
+      `Suite Desktop port 21335 decoy was not bound: ${detail}`,
+    )
+  } else if (input.leftovers.decoyPort21335Connections !== undefined) {
+    const decoyOk = input.leftovers.decoyPort21335Connections === 0
+    addRow(
+      'Isolation',
+      'Suite Desktop port 21335 decoy',
+      '0 connections',
+      input.leftovers.decoyPort21335Note !== undefined
+        ? `${input.leftovers.decoyPort21335Connections} connections (${input.leftovers.decoyPort21335Note})`
+        : `${input.leftovers.decoyPort21335Connections} connections`,
+      '0 connections',
+      decoyOk,
+      `Port 21335 decoy received ${input.leftovers.decoyPort21335Connections} connection(s); a browser tab leaked past the Trezor WS shim`,
     )
   }
 
@@ -849,6 +976,15 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
     headerLines.push('')
   }
 
+  if (pendingCoverage.length > 0) {
+    headerLines.push('## Pending Coverage (Not Counted as PASS)')
+    headerLines.push('')
+    for (const item of pendingCoverage) {
+      headerLines.push(`- PENDING: \`${item}\``)
+    }
+    headerLines.push('')
+  }
+
   const markdownLines = [
     ...headerLines,
     '| Category | Item | Baseline (Round 2) | Expected | Observed | Status |',
@@ -864,6 +1000,7 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
     fullRound,
     verdict,
     failures,
+    pendingCoverage,
     rows,
     markdown: `${markdownLines.join('\n')}\n`,
   }

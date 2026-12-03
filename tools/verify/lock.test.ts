@@ -53,13 +53,18 @@ async function until(what: string, check: () => boolean, timeoutMs = 20_000): Pr
  * then answers truthfully. `successor` takes the lock and keeps it for a while. Each writes marker files to `dir`.
  */
 const WORKER = `
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { withLock } from ${JSON.stringify(join(REPO_ROOT, 'tools/verify/lock.ts'))}
 import { processIdentity, processStartTime } from ${JSON.stringify(join(REPO_ROOT, 'tools/verify/run.ts'))}
 const [role, dir, lockDir] = process.argv.slice(2)
-const mark = (name, value = {}) => writeFileSync(join(dir, name), JSON.stringify({ at: Date.now(), ...value }))
+const writeAtomic = (target, text) => {
+  const tmp = target + '.' + process.pid + '.tmp'
+  writeFileSync(tmp, text)
+  renameSync(tmp, target)
+}
+const mark = (name, value = {}) => writeAtomic(join(dir, name), JSON.stringify({ at: Date.now(), ...value }))
 const stall = (pid) => {
   if (role === 'waiter' && pid === Number(readFileSync(join(dir, 'a-pid'), 'utf8'))) {
     mark('w-looking')
@@ -76,7 +81,7 @@ const options = {
   startTime: (pid) => { stall(pid); return processStartTime(pid) },
 }
 if (role === 'holder') {
-  writeFileSync(join(dir, 'a-pid'), String(process.pid))
+  writeAtomic(join(dir, 'a-pid'), String(process.pid))
   await withLock(lockDir, options, async () => {
     mark('a-in')
     while (!existsSync(join(dir, 'a-release'))) await sleep(10)

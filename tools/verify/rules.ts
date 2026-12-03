@@ -4,10 +4,15 @@ import { z } from 'zod'
 import type { BridgeMode } from './emulators/ledger-bridge'
 import { LEDGER_BUTTONS, type LedgerButton } from './emulators/ledger-driver'
 import { LEDGER_FAULTS, type LedgerFault, isLedgerFault } from './emulators/ledger-fault'
+import { TREZOR_BUTTONS, type TrezorButton } from './emulators/trezor-driver'
+import { TREZOR_FAULTS, type TrezorFault, isTrezorFault } from './emulators/trezor-fault'
+import { TREZOR_PICK_ACCOUNT_TYPES, type TrezorPickAccountType } from './emulators/trezor-suite'
 import { ChildEnv } from './process'
 import {
   type ContainerInspectResult,
   DEFAULT_LEDGER_MODEL,
+  DEFAULT_TREZOR_MODEL,
+  DEFAULT_TREZOR_SEED,
   EMULATOR_DEVICES,
   EMULATOR_SEED_NAMES,
   type EmulatorDevice,
@@ -20,6 +25,8 @@ import {
   type LedgerModel,
   REPO_ROOT,
   type RunState,
+  TREZOR_MODELS,
+  type TrezorModel,
   readJsonFile,
 } from './run'
 
@@ -32,7 +39,15 @@ const MapSchema = z.object({
         z.object({
           id: z.string(),
           subFeatures: z.array(z.object({ id: z.string() })),
-          recipes: z.array(z.object({ file: z.string(), proves: z.array(z.string()) })).optional(),
+          recipes: z
+            .array(
+              z.object({
+                file: z.string(),
+                proves: z.array(z.string()),
+                driver: z.enum(['scripted', 'agent']).optional(),
+              }),
+            )
+            .optional(),
         }),
       ),
     }),
@@ -44,6 +59,7 @@ export interface Recipe {
   id: string
   feature: string
   proves: string[]
+  driver?: 'scripted' | 'agent'
   /** Null when the recipe is sound; otherwise what is wrong with its map entry or file. */
   problem: string | null
 }
@@ -93,6 +109,7 @@ export function readRecipes(file = MAP_FILE, dir = FEATURES_DIR): Map<string, Re
         id: recipe.file.replace(/\.md$/, ''),
         feature: feature.id,
         proves: recipe.proves,
+        driver: recipe.driver ?? 'scripted',
         problem: recipeProblem(recipe.file, recipe.proves, subFeatures, dir),
       }))
     }),
@@ -296,13 +313,11 @@ export function latestRecorded(attempts: Attempt[]): Array<Attempt & { outcome: 
 
 export type LaunchDecision = { action: 'start' } | { action: 'running' } | { action: 'refuse'; reason: string }
 
-/** A Ledger as launch asks for it, or as a live run has it (`mode` read from its bridge now, null without one). */
-export interface LaunchLedger {
+export interface LaunchEmulator {
   model: string
   seed: string
 }
-/** `unknown` means the bridge is recorded but doesn't answer or isn't the run's; `problem` says why. */
-export type LiveLedger = (LaunchLedger & { mode: 'manual' | 'auto' | 'unknown' | null; problem?: string }) | null
+export type LiveEmulator = (LaunchEmulator & { mode: 'manual' | 'auto' | 'unknown' | null; problem?: string }) | null
 
 /** What launch should do with a run ID, given what already exists for it. */
 export function launchDecision(run: {
@@ -313,8 +328,8 @@ export function launchDecision(run: {
     electron?: boolean
     setupPinInUi?: boolean
     releaseTag?: string
-    /** The run's Ledger, or null when it has none. */
-    ledger?: LiveLedger
+    ledger?: LiveEmulator
+    trezor?: LiveEmulator
   } | null
   folderExists: boolean
   evidenceExists: boolean
@@ -324,8 +339,8 @@ export function launchDecision(run: {
   electron?: boolean
   setupPinInUi?: boolean
   releaseTag?: string
-  /** What `--emulator ledger` asked for; undefined without the flag. */
-  ledger?: LaunchLedger & { autoApprove: boolean }
+  ledger?: LaunchEmulator & { autoApprove: boolean }
+  trezor?: LaunchEmulator & { autoApprove: boolean }
 }): LaunchDecision {
   if (run.alive !== null) {
     if (run.fresh && !run.alive.fresh) {
@@ -354,9 +369,15 @@ export function launchDecision(run: {
     if (run.releaseTag !== run.alive.releaseTag) {
       return { action: 'refuse', reason: 'is already running with a different --release-tag. Launch a new run ID.' }
     }
-    const ledgerProblem = run.ledger === undefined ? null : ledgerMismatch(run.ledger, run.alive.ledger ?? null)
+    const ledgerProblem =
+      run.ledger === undefined ? null : emulatorMismatch('Ledger', 'ledger', run.ledger, run.alive.ledger ?? null)
     if (ledgerProblem !== null) {
       return { action: 'refuse', reason: ledgerProblem }
+    }
+    const trezorProblem =
+      run.trezor === undefined ? null : emulatorMismatch('Trezor', 'trezor', run.trezor, run.alive.trezor ?? null)
+    if (trezorProblem !== null) {
+      return { action: 'refuse', reason: trezorProblem }
     }
     return { action: 'running' }
   }
@@ -369,26 +390,29 @@ export function launchDecision(run: {
   return { action: 'start' }
 }
 
-/** Why a live run's Ledger is not the one `--emulator ledger` asked for, or null when it is. */
-function ledgerMismatch(wanted: LaunchLedger & { autoApprove: boolean }, live: LiveLedger): string | null {
-  const asked = `the requested Ledger ${wanted.model} with seed ${wanted.seed}${wanted.autoApprove ? ' and --auto-approve' : ''}`
+function emulatorMismatch(
+  label: 'Ledger' | 'Trezor',
+  device: 'ledger' | 'trezor',
+  wanted: LaunchEmulator & { autoApprove: boolean },
+  live: LiveEmulator,
+): string | null {
+  const asked = `the requested ${label} ${wanted.model} with seed ${wanted.seed}${wanted.autoApprove ? ' and --auto-approve' : ''}`
   const newRun = 'Launch a new run ID.'
   if (live === null) {
-    return `is already running with no Ledger, not ${asked}. ${newRun}`
+    return `is already running with no ${label}, not ${asked}. ${newRun}`
   }
   if (live.model !== wanted.model || live.seed !== wanted.seed) {
-    return `is already running a Ledger ${live.model} with seed ${live.seed}, not ${asked}. ${newRun}`
+    return `is already running a ${label} ${live.model} with seed ${live.seed}, not ${asked}. ${newRun}`
   }
-  // An explicit request needs a bridge the browser can reach: one that is missing or dead can't be opened.
-  const restart = `Stop the Ledger and start it again with emulator start --device ledger --bridge, or launch a new run ID.`
+  const restart = `Stop the ${label} and start it again with emulator start --device ${device} --bridge, or launch a new run ID.`
   if (live.mode === null) {
-    return `is already running a Ledger ${live.model} with seed ${live.seed} but no bridge, so the app can't reach it. ${restart}`
+    return `is already running a ${label} ${live.model} with seed ${live.seed} but no bridge, so the app can't reach it. ${restart}`
   }
   if (live.mode === 'unknown') {
-    return `is already running a Ledger ${live.model} with seed ${live.seed} whose bridge does not answer (${live.problem ?? 'no detail'}). ${restart}`
+    return `is already running a ${label} ${live.model} with seed ${live.seed} whose bridge does not answer (${live.problem ?? 'no detail'}). ${restart}`
   }
   if (wanted.autoApprove && live.mode !== 'auto') {
-    return `is already running its Ledger bridge in ${live.mode} mode, not ${asked}. ${newRun}`
+    return `is already running its ${label} bridge in ${live.mode} mode, not ${asked}. ${newRun}`
   }
   return null
 }
@@ -536,17 +560,26 @@ export function checkEmulatorsRule(
   extraContainers: readonly ExtraContainerProbe[],
   containersInvalidFile: string | null = null,
   pendingCreates: readonly string[] = [],
+  pendingStarts: readonly string[] = [],
 ): [boolean, string] {
   if (containersInvalidFile !== null) {
     return [false, `${containersInvalidFile} does not parse`]
   }
-  if (probes.length === 0 && extraContainers.length === 0 && pendingCreates.length === 0) {
+  if (
+    probes.length === 0 &&
+    extraContainers.length === 0 &&
+    pendingCreates.length === 0 &&
+    pendingStarts.length === 0
+  ) {
     return [true, 'none']
   }
 
-  const issues: string[] = pendingCreates.map(
-    (name) => `${name}: a container create is in progress or was interrupted; stop the device or clean up`,
-  )
+  const issues: string[] = [
+    ...pendingCreates.map(
+      (name) => `${name}: a container create is in progress or was interrupted; stop the device or clean up`,
+    ),
+    ...pendingStarts,
+  ]
   const okSummaries: string[] = []
 
   for (const probe of probes) {
@@ -606,6 +639,8 @@ export const EMULATOR_ACTIONS = [
   'status',
   'press',
   'reject',
+  'pick',
+  'takeover',
   'screenshot',
   'disconnect',
   'fault',
@@ -623,6 +658,9 @@ export interface EmulatorCommandInput {
   autoApprove?: boolean | undefined
   recipe?: string | undefined
   step?: string | undefined
+  account?: string | undefined
+  index?: string | undefined
+  cancel?: boolean | undefined
 }
 
 export type EmulatorCommand =
@@ -636,12 +674,28 @@ export type EmulatorCommand =
     }
   | { action: 'stop'; device: EmulatorDevice }
   | { action: 'status'; device: EmulatorDevice | undefined }
-  | { action: 'press'; device: EmulatorDevice; button: LedgerButton | undefined }
+  | { action: 'press'; device: 'ledger'; button: LedgerButton | undefined }
+  | { action: 'press'; device: 'trezor'; button: TrezorButton | undefined }
+  | { action: 'press'; device: 'coldcard'; button: string | undefined }
   | { action: 'reject'; device: EmulatorDevice }
+  | {
+      action: 'pick'
+      device: 'trezor'
+      cancel: true
+    }
+  | {
+      action: 'pick'
+      device: 'trezor'
+      cancel: false
+      accountType: TrezorPickAccountType
+      index: number
+    }
+  | { action: 'takeover'; device: 'trezor' }
   | { action: 'screenshot'; device: EmulatorDevice; recipe: string | undefined; step: string }
   | { action: 'disconnect'; device: EmulatorDevice }
   | { action: 'fault'; device: 'ledger'; mode: LedgerFault }
-  | { action: 'fault'; device: Exclude<EmulatorDevice, 'ledger'>; mode: string }
+  | { action: 'fault'; device: 'trezor'; mode: TrezorFault }
+  | { action: 'fault'; device: Exclude<EmulatorDevice, 'ledger' | 'trezor'>; mode: string }
 
 export type ParsedEmulatorCommand = { ok: true; command: EmulatorCommand } | { ok: false; error: string }
 
@@ -656,6 +710,9 @@ const isEmulatorSeedName = (value: string | undefined): value is EmulatorSeedNam
 
 const isLedgerModel = (value: string | undefined): value is LedgerModel =>
   LEDGER_MODELS.some((model) => model === value)
+
+const isTrezorModel = (value: string | undefined): value is TrezorModel =>
+  TREZOR_MODELS.some((model) => model === value)
 
 /** Validates `helpers/verify emulator <action> [flags]` arguments and applies locked defaults (Ledger model: flex). */
 export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulatorCommand {
@@ -687,6 +744,9 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
   if ((input.recipe !== undefined || input.step !== undefined) && input.action !== 'screenshot') {
     return { ok: false, error: '--recipe and --step are only valid with emulator screenshot' }
   }
+  if ((input.account !== undefined || input.index !== undefined || input.cancel === true) && input.action !== 'pick') {
+    return { ok: false, error: '--account, --index and --cancel are only valid with emulator pick' }
+  }
 
   if (input.action === 'status') {
     if (input.device !== undefined && !isEmulatorDevice(input.device)) {
@@ -710,7 +770,8 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
 
   switch (input.action) {
     case 'start': {
-      const seed = input.seed ?? 'primary'
+      const defaultSeed: EmulatorSeedName = input.device === 'trezor' ? DEFAULT_TREZOR_SEED : 'primary'
+      const seed = input.seed ?? defaultSeed
       if (!isEmulatorSeedName(seed)) {
         return { ok: false, error: `Unknown --seed ${seed}. Expected: ${EMULATOR_SEED_NAMES.join('|')}` }
       }
@@ -722,8 +783,16 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
         const bridge = input.bridge === true ? (input.autoApprove === true ? 'auto' : 'manual') : null
         return { ok: true, command: { action: 'start', device: 'ledger', seed, model, bridge } }
       }
+      if (input.device === 'trezor') {
+        const model = input.model ?? DEFAULT_TREZOR_MODEL
+        if (!isTrezorModel(model)) {
+          return { ok: false, error: `Unknown Trezor --model ${model}. Expected: ${TREZOR_MODELS.join('|')}` }
+        }
+        const bridge = input.bridge === true ? (input.autoApprove === true ? 'auto' : 'manual') : null
+        return { ok: true, command: { action: 'start', device: 'trezor', seed, model, bridge } }
+      }
       if (input.bridge === true) {
-        return { ok: false, error: '--bridge is only for the Ledger' }
+        return { ok: false, error: '--bridge is only for Ledger and Trezor' }
       }
       return { ok: true, command: { action: 'start', device: input.device, seed, model: input.model, bridge: null } }
     }
@@ -731,13 +800,25 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
       return { ok: true, command: { action: 'stop', device: input.device } }
     case 'press': {
       const { button } = input
-      if (button === undefined) {
-        return { ok: true, command: { action: 'press', device: input.device, button: undefined } }
+      if (input.device === 'ledger') {
+        if (button === undefined) {
+          return { ok: true, command: { action: 'press', device: 'ledger', button: undefined } }
+        }
+        const known = LEDGER_BUTTONS.find((candidate) => candidate === button)
+        return known === undefined
+          ? { ok: false, error: `Unknown --button ${button}. Expected: ${LEDGER_BUTTONS.join('|')}` }
+          : { ok: true, command: { action: 'press', device: 'ledger', button: known } }
       }
-      const known = LEDGER_BUTTONS.find((candidate) => candidate === button)
-      return known === undefined
-        ? { ok: false, error: `Unknown --button ${button}. Expected: ${LEDGER_BUTTONS.join('|')}` }
-        : { ok: true, command: { action: 'press', device: input.device, button: known } }
+      if (input.device === 'trezor') {
+        if (button === undefined) {
+          return { ok: true, command: { action: 'press', device: 'trezor', button: undefined } }
+        }
+        const known = TREZOR_BUTTONS.find((candidate) => candidate === button)
+        return known === undefined
+          ? { ok: false, error: `Unknown Trezor --button ${button}. Expected: ${TREZOR_BUTTONS.join('|')}` }
+          : { ok: true, command: { action: 'press', device: 'trezor', button: known } }
+      }
+      return { ok: true, command: { action: 'press', device: 'coldcard', button } }
     }
     case 'screenshot': {
       const step = input.step ?? 'screen'
@@ -751,6 +832,36 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
     }
     case 'reject':
       return { ok: true, command: { action: 'reject', device: input.device } }
+    case 'pick': {
+      if (input.device !== 'trezor') {
+        return { ok: false, error: 'emulator pick is only for --device trezor' }
+      }
+      if (input.cancel === true) {
+        if (input.account !== undefined || input.index !== undefined) {
+          return { ok: false, error: '--cancel cannot be combined with --account or --index' }
+        }
+        return { ok: true, command: { action: 'pick', device: 'trezor', cancel: true } }
+      }
+      const accountType = TREZOR_PICK_ACCOUNT_TYPES.find((candidate) => candidate === input.account)
+      if (accountType === undefined) {
+        return {
+          ok: false,
+          error: `emulator pick needs --account ${TREZOR_PICK_ACCOUNT_TYPES.join('|')} or --cancel`,
+        }
+      }
+      const rawIndex = input.index ?? '0'
+      const parsedIndex = Number(rawIndex)
+      if (!/^\d+$/.test(rawIndex) || !Number.isSafeInteger(parsedIndex)) {
+        return { ok: false, error: `--index must be a non-negative integer, got ${rawIndex}` }
+      }
+      return { ok: true, command: { action: 'pick', device: 'trezor', cancel: false, accountType, index: parsedIndex } }
+    }
+    case 'takeover': {
+      if (input.device !== 'trezor') {
+        return { ok: false, error: 'emulator takeover is only for --device trezor' }
+      }
+      return { ok: true, command: { action: 'takeover', device: 'trezor' } }
+    }
     case 'disconnect':
       return { ok: true, command: { action: 'disconnect', device: input.device } }
     case 'fault': {
@@ -765,6 +876,15 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
           }
         }
         return { ok: true, command: { action: 'fault', device: 'ledger', mode: input.mode } }
+      }
+      if (input.device === 'trezor') {
+        if (!isTrezorFault(input.mode)) {
+          return {
+            ok: false,
+            error: `Unknown Trezor --mode ${input.mode}. Expected: ${TREZOR_FAULTS.join('|')}`,
+          }
+        }
+        return { ok: true, command: { action: 'fault', device: 'trezor', mode: input.mode } }
       }
       return { ok: true, command: { action: 'fault', device: input.device, mode: input.mode } }
     }
@@ -797,8 +917,8 @@ export function sortEvidence(files: readonly string[]): string[] {
   return [...files].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
 }
 
-/** The next `NN-ledger-<step>.png` after the numbered files already in a folder, counting past 99 as 100. */
-export function nextShotName(files: readonly string[], step: string): string {
+/** The next `NN-<device>-<step>.png` after the numbered files already in a folder, counting past 99 as 100. */
+export function nextShotName(files: readonly string[], step: string, device: EmulatorDevice = 'ledger'): string {
   const last = Math.max(0, ...files.map((file) => Number(/^(\d+)-/.exec(file)?.[1] ?? 0)))
-  return `${String(last + 1).padStart(2, '0')}-ledger-${step}.png`
+  return `${String(last + 1).padStart(2, '0')}-${device}-${step}.png`
 }

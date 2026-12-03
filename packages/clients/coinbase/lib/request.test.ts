@@ -349,13 +349,27 @@ describe('Coinbase Ed25519, PKCS#8, and apiKeyCredentials classification', () =>
   })
 
   it('fails fast on PEM header followed by 16_000 spaces and no footer', () => {
-    const start = performance.now()
-    const credsRes = apiKeyCredentials(keyName, `-----BEGIN EC PRIVATE KEY-----${' '.repeat(16_000)}x`)
-    const elapsedMs = performance.now() - start
+    const smallPem = `-----BEGIN EC PRIVATE KEY-----${' '.repeat(1_600)}x`
+    const largePem = `-----BEGIN EC PRIVATE KEY-----${' '.repeat(16_000)}x`
+    const measureMedianMs = (input: string): number => {
+      const samples: number[] = []
+      for (let i = 0; i < 3; i += 1) {
+        const t0 = performance.now()
+        apiKeyCredentials(keyName, input)
+        samples.push(performance.now() - t0)
+      }
+      samples.sort((a, b) => a - b)
+      return samples[1] ?? 0
+    }
+
+    const smallMs = measureMedianMs(smallPem)
+    const largeMs = measureMedianMs(largePem)
+    const credsRes = apiKeyCredentials(keyName, largePem)
 
     expect(credsRes.isErr()).toBe(true)
     expect(credsRes.unwrapErr()).toBeInstanceOf(CoinbaseKeyFormatError)
-    expect(elapsedMs).toBeLessThan(50)
+    // A 10x input growth scales ~100x under quadratic backtracking vs ~10x linearly.
+    expect(largeMs / Math.max(smallMs, 0.5)).toBeLessThan(40)
   })
 
   it.each([

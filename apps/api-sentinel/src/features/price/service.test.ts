@@ -21,6 +21,16 @@ async function withTestSetup(run: () => Promise<void>): Promise<void> {
   await run()
 }
 
+async function withFakeClockAndTimers(run: () => Promise<void>): Promise<void> {
+  onTestFinished(async () => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'], now: NOW })
+
+  await run()
+}
+
 const NOW = new Date('2026-09-29T17:00:00Z')
 const NOW_SECONDS = NOW.getTime() / 1000
 const MEMPOOL = 'mempool.space'
@@ -261,21 +271,22 @@ describe('current price', () => {
   })
 
   it('waits only briefly for fallbacks when a recent price is available', async () => {
-    await withTestSetup(async () => {
+    await withFakeClockAndTimers(async () => {
       let blockUp = true
       stubPrices({ [BLOCK]: () => (blockUp ? prices.block('83000') : refused()), [MEMPOOL]: never, [COINBASE]: never })
       const { service } = priceService({}, undefined, { requestTimeoutMs: 5000, lastKnownWaitMs: 50 })
       expect((await service.getCurrentBtcPrice()).isOk()).toBe(true)
       blockUp = false
       vi.advanceTimersByTime(61_000)
-      await service.getCurrentBtcPrice()
-      await settle()
+      const firstFallback = service.getCurrentBtcPrice()
+      await vi.advanceTimersByTimeAsync(200)
+      await firstFallback
 
-      // Block has failed and every fallback hangs: answer with the last known price instead of waiting 15 s.
-      const started = performance.now()
-      const last = (await service.getCurrentBtcPrice()).expect('last known')
+      // Block has failed and every fallback hangs: answer with the last known price after lastKnownWaitMs (50ms) instead of waiting 5000ms.
+      const pending = service.getCurrentBtcPrice()
+      await vi.advanceTimersByTimeAsync(200)
+      const last = (await pending).expect('last known')
       expect(last.lastKnown).toBe(true)
-      expect(performance.now() - started).toBeLessThan(1000)
     })
   })
 
@@ -387,11 +398,13 @@ describe('current price', () => {
   })
 
   it('answers each caller within its own time limit, without counting that against the source', async () => {
-    await withTestSetup(async () => {
+    await withFakeClockAndTimers(async () => {
       const block = heldReplies()
       const fetch = stubPrices({ [BLOCK]: block.next })
       const { service } = priceService({ fallbacks: false }, undefined, { requestTimeoutMs: 5000, lookupTimeoutMs: 40 })
-      const result = await service.getCurrentBtcPrice()
+      const pending = service.getCurrentBtcPrice()
+      await vi.advanceTimersByTimeAsync(40)
+      const result = await pending
       expect(result.expectErr('out of time').message).toBe('No BTC price available: Block did not answer in time')
 
       // Block was only waited for, not failed: the next caller keeps waiting on the same request.
@@ -403,41 +416,47 @@ describe('current price', () => {
   })
 
   it('follows a settings change at once, within the original time limit of the caller', async () => {
-    await withTestSetup(async () => {
+    await withFakeClockAndTimers(async () => {
       const fetch = stubPrices({ [BLOCK]: never, [COINBASE]: never })
       const { service, settings } = priceService({ fallbacks: false }, undefined, {
         requestTimeoutMs: 5000,
         lookupTimeoutMs: 300,
       })
-      const started = performance.now()
-      const before = service.getCurrentBtcPrice()
-      await new Promise((resolve) => {
-        setTimeout(resolve, 150)
+      let beforeSettled = false
+      let afterSettled = false
+      const before = service.getCurrentBtcPrice().finally(() => {
+        beforeSettled = true
       })
+      await vi.advanceTimersByTimeAsync(150)
       settings.source = 'coinbase'
       service.settingsUpdated()
-      const after = service.getCurrentBtcPrice()
+      const after = service.getCurrentBtcPrice().finally(() => {
+        afterSettled = true
+      })
 
+      await vi.advanceTimersByTimeAsync(150)
+      expect(beforeSettled).toBe(true)
+      expect(afterSettled).toBe(false)
       expect((await before).expectErr('out of time').message).toBe(
         'No BTC price available: Coinbase did not answer in time',
       )
-      expect(performance.now() - started).toBeLessThan(420)
+
+      await vi.advanceTimersByTimeAsync(150)
+      expect(afterSettled).toBe(true)
       expect((await after).isErr()).toBe(true)
       expect(fetch.hosts()).toEqual([BLOCK, COINBASE])
     })
   })
 
   it('answers a waiting caller from the new source without waiting for the old one', async () => {
-    await withTestSetup(async () => {
+    await withFakeClockAndTimers(async () => {
       const fetch = stubPrices({ [BLOCK]: never, [COINBASE]: () => prices.coinbase('83105.04') })
       const { service, settings } = priceService({ fallbacks: false }, undefined, { requestTimeoutMs: 5000 })
-      const started = performance.now()
       const before = service.getCurrentBtcPrice()
-      await settle()
+      await vi.advanceTimersByTimeAsync(0)
       settings.source = 'coinbase'
       service.settingsUpdated()
       expect((await before).expect('new source').source).toBe('coinbase')
-      expect(performance.now() - started).toBeLessThan(1000)
       expect(fetch.hosts()).toEqual([BLOCK, COINBASE])
     })
   })
