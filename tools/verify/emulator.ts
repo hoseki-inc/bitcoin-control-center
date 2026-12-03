@@ -43,6 +43,7 @@ import {
   fail,
   inspectTracked,
   invalidMessage,
+  isDeferredTrezorBridge,
   isPathInside,
   ledgerElfCacheDir,
   liveStartProblem,
@@ -53,10 +54,12 @@ import {
   readProcessesFile,
   readReservation,
   readRunState,
+  readUnresolvedTrezorBridge,
   removeRunContainers,
   requireJsonFile,
   reservationOwnerAlive,
   resolveUnresolvedTrezorBridge,
+  retireDeferredTrezorBridges,
   runPaths,
   selectRunId,
   stopRecordedGroups,
@@ -113,15 +116,27 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
         ? [{ name: emulator.bridge.name, pid: emulator.bridge.pid, startedAt: emulator.bridge.startedAt }]
         : [],
   )
+  let processesFileOk = false
   if (device === 'ledger' || device === 'trezor') {
     const bridgeName = device === 'ledger' ? 'ledger-bridge' : 'trezor-bridge'
     const journal = readProcessesFile(paths)
     if (journal.status === 'invalid') {
       return [`${invalidMessage(journal)}; it may name a ${DEVICE_LABELS[device]} bridge, so nothing was stopped.`]
     }
+    processesFileOk = journal.status === 'ok'
     bridges.push(...(journal.status === 'ok' ? journal.value : []).filter((recorded) => recorded.name === bridgeName))
   }
-  const { gone, unresolved } = await stopRecordedGroups(bridges)
+  const unresolvedTrezorRecord = device === 'trezor' ? readUnresolvedTrezorBridge(paths) : null
+  const deferredBridges: RecordedProcess[] = []
+  const genericBridges: RecordedProcess[] = []
+  for (const bridge of bridges) {
+    if (unresolvedTrezorRecord !== null && isDeferredTrezorBridge(bridge, unresolvedTrezorRecord)) {
+      deferredBridges.push(bridge)
+    } else {
+      genericBridges.push(bridge)
+    }
+  }
+  const { gone, unresolved } = await stopRecordedGroups(genericBridges)
   if ((device === 'ledger' || device === 'trezor') && gone.length > 0) {
     tracking.forgetEmulatorBridges(gone)
   }
@@ -132,7 +147,12 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
     ]
   }
   if (device === 'trezor') {
-    const unresolvedRecovery = await resolveUnresolvedTrezorBridge(paths)
+    const state = stateResult.status === 'ok' ? stateResult.value : null
+    const unresolvedRecovery = await resolveUnresolvedTrezorBridge(paths, {
+      beforeUnlink: () => {
+        retireDeferredTrezorBridges(tracking, state, processesFileOk, deferredBridges)
+      },
+    })
     if (!unresolvedRecovery.ok) {
       return [`${unresolvedRecovery.error}; nothing else was removed.`]
     }

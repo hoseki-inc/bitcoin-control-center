@@ -3,7 +3,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Err, Ok } from '@hoseki/packages/result'
+import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { describe, it } from 'vitest'
+import { z } from 'zod'
 import { EMULATOR_PRIMARY, EMULATOR_SECONDARY } from '../emulator-seeds'
 import { ChildEnv, type CommandResult, runAsync, spawnDetached, verifyHelperEnv } from '../process'
 import {
@@ -20,8 +22,10 @@ import {
   processStartTime,
   readContainersFile,
   readJsonFile,
+  readProcessesFile,
   readReservation,
   readRunState,
+  resolveUnresolvedTrezorBridge,
   runPaths,
   trackContainers,
   trezorAgentRecordFile,
@@ -46,6 +50,29 @@ import { PINNED_TREZOR_EMU_SHA256 } from './trezor-image'
 const CID = '1'.repeat(64)
 const DAEMON: DockerDaemon = { daemonId: 'daemon-test-1', context: 'default' }
 const PIN_HASH = 'a'.repeat(64)
+const NoSuchProcessSchema = z.object({ code: z.literal('ESRCH') })
+
+function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    if (parseUnknown(NoSuchProcessSchema, error).isOk()) {
+      return false
+    }
+    return true
+  }
+}
+
+function terminateIgnoringEsrch(target: number): void {
+  try {
+    process.kill(target, 'SIGTERM')
+  } catch (error) {
+    if (parseUnknown(NoSuchProcessSchema, error).isErr()) {
+      throw error
+    }
+  }
+}
 
 function okCmd(stdout = ''): CommandResult {
   return { status: 0, stdout, stderr: '', error: null }
@@ -743,6 +770,72 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
     }
   })
 
+  const waitForPidFile = async (file: string, timeoutMs = 5_000): Promise<string> => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (existsSync(file)) {
+        const text = readFileSync(file, 'utf8').trim()
+        if (text !== '') {
+          return text
+        }
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 25)
+      })
+    }
+    throw new Error(`Timed out waiting for ${file}`)
+  }
+
+  const spawnLeaderlessGroup = async (
+    scratch: string,
+  ): Promise<{ pgid: number; childPid: number; childStartedAt: string }> => {
+    const childPidFile = join(scratch, `child-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.pid`)
+    const script = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });',
+      'const tmp = process.argv[1] + ".tmp";',
+      'fs.writeFileSync(tmp, String(child.pid));',
+      'fs.renameSync(tmp, process.argv[1]);',
+      'process.exit(0);',
+    ].join(' ')
+    const leader = spawnDetached(process.execPath, ['-e', script, childPidFile], {
+      env: ChildEnv.with(),
+      stdio: 'ignore',
+    })
+    assert.ok(leader.pid !== undefined)
+    const pgid = leader.pid
+    const childPid = Number(await waitForPidFile(childPidFile))
+    assert.ok(Number.isInteger(childPid) && childPid > 0)
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && pidExists(pgid)) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 25)
+      })
+    }
+    assert.equal(pidExists(pgid), false)
+    const childStartedAt = processStartTime(childPid)
+    assert.ok(childStartedAt !== null)
+    return { pgid, childPid, childStartedAt }
+  }
+
+  const spawnExitedPid = async (): Promise<number> => {
+    const short = spawnDetached(process.execPath, ['-e', 'process.exit(0)'], {
+      env: ChildEnv.with(),
+      stdio: 'ignore',
+    })
+    assert.ok(short.pid !== undefined)
+    const pid = short.pid
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && pidExists(pid)) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 25)
+      })
+    }
+    assert.equal(pidExists(pid), false)
+    return pid
+  }
+
   const recoveryCases: ReadonlyArray<{
     name:
       | 'live-match'
@@ -768,79 +861,14 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
   for (const tc of recoveryCases) {
     it(`deferred bridge recovery [${tc.name}] enforces positive proof through cleanup and emulator stop`, async () => {
       const helperPath = join(REPO_ROOT, '.agents/skills/verify-control-center/helpers/verify')
-      const waitForFile = async (file: string, timeoutMs = 5_000): Promise<string> => {
-        const deadline = Date.now() + timeoutMs
-        while (Date.now() < deadline) {
-          if (existsSync(file)) {
-            const text = readFileSync(file, 'utf8').trim()
-            if (text !== '') {
-              return text
-            }
-          }
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, 25)
-          })
-        }
-        throw new Error(`Timed out waiting for ${file}`)
-      }
-      const spawnLeaderlessGroup = async (
-        scratch: string,
-      ): Promise<{ pgid: number; childPid: number; childStartedAt: string }> => {
-        const childPidFile = join(
-          scratch,
-          `child-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.pid`,
-        )
-        const script = [
-          'const fs = require("node:fs");',
-          'const { spawn } = require("node:child_process");',
-          'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });',
-          'const tmp = process.argv[1] + ".tmp";',
-          'fs.writeFileSync(tmp, String(child.pid));',
-          'fs.renameSync(tmp, process.argv[1]);',
-          'process.exit(0);',
-        ].join(' ')
-        const leader = spawnDetached(process.execPath, ['-e', script, childPidFile], {
-          env: ChildEnv.with(),
-          stdio: 'ignore',
-        })
-        assert.ok(leader.pid !== undefined)
-        const pgid = leader.pid
-        const childPid = Number(await waitForFile(childPidFile))
-        assert.ok(Number.isInteger(childPid) && childPid > 0)
-        const deadline = Date.now() + 5_000
-        while (Date.now() < deadline && processStartTime(pgid) !== null) {
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, 25)
-          })
-        }
-        assert.equal(processStartTime(pgid), null)
-        const childStartedAt = processStartTime(childPid)
-        assert.ok(childStartedAt !== null)
-        return { pgid, childPid, childStartedAt }
-      }
-      const spawnExitedPid = async (): Promise<number> => {
-        const short = spawnDetached(process.execPath, ['-e', 'process.exit(0)'], {
-          env: ChildEnv.with(),
-          stdio: 'ignore',
-        })
-        assert.ok(short.pid !== undefined)
-        const pid = short.pid
-        const deadline = Date.now() + 5_000
-        while (Date.now() < deadline && processStartTime(pid) !== null) {
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, 25)
-          })
-        }
-        assert.equal(processStartTime(pid), null)
-        return pid
-      }
 
       for (const entrypoint of ['cleanup', 'emulator-stop'] as const) {
         const scratch = mkdtempSync(join(tmpdir(), `bcc-trezor-rec-${tc.name}-${entrypoint}-`))
         const runId = `trezor-rec-${tc.name}-${entrypoint}-${process.pid}-${Date.now()}`
         const paths = runPaths(runId)
         mkdirSync(paths.runDir, { recursive: true })
-        const killTargets: number[] = []
+        let liveGroupTarget: number | null = null
+        let liveChildTarget: number | null = null
         try {
           writeJson(paths.containersFile, [
             {
@@ -853,6 +881,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
           ])
 
           let watchRec: { name: string; pid: number; startedAt: string } | null = null
+          let recordedPgid: number | null = null
           let failPs = false
           const unresolvedPath = unresolvedTrezorBridgeFile(paths)
 
@@ -867,11 +896,13 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
               stdio: 'ignore',
             })
             assert.ok(proc.pid !== undefined)
-            killTargets.push(proc.pid)
+            liveGroupTarget = proc.pid
+            recordedPgid = proc.pid
             const startedAt = processStartTime(proc.pid)
             assert.ok(startedAt !== null)
             watchRec = { name: 'decoy', pid: proc.pid, startedAt }
             if (tc.name === 'live-match') {
+              writeJson(paths.processesFile, [{ name: 'trezor-bridge', pid: proc.pid, startedAt }])
               writeJson(
                 unresolvedPath,
                 {
@@ -917,6 +948,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             }
           } else if (tc.name === 'esrch-empty' || tc.name === 'legacy-empty') {
             const gonePid = await spawnExitedPid()
+            recordedPgid = gonePid
             if (tc.name === 'esrch-empty') {
               writeJson(
                 unresolvedPath,
@@ -938,8 +970,13 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             }
           } else {
             const grp = await spawnLeaderlessGroup(scratch)
-            killTargets.push(grp.pgid, grp.childPid)
+            liveGroupTarget = grp.pgid
+            liveChildTarget = grp.childPid
+            recordedPgid = grp.pgid
             watchRec = { name: 'xc1-child', pid: grp.childPid, startedAt: grp.childStartedAt }
+            writeJson(paths.processesFile, [
+              { name: 'trezor-bridge', pid: grp.pgid, startedAt: 'Mon Jan  1 00:00:00 1990' },
+            ])
             writeJson(
               unresolvedPath,
               {
@@ -953,6 +990,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             )
           }
 
+          let diagnosticText = ''
           if (entrypoint === 'cleanup') {
             const removedIds: string[] = []
             const summary = await cleanupRunResources(paths, {
@@ -963,18 +1001,15 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
               },
               log: () => undefined,
             })
+            diagnosticText = summary.errors.join('\n')
             assert.equal(summary.ok, tc.expectRecordCleared, `${tc.name}/${entrypoint} ok`)
             assert.equal(existsSync(unresolvedPath), !tc.expectRecordCleared, `${tc.name}/${entrypoint} record`)
             assert.equal(removedIds.length === 1, tc.expectContainerRemoved, `${tc.name}/${entrypoint} container`)
             if (watchRec !== null) {
               assert.equal(isOurProcess(watchRec), !tc.expectSignal, `${tc.name}/${entrypoint} signal`)
-            }
-            if (tc.name === 'esrch-live-members') {
-              assert.equal(
-                summary.errors.some((e) => e.includes(String(watchRec?.pid)) && e.includes('confirm')),
-                true,
-                `${tc.name}/${entrypoint} errors=${JSON.stringify(summary.errors)}`,
-              )
+              if (tc.expectSignal && !isOurProcess(watchRec)) {
+                liveGroupTarget = null
+              }
             }
           } else {
             const fakeBin = join(scratch, 'bin')
@@ -988,7 +1023,10 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             chmodSync(fakeDocker, 0o755)
             if (failPs) {
               const fakePs = join(fakeBin, 'ps')
-              writeFileSync(fakePs, '#!/bin/sh\necho "simulated ps error" >&2\nexit 2\n')
+              writeFileSync(
+                fakePs,
+                '#!/bin/sh\ncase " $* " in\n  *" -g "*)\n    echo "simulated ps error" >&2\n    exit 2\n    ;;\n  *)\n    exec /bin/ps "$@"\n    ;;\nesac\n',
+              )
               chmodSync(fakePs, 0o755)
             }
             const basePath = ChildEnv.with().vars['PATH'] ?? ''
@@ -996,10 +1034,11 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
               cwd: REPO_ROOT,
               env: verifyHelperEnv({ PATH: `${fakeBin}:${basePath}` }),
             })
+            diagnosticText = `${stopRes.stdout}\n${stopRes.stderr}`
             assert.equal(
               stopRes.code === 0,
               tc.expectRecordCleared,
-              `${tc.name}/${entrypoint} exit=${String(stopRes.code)} out=${stopRes.stdout} err=${stopRes.stderr}`,
+              `${tc.name}/${entrypoint} exit=${String(stopRes.code)} out=${diagnosticText}`,
             )
             assert.equal(existsSync(unresolvedPath), !tc.expectRecordCleared, `${tc.name}/${entrypoint} record`)
             const dockerCalls = existsSync(dockerLog) ? readFileSync(dockerLog, 'utf8') : ''
@@ -1010,27 +1049,61 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             )
             if (watchRec !== null) {
               assert.equal(isOurProcess(watchRec), !tc.expectSignal, `${tc.name}/${entrypoint} signal`)
+              if (tc.expectSignal && !isOurProcess(watchRec)) {
+                liveGroupTarget = null
+              }
             }
-            if (tc.name === 'esrch-live-members') {
-              const combined = `${stopRes.stdout}\n${stopRes.stderr}`
-              assert.ok(
-                combined.includes(String(watchRec?.pid)) && combined.includes('confirm'),
-                `${tc.name}/${entrypoint} out=${combined}`,
+            if (!tc.expectRecordCleared) {
+              assert.equal(
+                diagnosticText.includes('Stop it, then run emulator stop again.'),
+                false,
+                `${tc.name}/${entrypoint} must not emit generic stop wording: ${diagnosticText}`,
               )
             }
           }
+
+          if (tc.name === 'esrch-live-members') {
+            const journal = readProcessesFile(paths)
+            assert.equal(journal.status, 'ok', `${tc.name}/${entrypoint} journal kept`)
+            assert.equal(
+              journal.value.some((entry) => entry.name === 'trezor-bridge' && entry.pid === recordedPgid),
+              true,
+              `${tc.name}/${entrypoint} ordinary trezor-bridge entry kept`,
+            )
+            assert.ok(
+              diagnosticText.includes(String(watchRec?.pid)) &&
+                diagnosticText.includes(String(recordedPgid)) &&
+                diagnosticText.includes(unresolvedPath),
+              `${tc.name}/${entrypoint} diagnostic=${diagnosticText}`,
+            )
+          } else if (tc.name === 'live-match' && existsSync(paths.processesFile)) {
+            const journal = readProcessesFile(paths)
+            assert.equal(journal.status, 'ok')
+            assert.equal(
+              journal.value.some((entry) => entry.name === 'trezor-bridge' && entry.pid === recordedPgid),
+              false,
+              `${tc.name}/${entrypoint} ordinary trezor-bridge entry forgotten after proven stop`,
+            )
+          } else if (tc.name === 'ps-failure') {
+            assert.ok(
+              diagnosticText.includes('simulated ps error') && diagnosticText.includes('trezor-bridge recovery'),
+              `${tc.name}/${entrypoint} diagnostic=${diagnosticText}`,
+            )
+          } else if (tc.name === 'legacy-live') {
+            assert.ok(
+              diagnosticText.includes(String(watchRec?.pid)) &&
+                diagnosticText.includes('start time was not recorded') &&
+                !diagnosticText.includes('unreadable'),
+              `${tc.name}/${entrypoint} diagnostic=${diagnosticText}`,
+            )
+          }
         } finally {
-          for (const target of killTargets) {
-            try {
-              process.kill(-target, 'SIGTERM')
-            } catch {
-              // already exited
-            }
-            try {
-              process.kill(target, 'SIGTERM')
-            } catch {
-              // already exited
-            }
+          if (liveGroupTarget !== null) {
+            terminateIgnoringEsrch(-liveGroupTarget)
+            terminateIgnoringEsrch(liveGroupTarget)
+          }
+          if (liveChildTarget !== null) {
+            terminateIgnoringEsrch(liveChildTarget)
           }
           rmSync(paths.runDir, { recursive: true, force: true })
           rmSync(scratch, { recursive: true, force: true })
@@ -1038,6 +1111,107 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       }
     })
   }
+
+  it('deferred bridge recovery refuses when snapshot reports no rows for a live leaderless group', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'bcc-trezor-empty-snap-'))
+    const { root, paths } = makeFakeRun('trezor-empty-snap-live-group')
+    let pgid: number | null = null
+    let childPid: number | null = null
+    try {
+      const grp = await spawnLeaderlessGroup(scratch)
+      pgid = grp.pgid
+      childPid = grp.childPid
+      const watchRec = { name: 'live-child', pid: grp.childPid, startedAt: grp.childStartedAt }
+      const unresolvedPath = unresolvedTrezorBridgeFile(paths)
+      writeJson(
+        unresolvedPath,
+        {
+          name: 'trezor-bridge',
+          pid: grp.pgid,
+          startedAt: 'Mon Jan  1 00:00:00 1990',
+          detail: 'live leaderless group hidden from ps snapshot',
+          recordedAt: new Date().toISOString(),
+        },
+        0o600,
+      )
+      const res = await resolveUnresolvedTrezorBridge(paths, {
+        readGroupSnapshot: () => ({ ok: true, rows: [] }),
+      })
+      assert.equal(res.ok, false)
+      assert.equal(existsSync(unresolvedPath), true)
+      assert.equal(isOurProcess(watchRec), true)
+      assert.ok(res.error.includes(`PGID ${grp.pgid}`) && res.error.includes(unresolvedPath))
+    } finally {
+      if (pgid !== null) {
+        terminateIgnoringEsrch(-pgid)
+      }
+      if (childPid !== null) {
+        terminateIgnoringEsrch(childPid)
+      }
+      rmSync(root, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  it('deferred bridge recovery refuses malformed lstart values instead of treating them as reuse', async () => {
+    const { root, paths } = makeFakeRun('trezor-malformed-lstart')
+    let procPid: number | null = null
+    try {
+      const proc = spawnDetached(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+        env: ChildEnv.with(),
+        stdio: 'ignore',
+      })
+      assert.ok(proc.pid !== undefined)
+      procPid = proc.pid
+      const startedAt = processStartTime(proc.pid)
+      assert.ok(startedAt !== null)
+      const watchRec = { name: 'decoy', pid: proc.pid, startedAt }
+      const unresolvedPath = unresolvedTrezorBridgeFile(paths)
+
+      writeJson(
+        unresolvedPath,
+        {
+          name: 'trezor-bridge',
+          pid: proc.pid,
+          startedAt: 'not-a-canonical-lstart',
+          detail: 'malformed recorded start time',
+          recordedAt: new Date().toISOString(),
+        },
+        0o600,
+      )
+      const badRecorded = await resolveUnresolvedTrezorBridge(paths)
+      assert.equal(badRecorded.ok, false)
+      assert.equal(existsSync(unresolvedPath), true)
+      assert.equal(isOurProcess(watchRec), true)
+
+      writeJson(
+        unresolvedPath,
+        {
+          name: 'trezor-bridge',
+          pid: proc.pid,
+          startedAt,
+          detail: 'malformed observed start time',
+          recordedAt: new Date().toISOString(),
+        },
+        0o600,
+      )
+      const badObserved = await resolveUnresolvedTrezorBridge(paths, {
+        readGroupSnapshot: (leader) => ({
+          ok: true,
+          rows: [{ pid: leader, pgid: leader, stat: 'S', lstart: '2026-01-01T00:00:00Z' }],
+        }),
+      })
+      assert.equal(badObserved.ok, false)
+      assert.equal(existsSync(unresolvedPath), true)
+      assert.equal(isOurProcess(watchRec), true)
+    } finally {
+      if (procPid !== null) {
+        terminateIgnoringEsrch(-procPid)
+        terminateIgnoringEsrch(procPid)
+      }
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 
   it('rollback keeps container and recovery state when stopBridge returns still-running', async () => {
     const { root, paths } = makeFakeRun('trezor-rollback-still-running')

@@ -601,8 +601,60 @@ export function unresolvedTrezorBridgeFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-bridge-unresolved.json')
 }
 
+export function readUnresolvedTrezorBridge(paths: RunPaths): JsonFile<UnresolvedTrezorBridgeRecord> {
+  return readJsonFile(UnresolvedTrezorBridgeSchema, unresolvedTrezorBridgeFile(paths))
+}
+
+export function isDeferredTrezorBridge(
+  recorded: RecordedProcess,
+  unresolved: JsonFile<UnresolvedTrezorBridgeRecord>,
+): boolean {
+  if (recorded.name !== 'trezor-bridge') {
+    return false
+  }
+  if (unresolved.status === 'invalid') {
+    return true
+  }
+  return unresolved.status === 'ok' && recorded.pid === unresolved.value.pid
+}
+
+export function retireDeferredTrezorBridges(
+  tracking: RunTracking,
+  state: RunState | null,
+  processesFileOk: boolean,
+  deferred: readonly RecordedProcess[],
+): void {
+  if (deferred.length === 0) {
+    return
+  }
+  if (processesFileOk) {
+    tracking.forgetEmulatorBridges(deferred)
+  }
+  if (state?.emulators === undefined) {
+    return
+  }
+  const deferredPids = new Set(deferred.map((entry) => entry.pid))
+  const hasDeferred = state.emulators.some(
+    (emulator) =>
+      emulator.device === 'trezor' && emulator.bridge !== undefined && deferredPids.has(emulator.bridge.pid),
+  )
+  if (!hasDeferred) {
+    return
+  }
+  const emulators = state.emulators.map((emulator) => {
+    if (emulator.device === 'trezor' && emulator.bridge !== undefined && deferredPids.has(emulator.bridge.pid)) {
+      const { bridge: _, ...rest } = emulator
+      return rest
+    }
+    return emulator
+  })
+  tracking.writeRunState({ ...state, emulators })
+}
+
+const CANONICAL_LSTART_RE = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}$/
+
 function formatGroupMembers(rows: readonly ScopedProcessRow[]): string {
-  return rows.map((row) => `PID ${row.pid} (started ${row.lstart})`).join(', ')
+  return rows.map((row) => `PID ${row.pid} (started ${row.lstart} UTC)`).join(', ')
 }
 
 function probeLeaderEsrch(pid: number): 'esrch' | 'alive' | 'unknown' {
@@ -620,9 +672,28 @@ function probeLeaderEsrch(pid: number): 'esrch' | 'alive' | 'unknown' {
   }
 }
 
+function probeGroupEsrch(pid: number): 'esrch' | 'alive' | 'unknown' {
+  if (pid <= 1) {
+    return 'unknown'
+  }
+  try {
+    process.kill(-pid, 0)
+    return 'alive'
+  } catch (error) {
+    if (parseUnknown(NoSuchProcessSchema, error).isOk()) {
+      return 'esrch'
+    }
+    if (parseUnknown(NotPermittedSchema, error).isOk()) {
+      return 'alive'
+    }
+    return 'unknown'
+  }
+}
+
 export interface UnresolvedBridgeDeps {
   stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
   readGroupSnapshot?: (leader: number) => ScopedProcessSnapshot
+  beforeUnlink?: () => void
 }
 
 export async function resolveUnresolvedTrezorBridge(
@@ -642,57 +713,90 @@ export async function resolveUnresolvedTrezorBridge(
   if (!snap.ok) {
     return {
       ok: false,
-      error: `trezor-bridge recovery (PGID ${pid}): ${snap.detail}; confirm whether any process in PGID ${pid} is the Trezor bridge before stopping it, or delete ${file}`,
+      error: `trezor-bridge recovery (PGID ${pid}): ${snap.detail}; run ${HELPER} cleanup (or emulator stop) again, or if any process in PGID ${pid} is the Trezor bridge, stop it; if not, delete ${file}`,
     }
   }
+  const groupRows = snap.rows.filter((row) => row.pgid === pid)
   const leaderRow = snap.rows.find((row) => row.pid === pid)
-  const liveMembers = snap.rows.filter((row) => row.pgid === pid && !row.stat.startsWith('Z'))
+  const liveMembers = groupRows.filter((row) => !row.stat.startsWith('Z'))
 
   if (leaderRow !== undefined) {
-    if (startedAt !== null && leaderRow.lstart !== startedAt) {
-      rmSync(file, { force: true })
-      return { ok: true }
+    if (startedAt !== null) {
+      if (!CANONICAL_LSTART_RE.test(startedAt) || !CANONICAL_LSTART_RE.test(leaderRow.lstart)) {
+        return {
+          ok: false,
+          error: `trezor-bridge recovery (PGID ${pid}): start time format could not be verified (recorded "${startedAt}", observed "${leaderRow.lstart}"); if PID ${pid} is the Trezor bridge, stop it; if not, delete ${file}. Then run ${HELPER} cleanup (or emulator stop) again`,
+        }
+      }
+      if (leaderRow.lstart !== startedAt) {
+        deps.beforeUnlink?.()
+        rmSync(file, { force: true })
+        return { ok: true }
+      }
     }
     if (leaderRow.stat.startsWith('Z')) {
       if (liveMembers.length === 0) {
+        deps.beforeUnlink?.()
         rmSync(file, { force: true })
         return { ok: true }
       }
       return {
         ok: false,
-        error: `trezor-bridge recovery (PGID ${pid}): leader is a zombie and group still has live members [${formatGroupMembers(liveMembers)}]; confirm whether they are the Trezor bridge before stopping them, or delete ${file}`,
+        error: `trezor-bridge recovery (PGID ${pid}): leader is a zombie and group still has live members [${formatGroupMembers(liveMembers)}]; if they are the Trezor bridge, stop them; if not, delete ${file}. Then run ${HELPER} cleanup (or emulator stop) again`,
       }
     }
     if (startedAt === null) {
       const listed = liveMembers.length > 0 ? liveMembers : [leaderRow]
       return {
         ok: false,
-        error: `trezor-bridge recovery (PGID ${pid}): start time was not recorded and live processes exist [${formatGroupMembers(listed)}]; confirm whether they are the Trezor bridge before stopping them, or delete ${file}`,
+        error: `trezor-bridge recovery (PGID ${pid}): start time was not recorded and live processes exist [${formatGroupMembers(listed)}]; if they are the Trezor bridge, stop them; if not, delete ${file}. Then run ${HELPER} cleanup (or emulator stop) again`,
       }
     }
     const recorded: RecordedProcess = { name, pid, startedAt }
     const outcome = await (deps.stopProcess ?? stopProcess)(recorded)
     if (outcome.state === 'unknown' || outcome.state === 'still-running') {
-      return { ok: false, error: `trezor-bridge (PGID ${pid}): ${outcome.detail}` }
+      return {
+        ok: false,
+        error: `trezor-bridge recovery (PGID ${pid}): ${outcome.detail}; if PID ${pid} is the Trezor bridge, stop it; if not, delete ${file}. Then run ${HELPER} cleanup (or emulator stop) again`,
+      }
     }
+    deps.beforeUnlink?.()
     rmSync(file, { force: true })
     return { ok: true, stopped: recorded }
   }
 
   const leaderState = probeLeaderEsrch(pid)
   if (leaderState !== 'esrch') {
+    const detail =
+      leaderState === 'alive'
+        ? `PID ${pid} answered but ps did not list it`
+        : `leader probe was inconclusive (${leaderState})`
     return {
       ok: false,
-      error: `trezor-bridge recovery (PGID ${pid}): leader probe was inconclusive (${leaderState}); confirm whether any process in PGID ${pid} is the Trezor bridge before stopping it, or delete ${file}`,
+      error: `trezor-bridge recovery (PGID ${pid}): ${detail}; run ${HELPER} cleanup (or emulator stop) again, or if any process in PGID ${pid} is the Trezor bridge, stop it; if not, delete ${file}`,
     }
   }
   if (liveMembers.length === 0) {
+    if (groupRows.length === 0) {
+      const groupProbe = probeGroupEsrch(pid)
+      if (groupProbe !== 'esrch') {
+        const detail =
+          groupProbe === 'alive'
+            ? `PGID ${pid} answered but ps did not list it`
+            : `group probe was inconclusive (${groupProbe})`
+        return {
+          ok: false,
+          error: `trezor-bridge recovery (PGID ${pid}): ${detail}; run ${HELPER} cleanup (or emulator stop) again, or if any process in PGID ${pid} is the Trezor bridge, stop it; if not, delete ${file}`,
+        }
+      }
+    }
+    deps.beforeUnlink?.()
     rmSync(file, { force: true })
     return { ok: true }
   }
   return {
     ok: false,
-    error: `trezor-bridge recovery (PGID ${pid}): leader exited but group still has live members [${formatGroupMembers(liveMembers)}] whose ownership cannot be proven; confirm whether they are the Trezor bridge before stopping them, or delete ${file}`,
+    error: `trezor-bridge recovery (PGID ${pid}): leader exited but group still has live members [${formatGroupMembers(liveMembers)}] whose ownership cannot be proven; if they are the Trezor bridge, stop them; if not, delete ${file}. Then run ${HELPER} cleanup (or emulator stop) again`,
   }
 }
 
@@ -2691,11 +2795,21 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
       addProcess(emulator.bridge)
     }
   }
+  const unresolvedTrezorRecord = readUnresolvedTrezorBridge(paths)
+  const deferredTrezorBridges: RecordedProcess[] = []
+  const genericProcesses: RecordedProcess[] = []
+  for (const recorded of processes) {
+    if (isDeferredTrezorBridge(recorded, unresolvedTrezorRecord)) {
+      deferredTrezorBridges.push(recorded)
+    } else {
+      genericProcesses.push(recorded)
+    }
+  }
   const confirmedStopped: RecordedProcess[] = []
   const confirmedGoneBridges: RecordedProcess[] = []
   let ledgerBridgeUnresolved = false
   let trezorBridgeUnresolved = false
-  for (const recorded of processes) {
+  for (const recorded of genericProcesses) {
     const outcome = await stop(recorded)
     if (outcome.state === 'unknown' || outcome.state === 'still-running') {
       errors.push(`${recorded.name} (PID ${recorded.pid}): ${outcome.detail}; keeping ${paths.runDir}`)
@@ -2715,6 +2829,9 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
   const unresolvedBridge = await resolveUnresolvedTrezorBridge(paths, {
     stopProcess: stop,
     readGroupSnapshot: deps.readGroupSnapshot,
+    beforeUnlink: () => {
+      retireDeferredTrezorBridges(tracking, state, processesFile.status === 'ok', deferredTrezorBridges)
+    },
   })
   if (!unresolvedBridge.ok) {
     trezorBridgeUnresolved = true
