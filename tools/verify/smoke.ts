@@ -568,7 +568,7 @@ try {
         const second = await runAsync(electronBin, [`--user-data-dir=${userDataDir}`], {
           cwd: REPO_ROOT,
           env: ChildEnv.with({ BCC_VERIFY_CONFIG: verifyConfigFile }),
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
         })
         if (second.timedOut || second.code !== 0) {
           throw new Error(

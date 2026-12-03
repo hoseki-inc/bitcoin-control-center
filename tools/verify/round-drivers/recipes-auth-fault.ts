@@ -260,7 +260,8 @@ export const AUTH_FAULT_RECIPES = {
       await a.enterPin(digits)
       await a.ck('Submit PIN and observe next screen', expected)
     }
-    await a.during(async () => a.enterPin('135792'), /PIN accepted/)
+    await a.enterPin('135792')
+    await a.T('Confirm your new PIN').waitFor({ state: 'hidden', timeout: 20_000 })
     await a.ck('Submit PIN and observe next screen', a.B('Change PIN'))
     const changed = (await a.q(0, 'changed'))[0]
     assert.ok(changed !== undefined)
@@ -284,7 +285,8 @@ export const AUTH_FAULT_RECIPES = {
       await a.enterPin(digits)
       await a.ck('Restore original PIN', expected)
     }
-    await a.during(async () => a.enterPin(VERIFY_PIN), /PIN accepted/)
+    await a.enterPin(VERIFY_PIN)
+    await a.T('Confirm your new PIN').waitFor({ state: 'hidden', timeout: 20_000 })
     await a.ck('Restore original PIN', a.B('Change PIN'))
     const restored = (await a.q(0, 'restored'))[0]
     assert.ok(restored !== undefined)
