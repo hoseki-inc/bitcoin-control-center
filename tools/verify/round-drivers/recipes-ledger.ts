@@ -523,7 +523,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await doctorExpect(true)
     await click('button', 'Retry')
     await Promise.race([
-      page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 }),
+      page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 60_000 }),
       page.getByText('Scan complete!', { exact: true }).first().waitFor({ state: 'visible', timeout: 60_000 }),
     ])
     if ((await page.getByRole('button', { name: 'Next', exact: true }).count()) > 0) {

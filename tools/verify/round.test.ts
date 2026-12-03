@@ -114,6 +114,8 @@ import {
   stopProcess,
   stopRecordedGroups,
   wait,
+  waitForPositiveIntFile,
+  writeTextAtomic,
 } from './run'
 
 interface CapturedProcess {
@@ -1280,6 +1282,38 @@ describe('round-runner helpers', () => {
     r3()
     r4()
     assert.equal(sem.activeCount(), 0)
+
+    assert.equal(await sem.acquire(() => true), null)
+    const hold1 = await sem.acquire()
+    const hold2 = await sem.acquire()
+    const hold3 = await sem.acquire()
+    assert.ok(hold1 !== null && hold2 !== null && hold3 !== null)
+    const cancelledWaiter = sem.acquire()
+    sem.cancelWaiters()
+    assert.equal(await cancelledWaiter, null)
+    hold1()
+    hold2()
+    hold3()
+    assert.equal(sem.activeCount(), 0)
+  })
+
+  it('waitForPositiveIntFile ignores an empty file until a positive port is atomically published', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bcc-port-file-'))
+    try {
+      const portFile = join(dir, 'fake-control-port.txt')
+      writeFileSync(portFile, '')
+      const publishTimer = setTimeout(() => {
+        writeTextAtomic(portFile, '41234')
+      }, 50)
+      try {
+        const port = await waitForPositiveIntFile(portFile, 2_000, 10)
+        assert.equal(port, 41234)
+      } finally {
+        clearTimeout(publishTimer)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('runs packaged smokes sequentially in the electron lane only after other electron journeys finish', async () => {

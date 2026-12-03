@@ -1065,12 +1065,11 @@ type JsonRecord =
   | z.infer<typeof UnresolvedTrezorBridgeSchema>
   | z.infer<typeof FakesRecordSchema>
 
-/** Writes through a sibling temp file and a rename, so readers see the old file or the new one, never half of one. */
-export function writeJson(file: string, value: JsonRecord, mode?: number): void {
+export function writeTextAtomic(file: string, value: string, mode?: number): void {
   mkdirSync(dirname(file), { recursive: true })
   const tempFile = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    writeFileSync(tempFile, `${JSON.stringify(value, null, 2)}\n`, mode !== undefined ? { mode } : undefined)
+    writeFileSync(tempFile, value, mode !== undefined ? { mode } : undefined)
     renameSync(tempFile, file)
   } catch (error) {
     try {
@@ -1080,6 +1079,33 @@ export function writeJson(file: string, value: JsonRecord, mode?: number): void 
     }
     throw error
   }
+}
+
+export async function waitForPositiveIntFile(file: string, timeoutMs = 5_000, pollMs = 20): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let lastRaw: string | null = null
+  while (Date.now() < deadline) {
+    if (existsSync(file)) {
+      try {
+        lastRaw = readFileSync(file, 'utf8').trim()
+        const parsed = Number(lastRaw)
+        if (Number.isInteger(parsed) && parsed > 0) {
+          return parsed
+        }
+      } catch {
+        // Retry until the deadline if the file is mid-replacement.
+      }
+    }
+    await wait(pollMs)
+  }
+  throw new Error(
+    `Timed out waiting for positive integer in ${file} within ${timeoutMs}ms (last read: ${JSON.stringify(lastRaw)})`,
+  )
+}
+
+/** Writes through a sibling temp file and a rename, so readers see the old file or the new one, never half of one. */
+export function writeJson(file: string, value: JsonRecord, mode?: number): void {
+  writeTextAtomic(file, `${JSON.stringify(value, null, 2)}\n`, mode)
 }
 
 function git(root: string, args: string[]): string {
