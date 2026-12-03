@@ -2447,6 +2447,41 @@
               "driver": "agent"
             }
           ]
+        },
+        {
+          "id": "desktop-ledger",
+          "does": "Connects, rejects, and signs with a Ledger in the packaged macOS app through the per-run SOCKS5 proxy and WebHID shim",
+          "routes": ["/accounts/verify/ledger", "/accounts/:claimId/signing"],
+          "needs": "ledger-emulator",
+          "subFeatures": [
+            {
+              "id": "connect-and-sign",
+              "kind": "happy",
+              "does": "Packaged app discovers the Flex account, signs on-device, passes the BIP-322 oracle, and survives reload"
+            },
+            {
+              "id": "user-reject",
+              "kind": "failure",
+              "does": "Rejecting on the Flex keeps the claim pending and allows retrying to sign"
+            },
+            {
+              "id": "nanosp-and-disconnect",
+              "kind": "edge",
+              "does": "Nano S Plus connects, survives a mid-sign disconnect with replug, and signs in the packaged app"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "packaged-sign-ledger.md",
+              "proves": ["connect-and-sign", "user-reject"],
+              "driver": "scripted"
+            },
+            {
+              "file": "desktop-ledger.md",
+              "proves": ["nanosp-and-disconnect"],
+              "driver": "agent"
+            }
+          ]
         }
       ]
     },

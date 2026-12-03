@@ -22,6 +22,7 @@ export interface LedgerLaunch {
   model: LedgerModel
   seed: EmulatorSeedName
   bridge?: BridgeRequest
+  registerInRunState?: boolean
   log?: (line: string) => void
 }
 
@@ -34,7 +35,7 @@ export async function startLedger(
   launch: LedgerLaunch,
 ): Promise<Result<EmulatorState, LedgerStartFailure>> {
   const log = launch.log ?? console.log
-  const refused = await reserve(paths)
+  const refused = await reserve(paths, launch.registerInRunState !== false)
   if (refused !== null) {
     return Err({ message: refused })
   }
@@ -56,6 +57,9 @@ export async function startLedger(
     const ledgerStart: LedgerStart = { ...start, elfPath: elf.unwrap() }
     if (launch.bridge !== undefined) {
       ledgerStart.bridge = launch.bridge
+    }
+    if (launch.registerInRunState !== undefined) {
+      ledgerStart.registerInRunState = launch.registerInRunState
     }
     return await startLedgerEmulatorChecked(paths, ledgerStart)
   } catch (error) {

@@ -90,7 +90,7 @@ writeFileSync(`${attempt}/01-step.aria.txt`, await page.locator('body').ariaSnap
 - Without `--setup-pin-in-ui`, launch sets the PIN after the window has loaded, so the window can still show `Set up your PIN`. Reload the page, then wait for either the PIN prompt or the app: enter `246813` only if it asks. A tab already unlocked stays unlocked across a reload.
 - CDP key events reach the page, not the macOS menu, so a script can't press `Cmd+W`. `kill -USR2 <electronPid>` closes the window the same way in verify mode.
 - Build the `.app` once and reuse it on every later run with `launch --electron --app <path>` (for example `desktop/release/mac-arm64/Bitcoin Control Center.app`). Launch prints the bundle's commit and warns when it isn't the checkout's.
-- Trezor devices stay manual checks in the app, and so does a Ledger in the packaged app. So do the tray menu, links that open the system browser, and the macOS administrator prompt for a PIN reset, which the map marks `manual`.
+- Emulated Trezor and Ledger devices work in both web runs and the packaged macOS app (`launch --electron --emulator trezor` and `launch --electron --emulator ledger`). Physical USB/HID enumeration, the tray menu, links that open the system browser, and the macOS administrator prompt for a PIN reset stay `manual`.
 
 - Read the feature's recipe before driving. It lists the entry points, the exact handles and the end state that proves the feature works.
 - Find elements by role and accessible name, never by coordinates or tab order. Take a fresh snapshot after every navigation, since references go stale.

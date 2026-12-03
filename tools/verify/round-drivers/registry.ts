@@ -21,7 +21,7 @@ export const LEDGER_MAPPED_RECIPES = new Set(['add-ledger', 'hardware-test-page'
 
 export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor', 'add-trezor'])
 
-export const PACKAGED_EMULATOR_RECIPES = new Set(['packaged-sign-trezor'])
+export const PACKAGED_EMULATOR_RECIPES = new Set(['packaged-sign-trezor', 'packaged-sign-ledger'])
 
 const DESKTOP_WEB_RECIPES = new Set([
   'settings-electrum',
@@ -39,6 +39,7 @@ const ELECTRON_RECIPES = new Set([
   'statement-pdf-download',
   'desktop-shell',
   'packaged-sign-trezor',
+  'packaged-sign-ledger',
 ])
 
 const PIN_RECIPES = new Set(['pin-lock', 'settings-security', 'pin-reset'])
@@ -94,7 +95,7 @@ export function launchSpecForMappedRecipe(recipeId: string, appBundle?: string):
   if (recipeId === 'desktop-shell') {
     flags.push('--setup-pin-in-ui')
   }
-  if (LEDGER_MAPPED_RECIPES.has(recipeId)) {
+  if (LEDGER_MAPPED_RECIPES.has(recipeId) || recipeId === 'packaged-sign-ledger') {
     flags.push('--emulator', 'ledger', '--ledger-model', 'flex')
   }
   if (TREZOR_MAPPED_RECIPES.has(recipeId) || recipeId === 'packaged-sign-trezor') {

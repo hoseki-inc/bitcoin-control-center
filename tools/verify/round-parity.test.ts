@@ -246,10 +246,11 @@ describe('round-parity', () => {
   })
 
   it('maps packaged-sign-* recipes to the electron lane and reports pending devices as PENDING (not PASS) until their chunks land', () => {
+    assert.deepEqual(PENDING_PACKAGED_SIGN_DEVICES, {})
     assert.equal(laneForRecipe('packaged-sign-trezor'), 'electron')
     assert.equal(laneForRecipe('packaged-sign-ledger'), 'electron')
 
-    const mapped = loadMappedRecipeIds().filter((id) => id !== 'packaged-sign-trezor')
+    const mapped = loadMappedRecipeIds().filter((id) => id !== 'packaged-sign-trezor' && id !== 'packaged-sign-ledger')
     withPassingInput(
       mapped,
       (input) => {
@@ -257,7 +258,7 @@ describe('round-parity', () => {
           ...input,
           pendingPackagedSignDevices: {
             trezor: 'pending until chunk 5 (packaged Trezor signature journey)',
-            ledger: PENDING_PACKAGED_SIGN_DEVICES.ledger,
+            ledger: 'pending until chunk 6 (packaged Ledger signature journey)',
           },
         })
         assert.equal(report.ok, true, report.failures.join('\n'))
@@ -282,15 +283,15 @@ describe('round-parity', () => {
 
   it('hard-fails a full round when a pending mark is removed and packaged-sign coverage is missing, failing, or on the web lane', () => {
     const mapped = loadMappedRecipeIds()
-    const mappedWithoutPackagedTrezor = mapped.filter((id) => id !== 'packaged-sign-trezor')
+    const mappedWithoutPackaged = mapped.filter((id) => id !== 'packaged-sign-trezor' && id !== 'packaged-sign-ledger')
 
     // Missing after removing the trezor pending mark (simulating chunk 5)
     withPassingInput(
-      mappedWithoutPackagedTrezor,
+      mappedWithoutPackaged,
       (input) => {
         const report = evaluateRoundParity({
           ...input,
-          pendingPackagedSignDevices: { ledger: PENDING_PACKAGED_SIGN_DEVICES.ledger },
+          pendingPackagedSignDevices: { ledger: 'pending until chunk 6 (packaged Ledger signature journey)' },
         })
         assert.equal(report.ok, false)
         assert.equal(report.fullRound, true)
@@ -309,7 +310,7 @@ describe('round-parity', () => {
 
     // Missing both after removing all pending marks (simulating chunk 6)
     withPassingInput(
-      mappedWithoutPackagedTrezor,
+      mappedWithoutPackaged,
       (input) => {
         const report = evaluateRoundParity({ ...input, pendingPackagedSignDevices: {} })
         assert.equal(report.ok, false)

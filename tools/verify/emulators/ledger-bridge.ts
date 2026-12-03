@@ -47,6 +47,7 @@ import {
   isValidContinuationApdu,
   mutateBadSignature,
 } from './ledger-fault'
+import { type LoopbackSocks5Proxy, startLoopbackSocks5Proxy } from './socks5-proxy'
 import { SHIM_ROUTE } from './webhid-shim'
 
 // The per-run Ledger bridge. Its drive proxy serves Control Center from the run's Sentinel byte for byte, except that
@@ -509,6 +510,7 @@ const PROMPTS: ReadonlySet<ScreenKind> = new Set(['review', 'approve', 'reject',
 const ButtonSchema = z.object({ button: z.enum(LEDGER_BUTTONS).optional() })
 const FaultBodySchema = z.object({ mode: z.enum(LEDGER_FAULTS) }).strict()
 const EmptyBodySchema = z.object({}).strict()
+const TargetBodySchema = z.object({ target: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+$/) }).strict()
 
 export interface BridgeOptions {
   /** The run's Sentinel. */
@@ -519,6 +521,7 @@ export interface BridgeOptions {
   token: string
   /** The bundled shim (`bundleShim`). */
   shim: string
+  socksProxy?: boolean
   api?: SpeculosApi
   apduTimeoutMs?: number
   pollMs?: number
@@ -532,6 +535,7 @@ export interface BridgeOptions {
 export interface Bridge {
   drivePort: number
   controlPort: number
+  socksPort?: number
   queue: ApduQueue
   mode: () => BridgeMode
   close: () => Promise<void>
@@ -543,7 +547,9 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   const { model } = options
   const pollMs = options.pollMs ?? 300
   const abandonUnknownMs = options.abandonUnknownMs ?? ABANDON_UNKNOWN_MS
-  const target = new URL(options.target)
+  let target = new URL(options.target)
+  let proxyTargetPort: number | null = null
+  let socksProxy: LoopbackSocks5Proxy | null = null
   let latchedManual = options.mode === 'manual'
   const lifecycle = { closed: false }
   const inFlight = new Set<symbol>()
@@ -709,7 +715,9 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   let drivePort = 0
 
   const ledgerRoute = async (req: IncomingMessage, res: ServerResponse, path: string): Promise<void> => {
-    if (!isSameOriginLoopback(req, drivePort)) {
+    const allowedOrigin =
+      isSameOriginLoopback(req, drivePort) || (proxyTargetPort !== null && isSameOriginLoopback(req, proxyTargetPort))
+    if (!allowedOrigin) {
       reply(res, 403, 'cross-origin requests are not allowed')
       return
     }
@@ -793,7 +801,10 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   const driveServer = createServer((req, res) => {
     const path = new URL(req.url ?? '/', 'http://bridge').pathname
     if (path === SHIM_FILE) {
-      if (loopbackHost(req, drivePort) === null) {
+      const allowedHost =
+        loopbackHost(req, drivePort) !== null ||
+        (proxyTargetPort !== null && loopbackHost(req, proxyTargetPort) !== null)
+      if (!allowedHost) {
         reply(res, 403, 'cross-origin requests are not allowed')
         return
       }
@@ -817,6 +828,30 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       const png = await drive(async () => api.screenshot())
       res.writeHead(200, { 'content-type': 'image/png' })
       res.end(png)
+      return
+    }
+    if (path === '/target' && req.method === 'POST') {
+      const parsed = parseStrictJson(TargetBodySchema, await readBody(req))
+      if (parsed === null) {
+        reply(res, 400, 'expected {"target": "http://127.0.0.1:<port>"}')
+        return
+      }
+      const nextTarget = new URL(parsed.target)
+      const nextPort = Number(nextTarget.port)
+      if (!Number.isInteger(nextPort) || nextPort <= 0) {
+        reply(res, 400, 'target must include a positive port')
+        return
+      }
+      if (proxyTargetPort !== null && socksProxy !== null) {
+        socksProxy.clearRewrite(proxyTargetPort)
+      }
+      target = nextTarget
+      proxyTargetPort = nextPort
+      if (socksProxy !== null) {
+        socksProxy.setRewrite(nextPort, drivePort)
+      }
+      log(`Ledger bridge target updated to ${target.origin}`)
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
       return
     }
     if (path === '/fault' && req.method === 'POST') {
@@ -990,11 +1025,14 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   }
 
   drivePort = await listenLoopback(driveServer)
+  if (options.socksProxy === true) {
+    socksProxy = await startLoopbackSocks5Proxy({ log })
+  }
   const { server: controlServer, port: controlPort } = await startTokenControlServer({
     token: options.token,
     onRequest: controlRoute,
   })
-  return {
+  const bridge: Bridge = {
     drivePort,
     controlPort,
     queue,
@@ -1005,9 +1043,16 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       for (const listener of events) {
         listener.end()
       }
+      if (socksProxy !== null) {
+        await socksProxy.close()
+      }
       await closeServers([driveServer, controlServer])
     },
   }
+  if (socksProxy !== null) {
+    bridge.socksPort = socksProxy.port
+  }
+  return bridge
 }
 
 /** The shim as one browser script, bundled from webhid-shim.ts in memory. */
@@ -1047,6 +1092,7 @@ export interface BridgeControl {
   screenshot: () => Promise<Buffer>
   fault: (mode: LedgerFault) => Promise<BridgeStatus>
   disconnect: () => Promise<BridgeStatus>
+  setTarget: (target: string) => Promise<BridgeStatus>
 }
 
 export function bridgeControl(record: BridgeRecord, timeoutMs = 120_000): BridgeControl {
@@ -1103,5 +1149,7 @@ export function bridgeControl(record: BridgeRecord, timeoutMs = 120_000): Bridge
     fault: async (mode) =>
       parseStatus(await call('/fault', { method: 'POST', body: JSON.stringify({ mode }) }), '/fault'),
     disconnect: async () => parseStatus(await call('/disconnect', { method: 'POST', body: '{}' }), '/disconnect'),
+    setTarget: async (target) =>
+      parseStatus(await call('/target', { method: 'POST', body: JSON.stringify({ target }) }), '/target'),
   }
 }

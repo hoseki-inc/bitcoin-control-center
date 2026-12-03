@@ -77,6 +77,7 @@ export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = 
   const log = options.log ?? (() => undefined)
   const refused: string[] = []
   const sockets = new Set<Socket>()
+  const tunnels = new Set<{ fromPort: number; client: Socket; upstream: Socket }>()
 
   const server = createServer((client) => {
     sockets.add(client)
@@ -146,8 +147,11 @@ export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = 
       upstream = connect({ host: targetHost, port: targetPort })
       sockets.add(upstream)
       const sock = upstream
+      const tunnel = { fromPort: parsed.port, client, upstream: sock }
+      tunnels.add(tunnel)
       sock.on('close', () => {
         sockets.delete(sock)
+        tunnels.delete(tunnel)
         client.destroy()
       })
       sock.on('connect', () => {
@@ -183,6 +187,12 @@ export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = 
     port,
     setRewrite: (fromPort, toPort) => {
       rewrites.set(fromPort, toPort)
+      for (const tunnel of tunnels) {
+        if (tunnel.fromPort === fromPort) {
+          tunnel.client.destroy()
+          tunnel.upstream.destroy()
+        }
+      }
     },
     clearRewrite: (fromPort) => {
       rewrites.delete(fromPort)

@@ -53,6 +53,7 @@ import {
   runInterruptLaunchExercise,
   runKilledBridgeExercise,
   runManualExercise,
+  runPackagedSignLedgerRecipe,
   runQuarantineExercise,
   runStaleProcessExercise,
   runUnconfirmedStopExercise,
@@ -1833,6 +1834,7 @@ export const RECIPE_CEILING_MS = {
   'onboarding-server-tor': 240_000,
   'packaged-smoke': 270_000,
   'packaged-sign-trezor': 300_000,
+  'packaged-sign-ledger': 300_000,
   'pending-claim-resume': DEFAULT_JOURNEY_CEILING_MS,
   'pin-lock': 210_000,
   'pin-reset': DEFAULT_JOURNEY_CEILING_MS,
@@ -2422,6 +2424,8 @@ async function executePlannedRun(
           }
           if (recipe === 'packaged-sign-trezor') {
             await runPackagedSignTrezorRecipe(exCtx)
+          } else if (recipe === 'packaged-sign-ledger') {
+            await runPackagedSignLedgerRecipe(exCtx)
           } else {
             throw new Error(`Unhandled packaged emulator recipe: ${recipe}`)
           }

@@ -335,6 +335,12 @@ async function probeBridge(
   } catch (error) {
     problems.push(`the drive proxy did not answer: ${error instanceof Error ? error.message : String(error)}`)
   }
+  if (
+    bridge.socksPort !== undefined &&
+    !portOwnershipFromSnapshot(bridge.socksPort, bridge.pid, listenersByPort, groupsByPid).owned
+  ) {
+    problems.push(`Ledger SOCKS5 proxy port ${bridge.socksPort} is not held by the Ledger bridge`)
+  }
   return problems
 }
 

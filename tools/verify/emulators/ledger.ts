@@ -107,7 +107,7 @@ export async function withLedgerDriveLock<T>(paths: RunPaths, fn: () => Promise<
  * Why a Ledger emulator can't start on this run now, or null. A start this process already reserved may go on; a
  * reservation whose owner died is taken over once nothing else is recorded. Read under the run's lock.
  */
-function startProblem(paths: RunPaths): string | null {
+function startProblem(paths: RunPaths, requireRunState = true): string | null {
   const reservation = readReservation(paths)
   if (reservation.status === 'invalid') {
     return `${invalidMessage(reservation)}; delete it once no emulator start is running`
@@ -118,11 +118,11 @@ function startProblem(paths: RunPaths): string | null {
   if (reservation.status === 'ok' && reservationOwnerAlive(reservation.value)) {
     return `Run ${paths.runId} already has a Ledger start in progress (PID ${reservation.value.pid})`
   }
-  const state = readRunState(paths)
-  if (state.status !== 'ok') {
-    return state.status === 'missing'
+  const state = requireRunState ? readRunState(paths) : null
+  if (requireRunState && state?.status !== 'ok') {
+    return state?.status === 'missing'
       ? `Run ${paths.runId} has no run.json; launch it first`
-      : `${state.file} is not usable; clean up and relaunch`
+      : `${paths.stateFile} is not usable; clean up and relaunch`
   }
   const containers = readContainersFile(paths)
   const intents = readIntentsFile(paths)
@@ -130,16 +130,16 @@ function startProblem(paths: RunPaths): string | null {
     return `${containers.status === 'invalid' ? containers.file : paths.intentsFile} does not parse`
   }
   const recorded =
-    (state.value.emulators ?? []).some((emulator) => emulator.device === 'ledger') ||
+    (state?.status === 'ok' && (state.value.emulators ?? []).some((emulator) => emulator.device === 'ledger')) ||
     (containers.status === 'ok' && containers.value.some((entry) => entry.name === 'emulator:ledger')) ||
     (intents.status === 'ok' && intents.value.some((entry) => entry.name === 'emulator:ledger'))
   return recorded ? `Run ${paths.runId} already has a Ledger emulator; stop it first` : null
 }
 
 /** Reserves the Ledger start for this process under the run's lock, unless something refuses it. */
-export async function reserve(paths: RunPaths): Promise<string | null> {
+export async function reserve(paths: RunPaths, requireRunState = true): Promise<string | null> {
   return withRunLock(paths, (tracking) => {
-    const problem = startProblem(paths)
+    const problem = startProblem(paths, requireRunState)
     if (problem !== null || holdsReservation(paths)) {
       return problem
     }
@@ -182,6 +182,7 @@ function publishedPort(output: string): number | null {
 export interface BridgeRequest {
   mode: BridgeMode
   target: string
+  socksProxy?: boolean
 }
 
 type BridgeState = NonNullable<EmulatorState['bridge']>
@@ -225,17 +226,17 @@ async function launchBridgeChecked(
   const forget = deps.forget ?? forgetEmulatorBridges
   mkdirSync(paths.logsDir, { recursive: true })
   const log = openSync(join(paths.logsDir, 'ledger-bridge.log'), 'a')
-  const { pid } = startGroup(
-    TSX,
-    [
-      '--tsconfig',
-      'tools/verify/tsconfig.json',
-      'tools/verify/emulators/ledger-bridge-daemon.ts',
-      ...['--run', paths.runId, '--model', request.model, '--speculos', request.speculosUrl],
-      ...['--target', request.target, '--mode', request.mode],
-    ],
-    { cwd: REPO_ROOT, env: ChildEnv.with(), log },
-  )
+  const daemonArgs = [
+    '--tsconfig',
+    'tools/verify/tsconfig.json',
+    'tools/verify/emulators/ledger-bridge-daemon.ts',
+    ...['--run', paths.runId, '--model', request.model, '--speculos', request.speculosUrl],
+    ...['--target', request.target, '--mode', request.mode],
+  ]
+  if (request.socksProxy === true) {
+    daemonArgs.push('--socks-proxy')
+  }
+  const { pid } = startGroup(TSX, daemonArgs, { cwd: REPO_ROOT, env: ChildEnv.with(), log })
   closeSync(log)
   if (pid === undefined) {
     return Err({ message: 'the Ledger bridge did not start' })
@@ -313,13 +314,17 @@ async function waitBridgeReady(
     const record = readJsonFile(BridgeRecordSchema, bridgeRecordFile(paths))
     if (record.status === 'ok' && record.value.pid === pid) {
       const url = `http://127.0.0.1:${record.value.drivePort}`
-      return Ok({
+      const state: BridgeState = {
         ...bridgeProcess,
         port: record.value.drivePort,
         url,
         controlPort: record.value.controlPort,
         mode,
-      })
+      }
+      if (record.value.socksPort !== undefined) {
+        state.socksPort = record.value.socksPort
+      }
+      return Ok(state)
     }
     if (!isOurProcess(bridgeProcess)) {
       break
@@ -336,6 +341,7 @@ export interface LedgerStart {
   elfPath: string
   daemon: DockerDaemon
   bridge?: BridgeRequest
+  registerInRunState?: boolean
   launchBridge?: BridgeLauncher
   launchBridgeDeps?: LaunchBridgeDeps
   stopBridge?: (recorded: RecordedProcess) => Promise<StopOutcome>
@@ -495,14 +501,16 @@ async function startReserved(
   }
   try {
     await withRunLock(paths, (tracking) => {
-      const state = readRunState(paths)
-      if (state.status !== 'ok') {
-        throw new Error(`run.json changed while Speculos started (${state.status})`)
-      }
       if (!holdsReservation(paths)) {
         throw new Error(`Run ${paths.runId} lost its Ledger start reservation`)
       }
-      tracking.writeRunState({ ...state.value, emulators: [...(state.value.emulators ?? []), emulator] })
+      if (start.registerInRunState !== false) {
+        const state = readRunState(paths)
+        if (state.status !== 'ok') {
+          throw new Error(`run.json changed while Speculos started (${state.status})`)
+        }
+        tracking.writeRunState({ ...state.value, emulators: [...(state.value.emulators ?? []), emulator] })
+      }
       tracking.writeReservation(null)
     })
   } catch (error) {

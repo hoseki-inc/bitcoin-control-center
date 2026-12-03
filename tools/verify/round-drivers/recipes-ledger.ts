@@ -8,6 +8,7 @@ import TransportWebHID from '@ledgerhq/hw-transport-webhid'
 import { Verifier } from 'bip322-js'
 import { type Browser, type Page, chromium } from 'playwright-core'
 import { z } from 'zod'
+import { VERIFY_PIN } from '../client'
 import { bridgeControl } from '../emulators/ledger-bridge'
 import { LEDGER_VENDOR_ID, installWebHidShim } from '../emulators/webhid-shim'
 import { ChildEnv, type ChildProcess, runCommandResult, spawnDetached, verifyCliHelperEnv } from '../process'
@@ -41,6 +42,7 @@ import {
   runHelperAsync,
   runHelperChecked,
 } from './context'
+import { formatSentinelSignedMessage, verifyStoredSignatureOracle } from './signature-oracle'
 
 const APP_MESSAGE =
   'I, the owner, affirm sole control of this account. No other third-party claims/access permitted. Ownership revocable solely by me. ID=9nQurUa5DFGSQVgVEYE9Y'
@@ -1452,4 +1454,194 @@ export async function runInterruptLaunchExercise(
   assert.equal(outcome.timedOut, false)
   assert.equal(outcome.code === 1 || outcome.code === 130 || outcome.signal === 'SIGINT', true, output)
   assert.match(output, /Launch was interrupted/, output)
+}
+
+const LedgerClaimRowSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+  is_satisfied: z.number(),
+  address: z.string().nullable(),
+  message_id: z.string(),
+  message_text: z.string(),
+  signature: z.string().nullable(),
+  signed_at: z.string().nullable(),
+})
+
+const SECONDARY_NATIVE_SEGWIT_ADDRESS = 'bc1qannfxke2tfd4l7vhepehpvt05y83v3qsf6nfkk'
+
+export async function runPackagedSignLedgerRecipe(ctx: LedgerExerciseContext): Promise<void> {
+  const { runId, log } = ctx
+  const helperOpts = helperOptsFor(ctx)
+  const paths = runPaths(runId)
+  const stateResult = readRunState(paths)
+  if (stateResult.status !== 'ok' || !stateResult.value.electron || stateResult.value.cdpPort === undefined) {
+    throw new Error(`Run ${runId} is not a running packaged Electron run`)
+  }
+  const { url, cdpPort } = stateResult.value
+
+  const beginOut = await runHelperChecked(['evidence', 'begin', 'packaged-sign-ledger', '--run', runId], helperOpts)
+  const attemptFolderMatch = /verify-output\/\S+/.exec(beginOut)
+  const attemptDir =
+    attemptFolderMatch !== null
+      ? join(EVIDENCE_ROOT, attemptFolderMatch[0].replace(/^verify-output\//, ''))
+      : join(EVIDENCE_ROOT, runId, 'packaged-sign-ledger', 'attempt-1')
+  mkdirSync(attemptDir, { recursive: true })
+
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`, { timeout: 30_000 })
+  ctx.onBrowser?.(browser)
+  let shotIndex = 0
+  const snap = async (page: Page, label: string): Promise<string> => {
+    shotIndex += 1
+    const file = join(attemptDir, `${String(shotIndex).padStart(2, '0')}-${label}.png`)
+    await page.screenshot({ path: file })
+    return file
+  }
+
+  const queryLedgerClaim = (claimId: string, file: string): z.infer<typeof LedgerClaimRowSchema> => {
+    const sql = `SELECT a.id, a.status, c.is_satisfied, s.address, s.id AS message_id, s.message_text, s.signature, s.signed_at FROM accounts a JOIN keystores k ON k.account_id = a.id JOIN challenges c ON c.account_id = a.id JOIN signed_messages s ON s.challenge_id = c.id AND s.keystore_id = k.id WHERE a.id = '${claimId}' AND k.wallet = 'ledger'`
+    const rows = runQuerySql(runId, sql)
+    writeFileSync(join(attemptDir, file), `${JSON.stringify(rows, null, 2)}\n`)
+    const parsed = parseUnknown(LedgerClaimRowSchema, rows[0])
+    if (parsed.isErr()) {
+      throw new Error(`Expected Ledger claim row in ${file}: ${parsed.unwrapErr().message}`)
+    }
+    return parsed.unwrap()
+  }
+
+  try {
+    const context = browser.contexts()[0]
+    if (context === undefined) {
+      throw new Error(`Packaged Electron CDP on port ${cdpPort} has no browser context`)
+    }
+    const page = context.pages()[0]
+    if (page === undefined) {
+      throw new Error(`Packaged Electron CDP on port ${cdpPort} has no page`)
+    }
+
+    const unlockPinIfVisible = async (): Promise<void> => {
+      if (
+        await page
+          .getByText('Set up your PIN', { exact: true })
+          .first()
+          .isVisible()
+          .catch(() => false)
+      ) {
+        await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
+      }
+      const pinInput = page.locator('input[aria-label="PIN, 6 digits"]')
+      const enterPin = page.getByText('Enter your PIN', { exact: true })
+      const showedPin = await enterPin.isVisible().catch(() => false)
+      if (!showedPin) {
+        await Promise.race([enterPin.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined), wait(500)])
+      }
+      if (await enterPin.isVisible().catch(() => false)) {
+        await pinInput.click()
+        await pinInput.pressSequentially(VERIFY_PIN, { delay: 25 })
+        await enterPin.waitFor({ state: 'hidden', timeout: 15_000 })
+      }
+    }
+
+    await page.goto(`${url}/accounts`, { waitUntil: 'networkidle', timeout: 30_000 })
+    await unlockPinIfVisible()
+
+    const shimActive = await page.evaluate((): boolean => {
+      const hasDesktop = Object.getOwnPropertyDescriptor(window, 'desktop') !== undefined
+      const hasHid = 'hid' in navigator
+      return hasDesktop && hasHid
+    })
+    assert.equal(shimActive, true, 'Expected packaged Electron renderer to have desktop preload and WebHID shim')
+
+    await page.getByRole('link', { name: 'Add Account', exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('Ledger', { exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('Connect your Ledger', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await page.getByRole('button', { name: 'Connect Ledger', exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('is connected', { exact: false }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await page.getByRole('button', { name: 'Continue', exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('Scan complete!', { exact: false }).first().waitFor({ state: 'visible', timeout: 60_000 })
+    await snap(page, 'packaged-ledger-scan')
+
+    const card = page
+      .locator('div')
+      .filter({ hasText: '0.20000000 BTC' })
+      .filter({ has: page.getByRole('button', { name: 'Select Bitcoin 1' }) })
+      .last()
+    await card.getByRole('button', { name: 'Select Bitcoin 1' }).click({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Yes, Continue', exact: true }).first().click({ timeout: 30_000 })
+    await page.waitForURL(/\/accounts\/[^/]+\/signing/, { timeout: 20_000 })
+    const claimMatch = /\/accounts\/([^/]+)\/signing/.exec(page.url())
+    assert.ok(claimMatch?.[1] !== undefined, `Expected claim ID in packaged Ledger URL ${page.url()}`)
+    const claimId = claimMatch[1]
+
+    await advanceToProveControlStep({ page: createProveControlPage(page) })
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).first().click({ timeout: 30_000 })
+    await waitForDeviceState({
+      runId,
+      label: 'review prompt for reject',
+      predicate: (statusText) => /screen=review\b/.test(statusText),
+      helperOpts,
+    })
+    await runHelperChecked(['emulator', 'reject', '--device', 'ledger', '--run', runId], helperOpts)
+    await page
+      .getByText(/rejected|denied|cancelled|canceled/i)
+      .first()
+      .waitFor({ state: 'visible', timeout: 20_000 })
+    await snap(page, 'packaged-ledger-reject')
+
+    const afterReject = queryLedgerClaim(claimId, 'packaged-ledger-after-reject.json')
+    assert.equal(afterReject.status, 'pending')
+    assert.equal(afterReject.is_satisfied, 0)
+    assert.equal(afterReject.signature, null)
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).first().click({ timeout: 20_000 })
+    await advanceToProveControlStep({ page: createProveControlPage(page) })
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).first().click({ timeout: 30_000 })
+    await waitForDeviceState({
+      runId,
+      label: 'review prompt for sign',
+      predicate: (statusText) => /screen=review\b/.test(statusText),
+      helperOpts,
+    })
+    await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
+
+    await page.waitForURL(new RegExp(`/accounts/verify/receipt/${claimId}`), { timeout: 30_000 })
+    await page.getByText('Ledger Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await snap(page, 'packaged-ledger-receipt')
+
+    const verified = queryLedgerClaim(claimId, 'packaged-ledger-verified.json')
+    assert.equal(verified.status, 'verified')
+    assert.equal(verified.is_satisfied, 1)
+    assert.equal(verified.address, PRIMARY_NATIVE_SEGWIT_ADDRESS)
+    assert.ok(verified.signature !== null && verified.signature.length > 0)
+    verifyStoredSignatureOracle({
+      address: PRIMARY_NATIVE_SEGWIT_ADDRESS,
+      message: formatSentinelSignedMessage(verified.message_id, verified.message_text),
+      signature: verified.signature,
+      otherKeyAddress: SECONDARY_NATIVE_SEGWIT_ADDRESS,
+    })
+
+    await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
+    await unlockPinIfVisible()
+    await page.getByText('Ledger Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+
+    const traceLines = [
+      '# packaged-sign-ledger',
+      '',
+      `- Run: \`${runId}\``,
+      `- Route: preferred no-product-change SOCKS5 proxy -> Ledger bridge page proxy + WebHID shim`,
+      `- Claim: \`${claimId}\` (Flex, \`0.20000000 BTC\`, on-device reject kept pending, re-sign + BIP-322 oracle + reload verified)`,
+      '',
+    ]
+    writeFileSync(join(attemptDir, 'trace.md'), traceLines.join('\n'))
+
+    await runHelperChecked(['doctor', '--run', runId, '--save', attemptDir], helperOpts)
+    await runHelperChecked(
+      ['evidence', 'record', 'packaged-sign-ledger', '--status', 'verified', '--run', runId],
+      helperOpts,
+    )
+    log(`Packaged Ledger reject + sign complete: claim=${claimId}`)
+    ctx.onRecipeCompleted?.()
+  } finally {
+    await browser.close().catch(() => {})
+    ctx.onBrowserClosed?.(browser)
+  }
 }
