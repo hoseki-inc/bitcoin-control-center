@@ -1476,7 +1476,7 @@
             {
               "id": "check-device",
               "kind": "happy",
-              "does": "Check Now; Wallet Identified or Not a match"
+              "does": "Check Now; Wallet Identified, or No trezor account found matching any keystore xpub"
             },
             {
               "id": "coldcard-mk-files",
@@ -1504,6 +1504,18 @@
               "kind": "happy",
               "does": "Keystone and COLDCARD Q by QR",
               "needs": "camera"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "multisig-verify-trezor.md",
+              "proves": ["pick-device", "check-device", "key-receipt", "final-receipt"],
+              "driver": "scripted"
+            },
+            {
+              "file": "multisig-verify-trezor-agent.md",
+              "proves": ["resume-identified"],
+              "driver": "agent"
             }
           ]
         }

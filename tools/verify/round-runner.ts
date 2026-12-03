@@ -61,6 +61,7 @@ import {
 import {
   runAddTrezorRecipe,
   runHardwareTestPageTrezorRecipe,
+  runMultisigVerifyTrezorRecipe,
   runPackagedSignTrezorRecipe,
 } from './round-drivers/recipes-trezor'
 import {
@@ -1824,6 +1825,7 @@ export const RECIPE_CEILING_MS = {
   'manual-flex': DEFAULT_JOURNEY_CEILING_MS,
   'manual-nanosp': DEFAULT_JOURNEY_CEILING_MS,
   'multisig-create': DEFAULT_JOURNEY_CEILING_MS,
+  'multisig-verify-trezor': 300_000,
   'not-found': DEFAULT_JOURNEY_CEILING_MS,
   'notices-dismiss': DEFAULT_JOURNEY_CEILING_MS,
   'notices-public-server': DEFAULT_JOURNEY_CEILING_MS,
@@ -2457,6 +2459,8 @@ async function executePlannedRun(
             await runHardwareTestPageTrezorRecipe(exCtx)
           } else if (recipe === 'add-trezor') {
             await runAddTrezorRecipe(exCtx)
+          } else if (recipe === 'multisig-verify-trezor') {
+            await runMultisigVerifyTrezorRecipe(exCtx)
           } else {
             throw new Error(`Unhandled Trezor mapped recipe: ${recipe}`)
           }

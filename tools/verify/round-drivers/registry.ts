@@ -19,7 +19,7 @@ const STANDARD_RECIPE_MAP = new Map<string, RecipeDriverFn>(Object.entries(STAND
 
 export const LEDGER_MAPPED_RECIPES = new Set(['add-ledger', 'hardware-test-page'])
 
-export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor', 'add-trezor'])
+export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor', 'add-trezor', 'multisig-verify-trezor'])
 
 export const PACKAGED_EMULATOR_RECIPES = new Set(['packaged-sign-trezor', 'packaged-sign-ledger'])
 

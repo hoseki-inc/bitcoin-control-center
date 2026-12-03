@@ -985,3 +985,233 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
     ctx.onBrowserClosed?.(browser)
   }
 }
+
+const EMULATOR_MULTISIG_2OF3_DESCRIPTOR =
+  'wsh(sortedmulti(2,[73c5da0a/48h/0h/0h/2h]xpub6DkFAXWQ2dHxq2vatrt9qyA3bXYU4ToWQwCHbf5XB2mSTexcHZCeKS1VZYcPoBd5X8yVcbXFHJR9R8UCVpt82VX1VhR28mCyxUFL4r6KFrf/<0;1>/*,[3f635a63/48h/0h/0h/2h]xpub6FHZCoNb3tg3o1GAJQxSwgFNF8mLRtTk2GgkF7n5rwzoxBhUEdFWa8cyZRHqytAzKZWsKz8627cQEMCCfR5GDSv6yXegqirpgDUX41Pxybr/<0;1>/*,[5c9e228d/48h/0h/0h/2h]xpub6EgGHjcvovyN3nK921zAGPfuB41cJXkYRdt3tLGmiMyvbgHpss4X1eRZwShbEBb1znz2e2bCkCED87QZpin3sSYKbmCzQ9Sc7LaV98ngdeX/<0;1>/*))#7c9zyw95'
+
+const MultisigSignedRowSchema = z.object({
+  claim_id: z.string(),
+  status: z.string(),
+  is_satisfied: z.number(),
+  keystore_id: z.string(),
+  wallet: z.string().nullable(),
+  address: z.string().nullable(),
+  message_id: z.string(),
+  message_text: z.string(),
+  signature: z.string().nullable(),
+  signed_at: z.string().nullable(),
+})
+
+export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext): Promise<void> {
+  const { runId, driveUrl, log } = ctx
+  const helperOpts = helperOptsFor(ctx)
+  const paths = runPaths(runId)
+  const beginOut = await runHelperChecked(['evidence', 'begin', 'multisig-verify-trezor', '--run', runId], helperOpts)
+  const attemptFolderMatch = /verify-output\/\S+/.exec(beginOut)
+  const attemptDir =
+    attemptFolderMatch !== null
+      ? join(EVIDENCE_ROOT, attemptFolderMatch[0].replace(/^verify-output\//, ''))
+      : join(EVIDENCE_ROOT, runId, 'multisig-verify-trezor', 'attempt-1')
+  mkdirSync(attemptDir, { recursive: true })
+
+  const ownBrowser =
+    ctx.sharedBrowser === undefined
+      ? await chromium.launch({
+          executablePath: CHROME_EXECUTABLE,
+          headless: true,
+          args: [
+            '--disable-background-networking',
+            '--no-first-run',
+            '--host-resolver-rules=MAP trezor.io ~NOTFOUND, MAP *.trezor.io ~NOTFOUND',
+          ],
+        })
+      : null
+  if (ownBrowser !== null) {
+    ctx.onBrowser?.(ownBrowser)
+  }
+  const browser = ctx.sharedBrowser ?? ownBrowser
+  assert.ok(browser !== null)
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+  const trezorIoRequests: string[] = []
+  context.on('request', (req) => {
+    if (isTrezorIoHost(req.url())) {
+      trezorIoRequests.push(req.url())
+    }
+  })
+
+  const queryMultisigSigned = (claimId: string, file: string): Array<z.infer<typeof MultisigSignedRowSchema>> => {
+    const state = readRunState(paths)
+    assert.equal(state.status, 'ok', `Missing run state for ${runId}`)
+    const sql = `SELECT a.id AS claim_id, a.status, c.is_satisfied, k.id AS keystore_id, k.wallet, s.address, s.id AS message_id, s.message_text, s.signature, s.signed_at FROM accounts a JOIN keystores k ON k.account_id = a.id JOIN challenges c ON c.account_id = a.id JOIN signed_messages s ON s.challenge_id = c.id AND s.keystore_id = k.id WHERE a.id = '${claimId}' ORDER BY s.signed_at ASC`
+    const rows = queryRunDatabase(paths, state.value, sql)
+    writeFileSync(join(attemptDir, file), `${JSON.stringify(rows, null, 2)}\n`)
+    return rows.map((row) => {
+      const parsed = parseUnknown(MultisigSignedRowSchema, row)
+      if (parsed.isErr()) {
+        throw new Error(`Invalid multisig signed row in ${file}: ${parsed.unwrapErr().message}`)
+      }
+      return parsed.unwrap()
+    })
+  }
+
+  let shotIndex = 0
+  const page = await context.newPage()
+  const snap = async (label: string): Promise<string> => {
+    shotIndex += 1
+    const file = join(attemptDir, `${String(shotIndex).padStart(2, '0')}-${label}.png`)
+    await page.screenshot({ path: file })
+    return file
+  }
+
+  try {
+    await page.goto(`${driveUrl}/multisig/create`, { waitUntil: 'networkidle', timeout: 30_000 })
+    await assertTrezorMarker(page, driveUrl)
+    await page.getByRole('button', { name: 'Next', exact: true }).click()
+    await page
+      .getByText(/Paste Your Multisig Descriptor/i)
+      .first()
+      .click()
+    await page.getByRole('textbox').first().fill(EMULATOR_MULTISIG_2OF3_DESCRIPTOR)
+    await page.getByRole('button', { name: 'Verify Descriptor', exact: true }).click()
+    await page.getByText(/detected a 2 of 3 Multisig Wallet/i).waitFor({ state: 'visible', timeout: 20_000 })
+    await page.getByPlaceholder('Multisig claim name').fill('Verify Multisig Trezor')
+    await page.getByRole('button', { name: 'Next', exact: true }).click()
+
+    await page.waitForURL(/\/multisig\/(?!create$)[^/]+$/, { timeout: 20_000 })
+    const claimMatch = /\/multisig\/([^/]+)$/.exec(page.url())
+    assert.ok(
+      claimMatch?.[1] !== undefined && claimMatch[1] !== 'create',
+      `Expected multisig claim ID in URL ${page.url()}`,
+    )
+    const claimId = claimMatch[1]
+    await snap('multisig-hub')
+
+    await page.getByText('Trezor', { exact: true }).first().click()
+    await page.waitForURL(/\/multisig\/[^/]+\/connect\/trezor/, { timeout: 20_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).click()
+    await page.getByRole('button', { name: 'Check Now', exact: true }).click()
+    await page.getByText('Wallet Identified', { exact: false }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await snap('multisig-key2-identified')
+    await page.getByPlaceholder('Multisig keystore name').fill('Trezor Key 2')
+    await page.getByRole('button', { name: 'Continue', exact: true }).click()
+
+    await page.waitForURL(/\/multisig\/[^/]+\/signing\/trezor\//, { timeout: 20_000 })
+    await advanceSigningToProveControl(page)
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
+    await waitForTrezorPrompt(runId, helperOpts)
+    await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+
+    await page.waitForURL(/\/multisig\/verify\/receipt\//, { timeout: 30_000 })
+    await page.getByText('Key Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await snap('multisig-key2-verified')
+
+    const afterKey2 = queryMultisigSigned(claimId, 'multisig-after-key2.json')
+    const key2Signed = afterKey2.filter((row) => row.signature !== null && row.signature.length > 0)
+    assert.equal(key2Signed.length, 1, `Expected 1 signed keystore after Key 2, got ${key2Signed.length}`)
+    const key2Row = key2Signed[0]
+    assert.ok(key2Row !== undefined && key2Row.address !== null && key2Row.signature !== null)
+    assert.equal(key2Row.status, 'pending')
+    assert.equal(key2Row.is_satisfied, 0)
+    verifyStoredSignatureOracle({
+      address: key2Row.address,
+      message: formatSentinelSignedMessage(key2Row.message_id, key2Row.message_text),
+      signature: key2Row.signature,
+      otherKeyAddress: PRIMARY_NATIVE_SEGWIT_ADDRESS,
+    })
+
+    await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
+    const emptyStartOut = await runHelperChecked(
+      ['emulator', 'start', '--device', 'trezor', '--model', 'safe5', '--seed', 'empty', '--bridge', '--run', runId],
+      helperOpts,
+    )
+    const emptyDriveUrl = parseOpenUrl(emptyStartOut)
+    await page.goto(`${emptyDriveUrl}/multisig/${claimId}`, { waitUntil: 'networkidle', timeout: 30_000 })
+    await assertTrezorMarker(page, emptyDriveUrl)
+    await page.getByText('Trezor', { exact: true }).first().click()
+    await page.waitForURL(/\/multisig\/[^/]+\/connect\/trezor/, { timeout: 20_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).click()
+    await page.getByRole('button', { name: 'Check Now', exact: true }).click()
+    await page
+      .getByText('No trezor account found matching any keystore xpub', { exact: false })
+      .first()
+      .waitFor({ state: 'visible', timeout: 30_000 })
+    await snap('multisig-empty-mismatch')
+
+    const afterEmpty = queryMultisigSigned(claimId, 'multisig-after-empty.json')
+    assert.equal(
+      afterEmpty.filter((row) => row.signature !== null && row.signature.length > 0).length,
+      1,
+      'Empty seed mismatch must leave keystores unchanged',
+    )
+
+    await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
+    const primaryStartOut = await runHelperChecked(
+      ['emulator', 'start', '--device', 'trezor', '--model', 'safe5', '--seed', 'primary', '--bridge', '--run', runId],
+      helperOpts,
+    )
+    const primaryDriveUrl = parseOpenUrl(primaryStartOut)
+    await page.goto(`${primaryDriveUrl}/multisig/${claimId}`, { waitUntil: 'networkidle', timeout: 30_000 })
+    await assertTrezorMarker(page, primaryDriveUrl)
+    await page.getByText('Trezor', { exact: true }).first().click()
+    await page.waitForURL(/\/multisig\/[^/]+\/connect\/trezor/, { timeout: 20_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).click()
+    await page.getByRole('button', { name: 'Check Now', exact: true }).click()
+    await page.getByText('Wallet Identified', { exact: false }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await page.getByPlaceholder('Multisig keystore name').fill('Trezor Key 1')
+    await page.getByRole('button', { name: 'Continue', exact: true }).click()
+
+    await page.waitForURL(/\/multisig\/[^/]+\/signing\/trezor\//, { timeout: 20_000 })
+    await advanceSigningToProveControl(page)
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
+    await waitForTrezorPrompt(runId, helperOpts)
+    await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+
+    await page.waitForURL(/\/accounts\/verify\/receipt\//, { timeout: 30_000 })
+    await page.getByText('Multisig Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await snap('multisig-final-verified')
+
+    const afterKey1 = queryMultisigSigned(claimId, 'multisig-after-key1.json')
+    const allSigned = afterKey1.filter((row) => row.signature !== null && row.signature.length > 0)
+    assert.equal(allSigned.length, 2, `Expected 2 signed keystores after Key 1, got ${allSigned.length}`)
+    for (const row of allSigned) {
+      assert.equal(row.status, 'verified')
+      assert.equal(row.is_satisfied, 1)
+      assert.ok(row.address !== null && row.signature !== null)
+      verifyStoredSignatureOracle({
+        address: row.address,
+        message: formatSentinelSignedMessage(row.message_id, row.message_text),
+        signature: row.signature,
+        otherKeyAddress: SECONDARY_NATIVE_SEGWIT_ADDRESS,
+      })
+    }
+
+    assert.deepEqual(trezorIoRequests, [], `Unexpected trezor.io requests: ${trezorIoRequests.join(', ')}`)
+    const traceLines = [
+      '# multisig-verify-trezor',
+      '',
+      `- Run: \`${runId}\``,
+      `- Claim: \`${claimId}\` (2-of-3 Native SegWit descriptor)`,
+      `- Key 2 (secondary): Wallet Identified, signature oracle verified (${key2Row.address}), Key Verified! (pending)`,
+      `- Empty seed: "No trezor account found matching any keystore xpub", keystores unchanged`,
+      `- Key 1 (primary): Wallet Identified, signature oracle verified, Multisig Verified!`,
+      `- Requests to \`*.trezor.io\`: 0`,
+      '',
+    ]
+    writeFileSync(join(attemptDir, 'trace.md'), traceLines.join('\n'))
+
+    await runHelperChecked(['doctor', '--run', runId, '--save', attemptDir], helperOpts)
+    await runHelperChecked(
+      ['evidence', 'record', 'multisig-verify-trezor', '--status', 'verified', '--run', runId],
+      helperOpts,
+    )
+    log(`Multisig Trezor 2-of-3 verify complete: claim=${claimId}`)
+    ctx.onRecipeCompleted?.()
+  } finally {
+    await context.close().catch(() => {})
+    if (ownBrowser !== null) {
+      await ownBrowser.close().catch(() => {})
+      ctx.onBrowserClosed?.(ownBrowser)
+    }
+  }
+}

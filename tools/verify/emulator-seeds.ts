@@ -123,7 +123,7 @@ export const EMULATOR_SECONDARY: EmulatorSeed = buildSeed(
 /**
  * Public BIP-39 test vector (0x7f...7f 128-bit entropy).
  * Intentionally holds 0 BTC on the fake chain and is excluded from the 2-of-3 multisig so
- * zero-balance ("No wallets found") and non-matching cosigner ("Not a match :(") flows can be verified.
+ * zero-balance ("No wallets found") and non-matching cosigner ("No trezor account found matching any keystore xpub") flows can be verified.
  */
 export const EMULATOR_EMPTY: EmulatorSeed = buildSeed(
   'empty',

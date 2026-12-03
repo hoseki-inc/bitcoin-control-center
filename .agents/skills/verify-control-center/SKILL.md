@@ -90,6 +90,8 @@ writeFileSync(`${attempt}/01-step.aria.txt`, await page.locator('body').ariaSnap
 - Without `--setup-pin-in-ui`, launch sets the PIN after the window has loaded, so the window can still show `Set up your PIN`. Reload the page, then wait for either the PIN prompt or the app: enter `246813` only if it asks. A tab already unlocked stays unlocked across a reload.
 - CDP key events reach the page, not the macOS menu, so a script can't press `Cmd+W`. `kill -USR2 <electronPid>` closes the window the same way in verify mode.
 - Build the `.app` once and reuse it on every later run with `launch --electron --app <path>` (for example `desktop/release/mac-arm64/Bitcoin Control Center.app`). Launch prints the bundle's commit and warns when it isn't the checkout's.
+- Trezor faults and disconnect: `helpers/verify emulator fault --device trezor --mode ok|suite-cancel|suite-deny|suite-down|bad-sig|no-xpub|missing-path|invalid-path`, and `helpers/verify emulator disconnect --device trezor` (replug with `fault --device trezor --mode ok`; quarantined bridges require `emulator stop` + `emulator start`).
+- Trezor multisig: `multisig-verify-trezor` proves 2-of-3 Native SegWit (`secondary` Key 2 with BIP-48 warning + P2PKH oracle, `empty` seed mismatch error, and `primary` Key 1 to `Multisig Verified!`).
 - Emulated Trezor and Ledger devices work in both web runs and the packaged macOS app (`launch --electron --emulator trezor` and `launch --electron --emulator ledger`). Physical USB/HID enumeration, the tray menu, links that open the system browser, and the macOS administrator prompt for a PIN reset stay `manual`.
 
 - Read the feature's recipe before driving. It lists the entry points, the exact handles and the end state that proves the feature works.
