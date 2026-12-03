@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { createServer as createNetServer } from 'node:net'
 import { join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { type Browser, type Page, chromium } from 'playwright-core'
@@ -743,6 +744,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
 
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`, { timeout: 30_000 })
   ctx.onBrowser?.(browser)
+
   let shotIndex = 0
   const snap = async (page: Page, label: string): Promise<string> => {
     shotIndex += 1
@@ -921,45 +923,98 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
     await unlockPinIfVisible()
     await page.getByText('Hardware Wallet Test Page').waitFor({ state: 'visible', timeout: 15_000 })
 
-    await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
+    const callsBeforeFallback = (await control.status()).calls.length
+    const startDecoy21335 = async (): Promise<{ connections: () => number; close: () => Promise<void> } | null> =>
+      new Promise((resolveDecoy) => {
+        let count = 0
+        const candidate = createNetServer((socket) => {
+          count += 1
+          socket.destroy()
+        })
+        candidate.once('error', () => {
+          resolveDecoy(null)
+        })
+        candidate.listen(21335, '127.0.0.1', () => {
+          resolveDecoy({
+            connections: () => count,
+            close: async () =>
+              new Promise<void>((resolveClose) => {
+                candidate.close(() => {
+                  resolveClose()
+                })
+              }),
+          })
+        })
+      })
+    const decoy = await startDecoy21335()
+    try {
+      await control.disableProxy()
+      await page.getByRole('button', { name: 'Show Trezor Device Details', exact: true }).click()
 
-    await page.getByRole('button', { name: 'Show Trezor Device Details', exact: true }).click()
-
-    const fallbackDeadline = Date.now() + 25_000
-    let sawFallbackError = false
-    while (Date.now() < fallbackDeadline) {
+      const expectedFallbackError = 'Unable to read Trezor device details. Please try again.'
+      const fallbackDeadline = Date.now() + 35_000
+      let sawFallbackError = false
+      while (Date.now() < fallbackDeadline) {
+        const textareaValue = await page
+          .locator('textarea')
+          .inputValue()
+          .catch(() => '')
+        if (textareaValue.includes(expectedFallbackError)) {
+          sawFallbackError = true
+          break
+        }
+        await wait(250)
+      }
+      assert.equal(sawFallbackError, true, `Expected test-page error "${expectedFallbackError}" after disabling proxy`)
+      assert.equal(
+        (await control.status()).calls.length,
+        callsBeforeFallback,
+        'No new call may reach the fake Suite after disabling the 21335 proxy path',
+      )
+      if (decoy !== null) {
+        assert.equal(
+          decoy.connections(),
+          0,
+          `Expected 0 direct retries to 127.0.0.1:21335 decoy, got ${decoy.connections()}`,
+        )
+      }
+      for (const popupUrl of observedPopups) {
+        assert.equal(
+          popupUrl === '' ||
+            popupUrl === 'about:blank' ||
+            popupUrl === 'chrome-error://chromewebdata/' ||
+            popupUrl.startsWith('https://suite.trezor.io/web/connect-popup/'),
+          true,
+          `Unexpected fallback popup URL: ${popupUrl}`,
+        )
+      }
+      for (const popup of extraPages) {
+        if (!popup.isClosed()) {
+          const finalUrl = popup.url()
+          assert.equal(
+            finalUrl === 'chrome-error://chromewebdata/' || finalUrl === 'about:blank' || finalUrl === '',
+            true,
+            `Expected open fallback popup to be refused, got ${finalUrl}`,
+          )
+        }
+      }
+      assert.deepEqual(
+        succeededTrezorIo,
+        [],
+        `Forced-fallback popup must not reach trezor.io: ${succeededTrezorIo.join(', ')}`,
+      )
+      await snap(page, 'packaged-trezor-forced-fallback')
+    } finally {
       for (const popup of extraPages) {
         if (!popup.isClosed()) {
           await popup.close().catch(() => undefined)
         }
       }
-      const textareaValue = await page
-        .locator('textarea')
-        .inputValue()
-        .catch(() => '')
-      const alertVisible = await page
-        .locator('[role="alert"]')
-        .first()
-        .isVisible()
-        .catch(() => false)
-      if (alertVisible || /error|failed|popup|blocked|closed|cancelled|timed out/i.test(textareaValue)) {
-        sawFallbackError = true
-        break
-      }
-      await wait(250)
-    }
-    for (const popup of extraPages) {
-      if (!popup.isClosed()) {
-        await popup.close().catch(() => undefined)
+      await control.enableProxy().catch(() => undefined)
+      if (decoy !== null) {
+        await decoy.close()
       }
     }
-    assert.equal(sawFallbackError, true, 'Expected a clean Trezor error after killing the SOCKS5 proxy')
-    assert.deepEqual(
-      succeededTrezorIo,
-      [],
-      `Forced-fallback popup must not reach trezor.io: ${succeededTrezorIo.join(', ')}`,
-    )
-    await snap(page, 'packaged-trezor-forced-fallback')
 
     const traceLines = [
       '# packaged-sign-trezor',
@@ -968,7 +1023,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
       `- Renderer SOCKS5 nonce probe: matched \`${expectedNonce}\``,
       `- Test-page details: \`T3T1\` / \`Verify Trezor\``,
       `- Signed claim: \`${claimId}\` (model \`Safe 5\`, balance \`0.12000000 BTC\`, BIP-322 oracle + negatives + reload verified)`,
-      `- Forced fallback after stopping proxy: clean error shown, observed popups=${observedPopups.length}, succeeded trezor.io responses=0`,
+      `- Forced fallback after disabling proxy: exact error shown, decoy connections=${decoy !== null ? String(decoy.connections()) : 'n/a'}, bridge calls unchanged (${callsBeforeFallback}), observed popups=${observedPopups.length} (all closed by app), succeeded trezor.io responses=0`,
       '',
     ]
     writeFileSync(join(attemptDir, 'trace.md'), traceLines.join('\n'))
@@ -988,6 +1043,9 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
 
 const EMULATOR_MULTISIG_2OF3_DESCRIPTOR =
   'wsh(sortedmulti(2,[73c5da0a/48h/0h/0h/2h]xpub6DkFAXWQ2dHxq2vatrt9qyA3bXYU4ToWQwCHbf5XB2mSTexcHZCeKS1VZYcPoBd5X8yVcbXFHJR9R8UCVpt82VX1VhR28mCyxUFL4r6KFrf/<0;1>/*,[3f635a63/48h/0h/0h/2h]xpub6FHZCoNb3tg3o1GAJQxSwgFNF8mLRtTk2GgkF7n5rwzoxBhUEdFWa8cyZRHqytAzKZWsKz8627cQEMCCfR5GDSv6yXegqirpgDUX41Pxybr/<0;1>/*,[5c9e228d/48h/0h/0h/2h]xpub6EgGHjcvovyN3nK921zAGPfuB41cJXkYRdt3tLGmiMyvbgHpss4X1eRZwShbEBb1znz2e2bCkCED87QZpin3sSYKbmCzQ9Sc7LaV98ngdeX/<0;1>/*))#7c9zyw95'
+
+const PRIMARY_MULTISIG_P2PKH_ADDRESS = '19UR2SuvBxrYgTodozcD7hhxwekkskMQGc'
+const SECONDARY_MULTISIG_P2PKH_ADDRESS = '125TC4YqueRPQjrN9qtrJgNNdo38PQr4AZ'
 
 const MultisigSignedRowSchema = z.object({
   claim_id: z.string(),
@@ -1055,6 +1113,24 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
     })
   }
 
+  const queryMultisigSnapshot = (claimId: string, file: string): string => {
+    const state = readRunState(paths)
+    assert.equal(state.status, 'ok', `Missing run state for ${runId}`)
+    const keystores = queryRunDatabase(
+      paths,
+      state.value,
+      `SELECT * FROM keystores WHERE account_id = '${claimId}' ORDER BY id ASC`,
+    )
+    const messages = queryRunDatabase(
+      paths,
+      state.value,
+      `SELECT s.id, s.challenge_id, s.keystore_id, s.address, s.message_text, s.signature, s.signed_at FROM challenges c LEFT JOIN signed_messages s ON s.challenge_id = c.id WHERE c.account_id = '${claimId}' ORDER BY c.id ASC, s.id ASC`,
+    )
+    const serialized = `${JSON.stringify({ keystores, messages }, null, 2)}\n`
+    writeFileSync(join(attemptDir, file), serialized)
+    return serialized
+  }
+
   let shotIndex = 0
   const page = await context.newPage()
   const snap = async (label: string): Promise<string> => {
@@ -1100,7 +1176,10 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
     await advanceSigningToProveControl(page)
     await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
     await waitForTrezorPrompt(runId, helperOpts)
-    await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+    const key2PressOut = await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+    assert.match(key2PressOut, /review \(Frame\) -> next/)
+    assert.match(key2PressOut, /confirm \(Frame\) -> yes/)
+    assert.match(key2PressOut, /approved the prompt/)
 
     await page.waitForURL(/\/multisig\/verify\/receipt\//, { timeout: 30_000 })
     await page.getByText('Key Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
@@ -1111,14 +1190,21 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
     assert.equal(key2Signed.length, 1, `Expected 1 signed keystore after Key 2, got ${key2Signed.length}`)
     const key2Row = key2Signed[0]
     assert.ok(key2Row !== undefined && key2Row.address !== null && key2Row.signature !== null)
+    assert.equal(
+      key2Row.address,
+      SECONDARY_MULTISIG_P2PKH_ADDRESS,
+      `Expected Key 2 stored P2PKH cosigner address ${SECONDARY_MULTISIG_P2PKH_ADDRESS}, got ${key2Row.address}`,
+    )
     assert.equal(key2Row.status, 'pending')
     assert.equal(key2Row.is_satisfied, 0)
     verifyStoredSignatureOracle({
-      address: key2Row.address,
+      address: SECONDARY_MULTISIG_P2PKH_ADDRESS,
       message: formatSentinelSignedMessage(key2Row.message_id, key2Row.message_text),
       signature: key2Row.signature,
-      otherKeyAddress: PRIMARY_NATIVE_SEGWIT_ADDRESS,
+      otherKeyAddress: PRIMARY_MULTISIG_P2PKH_ADDRESS,
     })
+
+    const beforeEmptySnapshot = queryMultisigSnapshot(claimId, 'multisig-before-empty-snapshot.json')
 
     await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
     const emptyStartOut = await runHelperChecked(
@@ -1138,11 +1224,11 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
       .waitFor({ state: 'visible', timeout: 30_000 })
     await snap('multisig-empty-mismatch')
 
-    const afterEmpty = queryMultisigSigned(claimId, 'multisig-after-empty.json')
-    assert.equal(
-      afterEmpty.filter((row) => row.signature !== null && row.signature.length > 0).length,
-      1,
-      'Empty seed mismatch must leave keystores unchanged',
+    const afterEmptySnapshot = queryMultisigSnapshot(claimId, 'multisig-after-empty-snapshot.json')
+    assert.deepEqual(
+      afterEmptySnapshot,
+      beforeEmptySnapshot,
+      'Empty seed mismatch must leave all keystore rows and signing records unchanged',
     )
 
     await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
@@ -1171,18 +1257,41 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
     await page.getByText('Multisig Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
     await snap('multisig-final-verified')
 
+    await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
+    await page.getByText('Multisig Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+
     const afterKey1 = queryMultisigSigned(claimId, 'multisig-after-key1.json')
     const allSigned = afterKey1.filter((row) => row.signature !== null && row.signature.length > 0)
     assert.equal(allSigned.length, 2, `Expected 2 signed keystores after Key 1, got ${allSigned.length}`)
-    for (const row of allSigned) {
+    const signedByAddress = new Map(allSigned.map((row) => [row.address, row]))
+    const primaryRow = signedByAddress.get(PRIMARY_MULTISIG_P2PKH_ADDRESS)
+    const secondaryRow = signedByAddress.get(SECONDARY_MULTISIG_P2PKH_ADDRESS)
+    assert.ok(
+      primaryRow !== undefined && primaryRow.signature !== null,
+      `Expected primary P2PKH cosigner ${PRIMARY_MULTISIG_P2PKH_ADDRESS} in signed rows`,
+    )
+    assert.ok(
+      secondaryRow !== undefined && secondaryRow.signature !== null,
+      `Expected secondary P2PKH cosigner ${SECONDARY_MULTISIG_P2PKH_ADDRESS} in signed rows`,
+    )
+    assert.notEqual(
+      primaryRow.keystore_id,
+      secondaryRow.keystore_id,
+      'Primary and secondary must bind distinct keystores',
+    )
+    for (const [row, expectedAddress, otherAddress] of [
+      [primaryRow, PRIMARY_MULTISIG_P2PKH_ADDRESS, SECONDARY_MULTISIG_P2PKH_ADDRESS],
+      [secondaryRow, SECONDARY_MULTISIG_P2PKH_ADDRESS, PRIMARY_MULTISIG_P2PKH_ADDRESS],
+    ] as const) {
       assert.equal(row.status, 'verified')
       assert.equal(row.is_satisfied, 1)
-      assert.ok(row.address !== null && row.signature !== null)
+      assert.equal(row.address, expectedAddress)
+      assert.ok(row.signature !== null)
       verifyStoredSignatureOracle({
-        address: row.address,
+        address: expectedAddress,
         message: formatSentinelSignedMessage(row.message_id, row.message_text),
         signature: row.signature,
-        otherKeyAddress: SECONDARY_NATIVE_SEGWIT_ADDRESS,
+        otherKeyAddress: otherAddress,
       })
     }
 

@@ -14,7 +14,7 @@ Proves: `nanosp-and-disconnect`
 ## Driving it with the browser
 
 1. Launch with `helpers/verify launch --electron --emulator ledger --ledger-model nanosp --run <runId>`, seed, run `helpers/verify doctor`, and begin evidence (`helpers/verify evidence start` + `helpers/verify evidence begin desktop-ledger`).
-2. Connect over CDP, navigate to `/accounts/verify/ledger`, unlock with `VERIFY_PIN`, click `Next`, wait for `Scan complete!`, select `Bitcoin 1`, and continue to signing.
+2. Connect over CDP, unlock with `VERIFY_PIN`, navigate to `/accounts/verify/ledger` (via in-app links), click `Connect Ledger`, wait for `is connected`, click `Continue`, wait for `Scan complete!`, select `Bitcoin 1`, and continue to signing.
 3. Advance to `Prove Control`, click `Prove Control`, wait for `screen=review`, then run `helpers/verify emulator disconnect --device ledger --run <runId>`. Confirm the UI reports the disconnect and the claim remains `pending`.
 4. Replug with `helpers/verify emulator fault --device ledger --mode ok --run <runId>`, click `Retry`, prove control, approve with `helpers/verify emulator press --device ledger --run <runId>`, and confirm `Ledger Verified!` and receipt reload.
 5. Run `helpers/verify doctor --save`, record `helpers/verify evidence record desktop-ledger --status verified --run <runId>`, and clean up.

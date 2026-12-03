@@ -2,6 +2,7 @@ import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, write
 import { createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
+import WebSocket from 'ws'
 import { z } from 'zod'
 import { readArgs } from './args'
 import { VERIFY_PIN, sentinelClient, signIn } from './client'
@@ -75,7 +76,9 @@ const VITE = join(REPO_ROOT, 'node_modules/.bin/vite')
 const ESBUILD = join(REPO_ROOT, 'node_modules/.bin/esbuild')
 const READY_TIMEOUT_MS = 90_000
 const DEFAULT_MAC_APP = join(REPO_ROOT, 'desktop/release/mac-arm64/Bitcoin Control Center.app')
-const CdpTargetListSchema = z.array(z.object({ type: z.string(), url: z.string() }))
+const CdpTargetListSchema = z.array(
+  z.object({ type: z.string(), url: z.string(), webSocketDebuggerUrl: z.string().optional() }),
+)
 
 const { values } = readArgs({
   run: { type: 'string' },
@@ -430,6 +433,100 @@ async function hasPageTarget(cdpPort: number, origin: string): Promise<boolean> 
   return parsed.isOk() && parsed.unwrap().some((target) => target.type === 'page' && target.url.startsWith(origin))
 }
 
+const CdpEvalReplySchema = z.object({
+  id: z.number(),
+  result: z.object({ result: z.object({ value: z.unknown().optional() }).optional() }).optional(),
+})
+type CdpEvalReply = z.infer<typeof CdpEvalReplySchema>
+
+async function reloadPackagedLedgerWindow(cdpPort: number, origin: string): Promise<void> {
+  const response = await fetch(`http://127.0.0.1:${cdpPort}/json/list`)
+  if (!response.ok) {
+    throw new Error(`CDP target list returned HTTP ${response.status}`)
+  }
+  const parsed = parseUnknown(CdpTargetListSchema, await response.json())
+  if (parsed.isErr()) {
+    throw new Error(`Invalid CDP target list: ${parsed.unwrapErr().message}`)
+  }
+  const target = parsed.unwrap().find((entry) => entry.type === 'page' && entry.url.startsWith(origin))
+  const wsUrl = target?.webSocketDebuggerUrl
+  if (wsUrl === undefined) {
+    throw new Error(`Electron CDP page target for ${origin} has no webSocketDebuggerUrl`)
+  }
+  const ws = new WebSocket(wsUrl)
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    ws.once('open', () => {
+      resolveOpen()
+    })
+    ws.once('error', rejectOpen)
+  })
+  let nextId = 0
+  const sendCdp = async (method: string, params: Record<string, string | boolean> = {}): Promise<CdpEvalReply> =>
+    new Promise((resolveReply, rejectReply) => {
+      const id = ++nextId
+      const timer = setTimeout(() => {
+        ws.off('message', onMessage)
+        rejectReply(new Error(`CDP ${method} timed out`))
+      }, 5_000)
+      const onMessage = (raw: WebSocket.RawData): void => {
+        const text = Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : Buffer.from(raw).toString('utf8')
+        let msg: unknown
+        try {
+          msg = JSON.parse(text)
+        } catch {
+          return
+        }
+        const reply = parseUnknown(CdpEvalReplySchema, msg)
+        if (reply.isOk() && reply.unwrap().id === id) {
+          clearTimeout(timer)
+          ws.off('message', onMessage)
+          resolveReply(reply.unwrap())
+        }
+      }
+      ws.on('message', onMessage)
+      ws.send(JSON.stringify({ id, method, params }), (error) => {
+        if (error instanceof Error) {
+          clearTimeout(timer)
+          ws.off('message', onMessage)
+          rejectReply(error)
+        }
+      })
+    })
+  try {
+    const loadDeadline = Date.now() + 15_000
+    while (Date.now() < loadDeadline) {
+      const ready = await sendCdp('Runtime.evaluate', {
+        expression: 'document.readyState',
+        returnByValue: true,
+      })
+      if (ready.result?.result?.value === 'complete') {
+        break
+      }
+      await wait(100)
+    }
+    await wait(150)
+    await sendCdp('Page.reload', { ignoreCache: true })
+    const deadline = Date.now() + 15_000
+    while (Date.now() < deadline) {
+      const reply = await sendCdp('Runtime.evaluate', {
+        expression: "Symbol.for('bcc-verify.webhid-shim') in navigator",
+        returnByValue: true,
+      }).catch(() => null)
+      if (reply?.result?.result?.value === true) {
+        return
+      }
+      await wait(150)
+    }
+    throw new Error('Reloaded packaged Electron window never installed the Ledger WebHID shim')
+  } finally {
+    ws.close()
+  }
+}
+
 // A terminal's Ctrl-C kills git too, and buildStamp throws. Yield first, so the signal is acknowledged (see above) and
 // its handler names it.
 let build: RunState['build']
@@ -661,6 +758,11 @@ if (electron) {
         throw new Error('Ledger bridge proxy record is missing socksPort')
       }
       await bridgeControl(record.value, 5_000).setTarget(url)
+      try {
+        await reloadPackagedLedgerWindow(cdpPort, url)
+      } catch (error) {
+        await abort(`Packaged Ledger window reload failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
 
     const state: RunState = {

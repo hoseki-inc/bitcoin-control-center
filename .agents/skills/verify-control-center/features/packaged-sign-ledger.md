@@ -13,9 +13,9 @@ Proves: `connect-and-sign`, `user-reject`
 
 ## Driving it with the browser
 
-1. Connect to the packaged Electron app over its CDP port (`run.json` `cdpPort`), navigate to `/accounts/verify/ledger`, and unlock with `VERIFY_PIN` if prompted.
-2. Confirm both `window.desktop` and `navigator.hid` (from the injected WebHID shim) are present.
-3. Click `Next`, wait for `Scan complete!`, select the `0.20000000 BTC` (`Select Bitcoin 1`) account, and click `Yes, Continue`. Save screenshot `packaged-ledger-scan`.
+1. Connect to the packaged Electron app over its CDP port (`run.json` `cdpPort`). Without issuing a masking `page.goto`, confirm the first opened window already has both `window.desktop` and the injected WebHID shim (`Symbol.for('bcc-verify.webhid-shim') in navigator`).
+2. Unlock with `VERIFY_PIN` if prompted, then navigate via in-app links (`Accounts` -> `Add Account` -> `Ledger`).
+3. Click `Connect Ledger`, wait for `is connected`, click `Continue`, wait for `Scan complete!`, select the `0.20000000 BTC` (`Select Bitcoin 1`) account, and click `Yes, Continue`. Save screenshot `packaged-ledger-scan`.
 4. Advance to `Prove Control`, click `Prove Control`, wait for `screen=review`, run `helpers/verify emulator reject --device ledger`, confirm the rejection error appears and the claim remains `pending` (`is_satisfied=0`, `signature=null`) in Sentinel's database. Save screenshot `packaged-ledger-reject`.
 5. Click `Retry`, advance to `Prove Control`, click `Prove Control`, approve on-device with `helpers/verify emulator press --device ledger`, confirm `/accounts/verify/receipt/<id>` shows `Ledger Verified!`, verify the stored BIP-322 signature with altered-message and other-key negatives, and reload the receipt. Save screenshot `packaged-ledger-receipt`.
 6. Run `helpers/verify doctor --save` and `helpers/verify evidence record packaged-sign-ledger --status verified`.

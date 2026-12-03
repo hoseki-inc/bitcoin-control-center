@@ -9,17 +9,17 @@ Proves: `connect-and-sign`, `forced-fallback`
 ## How to get to it (user POV)
 
 - Packaged macOS Electron app launched with `helpers/verify launch --electron --emulator trezor --trezor-model safe5` and seeded (`helpers/verify seed`).
-- `/hardware-test` (`Trezor` tab) for device details and forced-fallback error.
+- `/test/hardware-wallets` for device details and forced-fallback error.
 - `/accounts/verify/trezor` for single-sig connect and signing.
 
 ## Driving it with the browser
 
 1. Connect to the packaged Electron app over its CDP port (`run.json` `cdpPort`) and unlock with `VERIFY_PIN` if prompted.
 2. Verify the renderer-side SOCKS5 nonce probe (`fetch('http://127.0.0.1:21335/__bcc_verify/proxy-nonce')`) returns `trezor-bridge.json`'s `proxyNonce`.
-3. Open `/hardware-test`, switch to the `Trezor` tab, click `Get Trezor Details`, and confirm Safe 5 (`T3T1`, `Verify Trezor`) details render. Save screenshot `packaged-trezor-details`.
+3. Open `/test/hardware-wallets`, click `Show Trezor Device Details`, and confirm Safe 5 (`T3T1`, `Verify Trezor`) details render. Save screenshot `packaged-trezor-details`.
 4. Navigate to `/accounts/verify/trezor`, advance to account selection, run `helpers/verify emulator pick --device trezor --account normal` and `helpers/verify emulator press --device trezor`, and confirm `Account Connected` with `0.12000000 BTC`. Save screenshot `packaged-trezor-connected`.
 5. Continue to `Prove Control`, click `Prove Control`, approve on-device with `helpers/verify emulator press --device trezor`, confirm `/accounts/verify/receipt/<id>` shows `Trezor Verified!` (`0.12000000`), verify the stored BIP-322 signature with altered-message and other-key negatives, and reload the receipt. Save screenshot `packaged-trezor-receipt`.
-6. Stop the Trezor bridge/proxy with `helpers/verify emulator stop --device trezor`, return to `/hardware-test`, switch to `Trezor`, and click `Get Trezor Details`. Confirm a clean failure appears with no direct retry to port 21335, any fallback popup is closed/refused, and zero `trezor.io` requests succeed. Save screenshot `packaged-trezor-forced-fallback`.
+6. Return to `/test/hardware-wallets`, disable only the 21335 proxy path (keeping the fake Suite alive and optionally binding a counting TCP decoy on `127.0.0.1:21335`), and click `Show Trezor Device Details`. Confirm the text box shows `Unable to read Trezor device details. Please try again.`, bridge calls do not increase, decoy connections remain 0, any fallback popup opens only to the Suite URL and closes via app/window policy without driver intervention, and zero `trezor.io` requests succeed. Re-enable the proxy and save screenshot `packaged-trezor-forced-fallback`.
 7. Run `helpers/verify doctor --save` and `helpers/verify evidence record packaged-sign-trezor --status verified`.
 
 ## Gotchas

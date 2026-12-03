@@ -903,4 +903,36 @@ print(json.dumps({"held": held["ok"], "released": released["ok"]}))
     assert.match(outcome.detail, /unexpected Trezor screen for signMessage/)
     assert.deepEqual(presses, [])
   })
+
+  it('re-checks the positive method allowlist before every subsequent approval screen', async () => {
+    const validFirstScreen = layout({
+      layout_type: 'Delizia',
+      main_component: 'Frame',
+      title: 'SIGN MESSAGE',
+      all_components: ['Frame', 'SwipeContent', 'Paragraphs', 'Footer'],
+      button_request_code: 'SignMessage',
+    })
+    const mismatchedSecondConfirm = layout({
+      layout_type: 'Delizia',
+      main_component: 'Frame',
+      title: 'CONFIRM OUTPUT',
+      all_components: ['Frame', 'PromptScreen', 'HoldToConfirm'],
+      button_request_code: 'ConfirmOutput',
+    })
+    const idleScreen = layout({
+      layout_type: 'Delizia',
+      main_component: 'Homescreen',
+      all_components: ['Homescreen'],
+    })
+    const { api, presses } = fakeApi([validFirstScreen, mismatchedSecondConfirm, idleScreen])
+    const outcome = await driveTrezorPrompt(api, 'approve', {
+      expectedMethod: 'signMessage',
+      waitPromptMs: 100,
+      stepTimeoutMs: 100,
+      pollMs: 10,
+    })
+    assert.equal(outcome.kind, 'stopped')
+    assert.match(outcome.detail, /unexpected Trezor screen for signMessage.*ConfirmOutput/)
+    assert.deepEqual(presses, ['next'])
+  })
 })

@@ -21,9 +21,9 @@ Steps:
 - **Fresh page**: open `/test/hardware-wallets` on the drive URL. Confirm `window.__bccVerifyTrezor` is defined, no request goes to `*.trezor.io`, and the heading `Hardware Wallet Test Page` shows the buttons `Show Trezor Device Details` and `Show Ledger Device Details` plus an empty text box.
 - **Read Trezor details**: click `Show Trezor Device Details`. The box prints JSON with `"label": "Verify Trezor"`, `"model": "Safe 5"`, and `"internal_model": "T3T1"`.
 - **Bridge and device side**: the bridge's `/status` call log records a successful `getFeatures` call, and `helpers/verify emulator status --device trezor` still shows `screen=idle` (reading device details asks nothing on the Trezor screen).
-- **Evidence**: save a screenshot of the JSON output and record the attempt as verified.
+- **Trezor error (`trezor-error`)**: run `helpers/verify emulator fault --device trezor --mode suite-cancel`, confirm `helpers/verify doctor` fails while the fault is active, click `Show Trezor Device Details`, and confirm the text box prints `Unable to read Trezor device details. Please try again.`. Clear the fault with `helpers/verify emulator fault --device trezor --mode ok` and confirm `doctor` passes.
+- **Evidence**: save screenshots of the JSON output and error state and record the attempt as verified.
 
 ## Gotchas
 
 - Leave `Show Ledger Device Details` untouched in this recipe.
-- `trezor-error` is deferred until Trezor fault injection lands in a later change.

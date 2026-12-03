@@ -411,15 +411,23 @@ export type TrezorDriveOutcome =
 
 export type TrezorPromptMethod = 'getPublicKey' | 'selectAccount' | 'signMessage'
 
+const ALLOWED_BUTTON_REQUEST_CODES: Readonly<Record<TrezorPromptMethod, ReadonlySet<string>>> = {
+  getPublicKey: new Set(['PublicKey', 'Address', 'UnknownDerivationPath', 'Warning', 'Other']),
+  selectAccount: new Set(['PublicKey', 'Address', 'UnknownDerivationPath', 'Warning', 'Other']),
+  signMessage: new Set(['SignMessage', 'Address', 'UnknownDerivationPath', 'Warning', 'Other']),
+}
+
+const ALLOWED_PROMPT_KINDS: ReadonlySet<TrezorScreen['kind']> = new Set<TrezorScreen['kind']>(['review', 'confirm'])
+
 export function isScreenAllowedForMethod(screen: TrezorScreen, method: TrezorPromptMethod): boolean {
+  if (!ALLOWED_PROMPT_KINDS.has(screen.kind)) {
+    return false
+  }
   const code = screen.buttonRequestCode
   if (code === null || code === undefined || code === '') {
     return true
   }
-  if (method === 'signMessage') {
-    return code !== 'PublicKey'
-  }
-  return code !== 'SignMessage'
+  return ALLOWED_BUTTON_REQUEST_CODES[method].has(code)
 }
 
 export interface TrezorDriveOptions {
@@ -697,6 +705,15 @@ export async function driveTrezorPrompt(
         ended: screen,
         trace,
         screenshot: null,
+      }
+    }
+    if (options.expectedMethod !== undefined && !isScreenAllowedForMethod(screen, options.expectedMethod)) {
+      return {
+        kind: 'stopped',
+        detail: `unexpected Trezor screen for ${options.expectedMethod} (buttonRequestCode=${String(screen.buttonRequestCode)}, mainComponent=${screen.mainComponent || 'empty'})`,
+        ended: screen,
+        trace,
+        screenshot: await safeScreenshotBase64(api),
       }
     }
     const role = approveRoleForScreen(screen)

@@ -5,13 +5,7 @@ import bs58check from 'bs58check'
 import { z } from 'zod'
 import type { BridgeMode } from './ledger-bridge'
 import { type TrezorAgentApi, TrezorAgentError, type TrezorFeatures } from './trezor-driver'
-import {
-  type TrezorFault,
-  type TrezorQuarantineReason,
-  type TrezorQuarantineState,
-  corruptSignatureBase64,
-  faultErrorForCall,
-} from './trezor-fault'
+import { type TrezorFault, type TrezorQuarantineState, corruptSignatureBase64, faultErrorForCall } from './trezor-fault'
 
 export const TREZOR_PICK_ACCOUNT_TYPES = ['normal', 'segwit', 'legacy'] as const
 export type TrezorPickAccountType = (typeof TREZOR_PICK_ACCOUNT_TYPES)[number]
@@ -67,7 +61,7 @@ export interface TrezorSuite {
   quarantine: () => TrezorQuarantineState | null
   setFault: (mode: TrezorFault) => { ok: true } | { ok: false; status: number; detail: string }
   disconnect: () => Promise<{ ok: true } | { ok: false; status: number; detail: string }>
-  setQuarantine: (reason: TrezorQuarantineReason, detail: string) => void
+  quarantineUnknownScreen: (detail: string) => void
 }
 
 const XPUB_VERSION_PLAIN = Buffer.from([0x04, 0x88, 0xb2, 0x1e])
@@ -333,16 +327,12 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
         const formatted = formatConnectXpubs(key.xpub, spec.scriptType, false)
         const device = await ensureDeviceMeta()
         const outPath = fault === 'missing-path' ? '' : fault === 'invalid-path' ? 'not/a/valid/path' : serializedPath
-        const outXpub = fault === 'no-xpub' ? '' : (formatted.xpubSegwit ?? formatted.xpub)
+        const accountEntry =
+          fault === 'no-xpub'
+            ? { symbol: 'btc', path: outPath, accountType }
+            : { symbol: 'btc', path: outPath, xpub: formatted.xpubSegwit ?? formatted.xpub, accountType }
         return {
-          payload: [
-            {
-              symbol: 'btc',
-              path: outPath,
-              xpub: outXpub,
-              accountType,
-            },
-          ],
+          payload: [accountEntry],
           device,
         }
       } finally {
@@ -701,8 +691,8 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       }
       return { ok: true }
     },
-    setQuarantine: (reason: TrezorQuarantineReason, detail: string) => {
-      quarantine = { generation, reason, detail }
+    quarantineUnknownScreen: (detail: string) => {
+      quarantine ??= { generation, reason: 'unknown-screen', detail }
     },
   }
 }

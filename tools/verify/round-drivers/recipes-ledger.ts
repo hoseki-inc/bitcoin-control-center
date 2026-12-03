@@ -1477,7 +1477,7 @@ export async function runPackagedSignLedgerRecipe(ctx: LedgerExerciseContext): P
   if (stateResult.status !== 'ok' || !stateResult.value.electron || stateResult.value.cdpPort === undefined) {
     throw new Error(`Run ${runId} is not a running packaged Electron run`)
   }
-  const { url, cdpPort } = stateResult.value
+  const { cdpPort } = stateResult.value
 
   const beginOut = await runHelperChecked(['evidence', 'begin', 'packaged-sign-ledger', '--run', runId], helperOpts)
   const attemptFolderMatch = /verify-output\/\S+/.exec(beginOut)
@@ -1541,17 +1541,19 @@ export async function runPackagedSignLedgerRecipe(ctx: LedgerExerciseContext): P
       }
     }
 
-    await page.goto(`${url}/accounts`, { waitUntil: 'networkidle', timeout: 30_000 })
-    await unlockPinIfVisible()
-
     const shimActive = await page.evaluate((): boolean => {
       const hasDesktop = Object.getOwnPropertyDescriptor(window, 'desktop') !== undefined
-      const hasHid = 'hid' in navigator
-      return hasDesktop && hasHid
+      const hasShim = Symbol.for('bcc-verify.webhid-shim') in navigator
+      return hasDesktop && hasShim
     })
-    assert.equal(shimActive, true, 'Expected packaged Electron renderer to have desktop preload and WebHID shim')
+    assert.equal(shimActive, true, 'Expected first packaged Electron window to have desktop preload and WebHID shim')
+    await unlockPinIfVisible()
 
-    await page.getByRole('link', { name: 'Add Account', exact: true }).first().click({ timeout: 30_000 })
+    const addAccountLink = page.getByRole('link', { name: 'Add Account', exact: true }).first()
+    if (!(await addAccountLink.isVisible().catch(() => false))) {
+      await page.getByRole('link', { name: 'Accounts', exact: true }).first().click({ timeout: 30_000 })
+    }
+    await addAccountLink.click({ timeout: 30_000 })
     await page.getByText('Ledger', { exact: true }).first().click({ timeout: 30_000 })
     await page.getByText('Connect your Ledger', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
     await page.getByRole('button', { name: 'Connect Ledger', exact: true }).first().click({ timeout: 30_000 })

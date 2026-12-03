@@ -647,11 +647,12 @@
               "id": "rename-key",
               "kind": "happy",
               "does": "Rename a multisig key from Key Details; only identified or signed keys",
-              "needs": "emulator"
+              "needs": "trezor-emulator"
             }
           ],
           "recipes": [
-            { "file": "accounts-rename.md", "proves": ["rename-account", "rename-validation", "rename-cancel"] }
+            { "file": "accounts-rename.md", "proves": ["rename-account", "rename-validation", "rename-cancel"] },
+            { "file": "accounts-rename-key-trezor.md", "proves": ["rename-key"], "driver": "agent" }
           ]
         },
         {
@@ -1153,6 +1154,11 @@
               "does": "Declining permissions in Trezor Suite shows the request was declined"
             },
             {
+              "id": "suite-down",
+              "kind": "failure",
+              "does": "When Trezor Suite is unavailable or popup-blocked, shows Allow pop-ups for this site to open Trezor Suite."
+            },
+            {
               "id": "disconnect",
               "kind": "failure",
               "does": "Unplugging mid-sign keeps the claim pending; replug and re-sign succeeds"
@@ -1165,12 +1171,37 @@
             {
               "id": "missing-xpub",
               "kind": "failure",
-              "does": "Missing extended public key from Suite shows an error"
+              "does": "Missing extended public key from Suite shows Trezor Suite did not return the account's extended public key."
+            },
+            {
+              "id": "missing-path",
+              "kind": "failure",
+              "does": "Missing derivation path from Suite shows Derivation path was missing"
             },
             {
               "id": "invalid-path",
               "kind": "failure",
-              "does": "Invalid or missing derivation path shows an error"
+              "does": "Invalid derivation path shows Invalid derivation path: not/a/valid/path"
+            },
+            {
+              "id": "quarantine",
+              "kind": "failure",
+              "does": "Quarantined Trezor bridge fails doctor, refuses fault --mode ok, and recovers only via emulator stop + start"
+            },
+            {
+              "id": "manual-trezor",
+              "kind": "edge",
+              "does": "Manual Trezor prompt approve and reject via emulator status, press, and reject"
+            },
+            {
+              "id": "killed-trezor-bridge",
+              "kind": "edge",
+              "does": "Terminated Trezor bridge is reported by status and doctor and cleaned up cleanly"
+            },
+            {
+              "id": "trezor-quarantine-cleanup",
+              "kind": "edge",
+              "does": "Quarantined Trezor bridge is torn down cleanly by emulator stop or cleanup"
             }
           ],
           "recipes": [
@@ -1186,7 +1217,17 @@
             },
             {
               "file": "trezor-faults-and-lifecycle.md",
-              "proves": ["suite-deny", "missing-xpub", "invalid-path"],
+              "proves": [
+                "suite-deny",
+                "suite-down",
+                "missing-xpub",
+                "missing-path",
+                "invalid-path",
+                "quarantine",
+                "manual-trezor",
+                "killed-trezor-bridge",
+                "trezor-quarantine-cleanup"
+              ],
               "driver": "agent"
             }
           ]
@@ -1500,6 +1541,11 @@
               "does": "Continue Verification? or replace the device"
             },
             {
+              "id": "forbidden-path",
+              "kind": "failure",
+              "does": "A forbidden derivation origin (m/0'/0'/0') surfaces the firmware forbidden-key-path error in the UI"
+            },
+            {
               "id": "qr-devices",
               "kind": "happy",
               "does": "Keystone and COLDCARD Q by QR",
@@ -1514,7 +1560,7 @@
             },
             {
               "file": "multisig-verify-trezor-agent.md",
-              "proves": ["resume-identified"],
+              "proves": ["resume-identified", "forbidden-path"],
               "driver": "agent"
             }
           ]

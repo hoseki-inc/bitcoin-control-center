@@ -10,6 +10,7 @@ export interface LoopbackSocks5Proxy {
   readonly port: number
   setRewrite: (fromPort: number, toPort: number) => void
   clearRewrite: (fromPort: number) => void
+  blockPort: (port: number) => void
   refusedHosts: () => readonly string[]
   close: () => Promise<void>
 }
@@ -74,6 +75,7 @@ function parseConnectRequest(buf: Buffer): ParsedConnectRequest | 'need-more' | 
 
 export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = {}): Promise<LoopbackSocks5Proxy> {
   const rewrites = new Map<number, number>(options.rewrites ?? [])
+  const blockedPorts = new Set<number>()
   const log = options.log ?? (() => undefined)
   const refused: string[] = []
   const sockets = new Set<Socket>()
@@ -136,6 +138,11 @@ export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = 
         client.end(socks5Reply(0x02))
         return
       }
+      if (blockedPorts.has(parsed.port)) {
+        log(`socks5 refuse blocked loopback port ${parsed.host}:${parsed.port}`)
+        client.end(socks5Reply(0x05))
+        return
+      }
       const rewrittenPort = rewrites.get(parsed.port)
       const targetPort = rewrittenPort ?? parsed.port
       const targetHost = parsed.host === '::1' && rewrittenPort === undefined ? '::1' : '127.0.0.1'
@@ -186,6 +193,7 @@ export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = 
   return {
     port,
     setRewrite: (fromPort, toPort) => {
+      blockedPorts.delete(fromPort)
       rewrites.set(fromPort, toPort)
       for (const tunnel of tunnels) {
         if (tunnel.fromPort === fromPort) {
@@ -196,6 +204,22 @@ export async function startLoopbackSocks5Proxy(options: LoopbackSocks5Options = 
     },
     clearRewrite: (fromPort) => {
       rewrites.delete(fromPort)
+      for (const tunnel of tunnels) {
+        if (tunnel.fromPort === fromPort) {
+          tunnel.client.destroy()
+          tunnel.upstream.destroy()
+        }
+      }
+    },
+    blockPort: (blockedPort) => {
+      blockedPorts.add(blockedPort)
+      rewrites.delete(blockedPort)
+      for (const tunnel of tunnels) {
+        if (tunnel.fromPort === blockedPort) {
+          tunnel.client.destroy()
+          tunnel.upstream.destroy()
+        }
+      }
     },
     refusedHosts: () => [...refused],
     close: async () => {

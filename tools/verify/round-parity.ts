@@ -1,11 +1,18 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
-import { LEDGER_MAPPED_RECIPES, TREZOR_MAPPED_RECIPES, launchSpecForMappedRecipe } from './round-drivers/registry'
+import {
+  EMULATOR_DEVICE_RUNNERS,
+  LEDGER_MAPPED_RECIPES,
+  TREZOR_MAPPED_RECIPES,
+  implementedEmulatorDevices,
+  launchSpecForMappedRecipe,
+} from './round-drivers/registry'
 import { readRecipes } from './rules'
 import type { EmulatorDevice } from './run'
 
-export const IMPLEMENTED_EMULATOR_DEVICES: readonly EmulatorDevice[] = ['ledger', 'trezor']
+export const IMPLEMENTED_EMULATOR_DEVICES: readonly EmulatorDevice[] =
+  implementedEmulatorDevices(EMULATOR_DEVICE_RUNNERS)
 
 export const PENDING_PACKAGED_SIGN_DEVICES: Readonly<Partial<Record<EmulatorDevice, string>>> = {}
 
@@ -177,6 +184,7 @@ export interface RoundParityInput {
   expectedLiveTests?: number
   baselineCounts?: ReadonlyMap<string, number>
   pendingPackagedSignDevices?: Readonly<Partial<Record<EmulatorDevice, string>>>
+  implementedDevices?: readonly EmulatorDevice[]
 }
 
 export interface ParityRow {
@@ -772,9 +780,10 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
   }
 
   const pendingDevices = input.pendingPackagedSignDevices ?? PENDING_PACKAGED_SIGN_DEVICES
+  const implementedDevices = input.implementedDevices ?? IMPLEMENTED_EMULATOR_DEVICES
   const pendingCoverage: string[] = []
   if (fullRound) {
-    for (const device of IMPLEMENTED_EMULATOR_DEVICES) {
+    for (const device of implementedDevices) {
       const recipe = packagedSignRecipeFor(device)
       const pendingReason = pendingDevices[device]
       const planned = input.plannedRuns.find((run) => run.recipe === recipe)

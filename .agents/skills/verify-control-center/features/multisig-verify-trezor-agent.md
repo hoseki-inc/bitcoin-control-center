@@ -4,7 +4,7 @@ Drives the agent-only Trezor multisig flows over raw CDP: resuming an already-id
 
 ## Sub-features
 
-Proves: `resume-identified`
+Proves: `resume-identified`, `forbidden-path`
 
 ## How to get to it (user POV)
 
@@ -13,10 +13,9 @@ Proves: `resume-identified`
 
 ## Driving it with the browser
 
-1. **Resume identified (`resume-identified`):** Create the 2-of-3 multisig, click `Trezor`, click `Check Now` until `Wallet Identified`, reload or navigate back to the hub and reopen the identified keystore, confirming `Continue Verification?` (or replace device) is shown and resuming completes signing.
-2. **Forbidden path (`m/0'/0'/0'`):** Create a 2-of-3 descriptor whose cosigner origin uses `m/0'/0'/0'`, click `Trezor` -> `Check Now` -> sign, and confirm the Trezor firmware forbidden-key-path error surfaces cleanly in the UI.
-3. **Rename key (`rename-key`):** On the verified multisig hub or account page, rename the Trezor-signed key, reload the page, and confirm the new keystore name persists in both the UI and Sentinel's database.
-4. Record evidence (`helpers/verify evidence record multisig-verify-trezor-agent --status verified`).
+1. **Resume identified (`resume-identified`):** Create the 2-of-3 multisig, click `Trezor`, click `Next`, click `Check Now` until `Wallet Identified`, reload or navigate back to the hub and reopen the identified keystore, confirming `Continue Verification?` (or replace device) is shown and resuming completes signing.
+2. **Forbidden path (`forbidden-path`):** Create a 2-of-3 descriptor whose cosigner origin uses `m/0'/0'/0'`, click `Trezor` -> `Next` -> `Check Now` -> sign, and confirm the Trezor firmware forbidden-key-path error surfaces cleanly in the UI.
+3. Record evidence (`helpers/verify evidence record multisig-verify-trezor-agent --status verified`).
 
 ## Gotchas
 

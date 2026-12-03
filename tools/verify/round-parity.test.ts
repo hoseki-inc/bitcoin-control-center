@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'vitest'
+import { EMULATOR_DEVICE_RUNNERS, implementedEmulatorDevices } from './round-drivers/registry'
 import {
   type GateOutcome,
   IMPLEMENTED_EMULATOR_DEVICES,
@@ -242,6 +243,27 @@ describe('round-parity', () => {
       assert.match(report.markdown, /\| Audit \| tree stamp \|/)
       assert.match(report.markdown, /\| Packaged signing \| packaged-sign-ledger \|/)
       assert.match(report.markdown, /\| Packaged signing \| packaged-sign-trezor \|/)
+    })
+  })
+
+  it('derives packaged parity from the exhaustive device runner registry and fails when a newly enabled runner lacks its packaged row', () => {
+    const mapped = loadMappedRecipeIds()
+    const withColdcardEnabled = implementedEmulatorDevices({
+      ...EMULATOR_DEVICE_RUNNERS,
+      coldcard: { implemented: true },
+    })
+    assert.deepEqual(withColdcardEnabled, ['ledger', 'trezor', 'coldcard'])
+    withPassingInput(mapped, (input) => {
+      const report = evaluateRoundParity({
+        ...input,
+        implementedDevices: withColdcardEnabled,
+      })
+      assert.equal(report.ok, false)
+      assert.equal(report.verdict, 'FAIL')
+      assert.equal(
+        report.failures.some((msg) => msg.includes('packaged-sign-coldcard') && msg.includes('missing')),
+        true,
+      )
     })
   })
 

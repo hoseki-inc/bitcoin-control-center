@@ -794,9 +794,15 @@ describe('trezor-suite stand-in', () => {
 
     assert.equal(suite.setFault('no-xpub').ok, true)
     const noXpub = await call('f5', { method: 'selectAccount', coin: 'btc' })
-    const noXpubPayload = parseUnknown(z.array(z.object({ xpub: z.string(), path: z.string() })), noXpub?.payload)
+    const noXpubPayload = parseUnknown(
+      z.array(z.object({ xpub: z.string().optional(), path: z.string() })),
+      noXpub?.payload,
+    )
     assert.ok(noXpubPayload.isOk())
-    assert.equal(noXpubPayload.unwrap()[0]?.xpub, '')
+    const noXpubAccount = noXpubPayload.unwrap()[0]
+    assert.ok(noXpubAccount !== undefined)
+    assert.equal(noXpubAccount.xpub, undefined)
+    assert.equal('xpub' in noXpubAccount, false)
 
     assert.equal(suite.setFault('missing-path').ok, true)
     const missingPath = await call('f6', { method: 'selectAccount', coin: 'btc' })
@@ -825,10 +831,44 @@ describe('trezor-suite stand-in', () => {
     assert.equal(suite.attached(), true)
     assert.equal((await call('f9', { method: 'getFeatures' }))?.success, true)
 
-    suite.setQuarantine('cancel-failed', 'device stayed stuck')
-    assert.equal(suite.quarantine()?.reason, 'cancel-failed')
-    const refused = suite.setFault('ok')
+    const release = {
+      sign: (): void => {},
+    }
+    const stuckApi: TrezorAgentApi = {
+      ...api,
+      signMessage: async () =>
+        new Promise((_resolve, reject) => {
+          release.sign = () => {
+            reject(new Error('aborted after disconnect'))
+          }
+        }),
+      cancel: async () => {
+        throw new Error('device stayed stuck on cancel')
+      },
+    }
+    const stuckSuite = createTrezorSuite({ api: stuckApi, mode: () => 'manual' })
+    const inFlight = stuckSuite.handleMessage(
+      JSON.stringify({
+        id: 'f10-sign',
+        type: CORE_CALL,
+        payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'hello' },
+      }),
+      's1',
+    )
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20)
+    })
+    await stuckSuite.disconnect()
+    release.sign()
+    await inFlight
+    assert.equal(stuckSuite.quarantine()?.reason, 'cancel-failed')
+    const refused = stuckSuite.setFault('ok')
     assert.equal(refused.ok, false)
-    assert.equal((await call('f10', { method: 'getFeatures' }))?.success, false)
+    assert.equal(refused.status, 409)
+    const afterQuarantine = await stuckSuite.handleMessage(
+      JSON.stringify({ id: 'f10', type: CORE_CALL, payload: { method: 'getFeatures' } }),
+      's1',
+    )
+    assert.equal(afterQuarantine?.success, false)
   })
 })

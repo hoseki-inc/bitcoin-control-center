@@ -231,6 +231,12 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
                 })
                 if (outcome.kind === 'stopped' && !yieldState.toManual) {
                   autoStoppedForSeq = callSeq
+                  if (
+                    outcome.ended !== null &&
+                    (outcome.ended.kind === 'unknown' || outcome.detail.startsWith('unexpected Trezor screen'))
+                  ) {
+                    suite.quarantineUnknownScreen(outcome.detail)
+                  }
                 }
                 const summary =
                   outcome.kind === 'decided' ? 'ok' : outcome.kind === 'stepped' ? 'stepped' : outcome.detail
@@ -475,6 +481,22 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       reply(res, 200, JSON.stringify(outcome), 'application/json')
       return
     }
+    if (req.method === 'POST' && path === '/disable-proxy') {
+      if (socksProxy !== null) {
+        socksProxy.blockPort(21335)
+        log('trezor-bridge disabled SOCKS5 proxy rewrite for 21335')
+      }
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
+    if (req.method === 'POST' && path === '/enable-proxy') {
+      if (socksProxy !== null) {
+        socksProxy.setRewrite(21335, drivePort)
+        log('trezor-bridge re-enabled SOCKS5 proxy rewrite for 21335')
+      }
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
     reply(res, 404, 'unknown control route')
   }
 
@@ -545,6 +567,8 @@ export interface TrezorBridgeControl {
   pick: (decision: TrezorPickDecision) => Promise<TrezorBridgeStatus>
   takeover: () => Promise<TrezorBridgeStatus>
   setAllowedOrigin: (origin: string) => Promise<TrezorBridgeStatus>
+  disableProxy: () => Promise<TrezorBridgeStatus>
+  enableProxy: () => Promise<TrezorBridgeStatus>
   fault: (mode: TrezorFault) => Promise<TrezorBridgeStatus>
   disconnect: () => Promise<TrezorBridgeStatus>
   screenshot: () => Promise<Buffer>
@@ -596,6 +620,9 @@ export function trezorBridgeControl(record: BridgeRecord, timeoutMs = 120_000): 
         await call('/allowed-origin', { method: 'POST', body: JSON.stringify({ origin }) }),
         '/allowed-origin',
       ),
+    disableProxy: async () =>
+      parseStatus(await call('/disable-proxy', { method: 'POST', body: '{}' }), '/disable-proxy'),
+    enableProxy: async () => parseStatus(await call('/enable-proxy', { method: 'POST', body: '{}' }), '/enable-proxy'),
     fault: async (mode) =>
       parseStatus(await call('/fault', { method: 'POST', body: JSON.stringify({ mode }) }), '/fault'),
     disconnect: async () => parseStatus(await call('/disconnect', { method: 'POST', body: '{}' }), '/disconnect'),
