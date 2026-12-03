@@ -28,7 +28,9 @@ import {
   recordProcess,
   runPaths,
   stopProcess,
+  waitForPositiveIntFile,
   writeJson,
+  writeTextAtomic,
 } from '../run'
 import {
   APP_BITCOIN_COMMIT,
@@ -223,6 +225,8 @@ describe('Ledger pins', () => {
     assert.deepEqual(PINNED_ELF_SHA256.arm64, {
       nanosp: 'be32e0d37ae85381bd5bbcf046e65e459abaf0962bb009989a76d5f6704a0801',
       flex: '4d012b9da309c4ed1b0462652674311a257c1444538935342ea025c2ddbb9524',
+      nanox: '04ef5dbf646a73158e5e2437e09ed0e8ba9b24f33c30eff9240c04e31682da78',
+      stax: '4eb85cc2d22ae039af85c4d4f16d8d78214af7af8185c5103c2ce9b1c7fc8122',
     })
     // The amd64 builder makes the same bytes.
     assert.deepEqual(PINNED_ELF_SHA256.amd64, PINNED_ELF_SHA256.arm64)
@@ -1013,7 +1017,11 @@ async function withCliRun(
       BCC_VERIFY_CACHE_DIR: join(root, 'cache'),
     })
     const cli = (args: string[]): CommandResult =>
-      runCommandResult(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], { cwd: REPO_ROOT, env })
+      runCommandResult(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], {
+        cwd: REPO_ROOT,
+        env,
+        timeoutMs: 30_000,
+      })
     const cliAsync = async (args: string[]): Promise<CommandResult> => {
       const result = await runAsync(join(REPO_ROOT, HELPER), [...args, '--run', paths.runId], {
         cwd: REPO_ROOT,
@@ -1434,7 +1442,7 @@ describe.concurrent('Ledger driver failures', { timeout: 15_000 }, () => {
       assert.match(said(shot), /Could not read the Ledger screen/)
       assert.equal(existsSync(join(EVIDENCE_ROOT, paths.runId)), false)
     })
-  })
+  }, 30_000)
 
   it("adds Docker's own error to an unreadable platform", () => {
     const failed: CommandResult = { status: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon', error: null }
@@ -1590,9 +1598,9 @@ describe.concurrent('bridge records in the CLI', { timeout: 60_000 }, () => {
         '    res.writeHead(500).end("boom");',
         '  });',
         '});',
-        'server.listen(0, "127.0.0.1", () => { fs.writeFileSync(portFile, String(server.address().port)); });',
+        'server.listen(0, "127.0.0.1", () => { const tmp = portFile + ".tmp"; fs.writeFileSync(tmp, String(server.address().port)); fs.renameSync(tmp, portFile); });',
       ].join('\n')
-      writeFileSync(modeFile, 'json409')
+      writeTextAtomic(modeFile, 'json409')
       const devNull = openSync('/dev/null', 'w')
       const child = startGroup(process.execPath, ['-e', script], { cwd: REPO_ROOT, env: ChildEnv.with(), log: devNull })
       closeSync(devNull)
@@ -1601,17 +1609,11 @@ describe.concurrent('bridge records in the CLI', { timeout: 60_000 }, () => {
       const startedAt = processStartTime(pid) ?? ''
       assert.notEqual(startedAt, '')
       try {
-        const deadline = Date.now() + 5_000
-        while (!existsSync(portFile) && Date.now() < deadline) {
-          await new Promise<void>((done) => {
-            setTimeout(done, 20)
-          })
-        }
-        const port = Number(readFileSync(portFile, 'utf8').trim())
+        const port = await waitForPositiveIntFile(portFile, 5_000)
         assert.ok(port > 0)
         bridgedRun(paths, { pid, startedAt, port, controlPort: port })
 
-        writeFileSync(modeFile, 'json409')
+        writeTextAtomic(modeFile, 'json409')
         const j409 = await cliAsync(['emulator', 'press', '--device', 'ledger'])
         assert.equal(j409.status, 1, said(j409))
         assert.match(said(j409), /no prompt appeared.*Screen saved to .*\.png/)
@@ -1625,7 +1627,7 @@ describe.concurrent('bridge records in the CLI', { timeout: 60_000 }, () => {
           'drop',
           'postHeaderDrop',
         ]) {
-          writeFileSync(modeFile, badMode)
+          writeTextAtomic(modeFile, badMode)
           const bad = await cliAsync(['emulator', 'press', '--device', 'ledger'])
           assert.equal(bad.status, 3, `${badMode}: ${said(bad)}`)
           assert.doesNotMatch(said(bad), /step\(s\) sent/, badMode)
@@ -1635,11 +1637,11 @@ describe.concurrent('bridge records in the CLI', { timeout: 60_000 }, () => {
 
         rmSync(paths.logsDir, { recursive: true, force: true })
         writeFileSync(paths.logsDir, 'not-a-directory')
-        writeFileSync(modeFile, 'uncertain200')
+        writeTextAtomic(modeFile, 'uncertain200')
         const shotFail3 = await cliAsync(['emulator', 'press', '--device', 'ledger'])
         assert.equal(shotFail3.status, 3, said(shotFail3))
         assert.match(said(shotFail3), /Warning: could not save diagnostic screenshot/)
-        writeFileSync(modeFile, 'json409')
+        writeTextAtomic(modeFile, 'json409')
         const shotFail1 = await cliAsync(['emulator', 'press', '--device', 'ledger'])
         assert.equal(shotFail1.status, 1, said(shotFail1))
         assert.match(said(shotFail1), /Warning: could not save diagnostic screenshot/)

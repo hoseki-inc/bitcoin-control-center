@@ -138,8 +138,8 @@ export const STATEMENTS_RECIPES = {
     const threeMonthsAgo = statementDefaultOpeningDate()
     await a.nav('/settings')
     await a.I('Your name').fill('Verify Owner')
-    await a.I('Your name').press('Enter')
-    await a.ck('Save requester name', /Name saved/)
+    await a.during(async () => a.I('Your name').press('Enter'), /Name saved/)
+    await a.snap('Save requester name')
     await a.l('Statements')
     await a.l('Generate Statement')
     const from = a.page.getByLabel('Start Date', { exact: true })
@@ -162,8 +162,8 @@ export const STATEMENTS_RECIPES = {
     ]
     for (const [startDate, endDate, expected] of invalidDates) {
       await fillDates(a, startDate, endDate)
-      await a.c('Generate Statement')
-      await a.ck(`Reject date range ${startDate}`, expected)
+      await a.during(async () => a.B('Generate Statement').click(), expected)
+      await a.snap(`Reject date range ${startDate}`)
       await a.url('/statements/create')
     }
     await a.t('Verify Savings')
@@ -263,9 +263,12 @@ export const STATEMENTS_RECIPES = {
     await a.snap('Inspect monthly PDF')
     await a.c('Delete')
     await a.ck('Confirm delete', 'Delete statement?', /can.t be undone/i)
-    await a.page.getByRole('button', { name: 'Delete', exact: true }).last().click()
+    await a.during(
+      async () => a.page.getByRole('button', { name: 'Delete', exact: true }).last().click(),
+      /Statement deleted/,
+    )
     await a.url('/statements')
-    await a.ck('Deleted from list', /Statement deleted/)
+    await a.snap('Deleted from list')
     await a.nav(targetUrl)
     await a.ck('Visit deleted ID', /Statement not found/)
     await a.nav('/statements/not-an-id')
@@ -300,8 +303,8 @@ export const STATEMENTS_RECIPES = {
     await a.ck('Reload restores cards', deletes)
     await deletes.first().click()
     await a.ck('Open card deletion confirmation', 'Delete statement?', /can.t be undone/i)
-    await a.c('Delete')
-    await a.ck('Delete newest statement', /Statement deleted/)
+    await a.during(async () => a.B('Delete').click(), /Statement deleted/)
+    await a.snap('Delete newest statement')
     assert.equal((await a.q()).length, count - 1)
   },
 

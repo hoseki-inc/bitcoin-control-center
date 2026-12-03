@@ -160,7 +160,7 @@ const APP_MESSAGE =
   'I, the owner, affirm sole control of this account. No other third-party claims/access permitted. Ownership revocable solely by me. ID=9nQurUa5DFGSQVgVEYE9Y'
 
 describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_TESTS=1)', { concurrent: true }, () => {
-  it.each(['flex', 'nanosp'] as const)(
+  it.each(['flex', 'nanosp', 'nanox', 'stax'] as const)(
     'starts %s through the CLI, matches every xpub, signs and rejects on the device, then cleans up',
     async (model) => {
       const runId = `itest-${model}-${Math.random().toString(36).slice(2, 8)}`
@@ -241,7 +241,7 @@ describe.runIf(emulatorTestsEnabled())('Ledger on Speculos (BCC_VERIFY_EMULATOR_
     600_000,
   )
 
-  it.each(['flex', 'nanosp'] as const)(
+  it.each(['flex', 'nanosp', 'nanox', 'stax'] as const)(
     'drives %s from LedgerJS over WebHID through the bridge: xpubs, approve, reject, and a reload taking over',
     async (model) => {
       const runId = `ibridge-${model}-${Math.random().toString(36).slice(2, 8)}`

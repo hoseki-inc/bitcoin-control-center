@@ -3,16 +3,21 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'vitest'
+import { EMULATOR_DEVICE_RUNNERS, implementedEmulatorDevices } from './round-drivers/registry'
 import {
   type GateOutcome,
+  IMPLEMENTED_EMULATOR_DEVICES,
   MANUAL_CLI_TRANSCRIPT_RECIPES,
+  PENDING_PACKAGED_SIGN_DEVICES,
   REQUIRED_GATES,
   type RoundParityInput,
   type RunLedgerEntry,
   type UnitPassOutcome,
   buildRoundPlan,
   evaluateRoundParity,
+  laneForRecipe,
   loadMappedRecipeIds,
+  packagedSignRecipeFor,
   verifyManualCliTranscript,
 } from './round-parity'
 
@@ -68,7 +73,7 @@ interface PassingFixture {
   cleanup: () => void
 }
 
-function createPassingFixture(mappedRecipes: readonly string[]): PassingFixture {
+function createPassingFixture(mappedRecipes: readonly string[], includePackagedSign = true): PassingFixture {
   const dir = mkdtempSync(join(tmpdir(), 'bcc-parity-fixtures-'))
   const w5Path = join(dir, 'w5.log')
   const w6Path = join(dir, 'w6.log')
@@ -88,7 +93,21 @@ function createPassingFixture(mappedRecipes: readonly string[]): PassingFixture 
     }
     return `w${index}.log`
   }
-  const plannedRuns = buildRoundPlan('test-round', mappedRecipes)
+  const basePlanned = buildRoundPlan('test-round', mappedRecipes)
+  const plannedRuns = includePackagedSign
+    ? [
+        ...basePlanned,
+        ...IMPLEMENTED_EMULATOR_DEVICES.map((device, offset) => ({
+          index: basePlanned.length + offset + 1,
+          runId: `test-round-w${basePlanned.length + offset + 1}`,
+          recipe: packagedSignRecipeFor(device),
+          variant: device,
+          phase: 'smoke' as const,
+          lane: 'electron' as const,
+          priority: 50,
+        })),
+      ]
+    : basePlanned
   const gates: GateOutcome[] = REQUIRED_GATES.map((name) => ({
     name,
     command: `corepack pnpm ${name}`,
@@ -105,7 +124,7 @@ function createPassingFixture(mappedRecipes: readonly string[]): PassingFixture 
     durationMs: 20_000,
     passed: 350,
     failed: 0,
-    skipped: 8,
+    skipped: 20,
     loadWorkers: pass === 2 ? 8 : 0,
     remainingYesCount: 0,
     slowest: [],
@@ -142,7 +161,7 @@ function createPassingFixture(mappedRecipes: readonly string[]): PassingFixture 
       live: {
         exitCode: 0,
         durationMs: 45_000,
-        passed: 8,
+        passed: 19,
         failed: 0,
         skipped: 0,
         afterLiveContainers: [],
@@ -195,8 +214,12 @@ function createPassingFixture(mappedRecipes: readonly string[]): PassingFixture 
   }
 }
 
-function withPassingInput(mappedRecipes: readonly string[], run: (input: RoundParityInput) => void): void {
-  const fixture = createPassingFixture(mappedRecipes)
+function withPassingInput(
+  mappedRecipes: readonly string[],
+  run: (input: RoundParityInput) => void,
+  includePackagedSign = true,
+): void {
+  const fixture = createPassingFixture(mappedRecipes, includePackagedSign)
   try {
     run(fixture.input)
   } finally {
@@ -205,11 +228,18 @@ function withPassingInput(mappedRecipes: readonly string[], run: (input: RoundPa
 }
 
 describe('round-parity', () => {
-  it('plans all mapped recipes plus 22 extra/repeated runs and passes parity when clean', () => {
+  it('plans all mapped recipes plus 24 extra/repeated runs and passes parity when clean with packaged signing', () => {
     const mapped = loadMappedRecipeIds()
     assert.ok(mapped.length > 0)
+    assert.equal(buildRoundPlan('test-round', mapped).length, mapped.length + 24)
+    assert.deepEqual(
+      buildRoundPlan('test-round', mapped)
+        .filter((run) => run.recipe === 'add-ledger')
+        .map((run) => run.variant),
+      ['flex', 'nanosp', 'nanox', 'stax', 'regression'],
+    )
     withPassingInput(mapped, (input) => {
-      assert.equal(input.plannedRuns.length, mapped.length + 22)
+      assert.equal(input.plannedRuns.length, mapped.length + 24 + IMPLEMENTED_EMULATOR_DEVICES.length)
       const report = evaluateRoundParity(input)
       assert.equal(report.ok, true, report.failures.join('\n'))
       assert.equal(report.fullRound, true)
@@ -217,6 +247,148 @@ describe('round-parity', () => {
       assert.equal(report.failures.length, 0)
       assert.match(report.markdown, /\| Mapped recipe \| add-ledger \|/)
       assert.match(report.markdown, /\| Audit \| tree stamp \|/)
+      assert.match(report.markdown, /\| Packaged signing \| packaged-sign-ledger \|/)
+      assert.match(report.markdown, /\| Packaged signing \| packaged-sign-trezor \|/)
+    })
+  })
+
+  it('derives packaged parity from the exhaustive device runner registry and fails when a newly enabled runner lacks its packaged row', () => {
+    const mapped = loadMappedRecipeIds()
+    const withColdcardEnabled = implementedEmulatorDevices({
+      ...EMULATOR_DEVICE_RUNNERS,
+      coldcard: { implemented: true },
+    })
+    assert.deepEqual(withColdcardEnabled, ['ledger', 'trezor', 'coldcard'])
+    withPassingInput(mapped, (input) => {
+      const report = evaluateRoundParity({
+        ...input,
+        implementedDevices: withColdcardEnabled,
+      })
+      assert.equal(report.ok, false)
+      assert.equal(report.verdict, 'FAIL')
+      assert.equal(
+        report.failures.some((msg) => msg.includes('packaged-sign-coldcard') && msg.includes('missing')),
+        true,
+      )
+    })
+  })
+
+  it('maps packaged-sign-* recipes to the electron lane and reports pending devices as PENDING (not PASS) until their chunks land', () => {
+    assert.deepEqual(PENDING_PACKAGED_SIGN_DEVICES, {})
+    assert.equal(laneForRecipe('packaged-sign-trezor'), 'electron')
+    assert.equal(laneForRecipe('packaged-sign-ledger'), 'electron')
+
+    const mapped = loadMappedRecipeIds().filter((id) => id !== 'packaged-sign-trezor' && id !== 'packaged-sign-ledger')
+    withPassingInput(
+      mapped,
+      (input) => {
+        const report = evaluateRoundParity({
+          ...input,
+          pendingPackagedSignDevices: {
+            trezor: 'pending until chunk 5 (packaged Trezor signature journey)',
+            ledger: 'pending until chunk 6 (packaged Ledger signature journey)',
+          },
+        })
+        assert.equal(report.ok, true, report.failures.join('\n'))
+        assert.equal(report.fullRound, true)
+        assert.equal(report.verdict, 'PASS')
+        assert.equal(report.pendingCoverage.length, 2)
+        const trezorRow = report.rows.find(
+          (row) => row.category === 'Packaged signing' && row.item === 'packaged-sign-trezor',
+        )
+        const ledgerRow = report.rows.find(
+          (row) => row.category === 'Packaged signing' && row.item === 'packaged-sign-ledger',
+        )
+        assert.equal(trezorRow?.status, 'PENDING')
+        assert.equal(ledgerRow?.status, 'PENDING')
+        assert.match(report.markdown, /\| Packaged signing \| packaged-sign-trezor \| PENDING \|.*\| PENDING \|/)
+        assert.match(report.markdown, /\| Packaged signing \| packaged-sign-ledger \| PENDING \|.*\| PENDING \|/)
+        assert.match(report.markdown, /## Pending Coverage/)
+      },
+      false,
+    )
+  })
+
+  it('hard-fails a full round when a pending mark is removed and packaged-sign coverage is missing, failing, or on the web lane', () => {
+    const mapped = loadMappedRecipeIds()
+    const mappedWithoutPackaged = mapped.filter((id) => id !== 'packaged-sign-trezor' && id !== 'packaged-sign-ledger')
+
+    // Missing after removing the trezor pending mark (simulating chunk 5)
+    withPassingInput(
+      mappedWithoutPackaged,
+      (input) => {
+        const report = evaluateRoundParity({
+          ...input,
+          pendingPackagedSignDevices: { ledger: 'pending until chunk 6 (packaged Ledger signature journey)' },
+        })
+        assert.equal(report.ok, false)
+        assert.equal(report.fullRound, true)
+        assert.equal(report.verdict, 'FAIL')
+        assert.equal(
+          report.failures.some((msg) => msg.includes('packaged-sign-trezor') && msg.includes('missing')),
+          true,
+        )
+        const ledgerRow = report.rows.find(
+          (row) => row.category === 'Packaged signing' && row.item === 'packaged-sign-ledger',
+        )
+        assert.equal(ledgerRow?.status, 'PENDING')
+      },
+      false,
+    )
+
+    // Missing both after removing all pending marks (simulating chunk 6)
+    withPassingInput(
+      mappedWithoutPackaged,
+      (input) => {
+        const report = evaluateRoundParity({ ...input, pendingPackagedSignDevices: {} })
+        assert.equal(report.ok, false)
+        assert.equal(report.verdict, 'FAIL')
+        assert.equal(
+          report.failures.some((msg) => msg.includes('packaged-sign-ledger') && msg.includes('missing')),
+          true,
+        )
+        assert.equal(
+          report.failures.some((msg) => msg.includes('packaged-sign-trezor') && msg.includes('missing')),
+          true,
+        )
+      },
+      false,
+    )
+
+    // Wrong lane (web) does not count as packaged coverage
+    withPassingInput(mapped, (input) => {
+      const planned = input.plannedRuns.find((run) => run.recipe === 'packaged-sign-trezor')
+      const target = input.ledger.find((entry) => entry.recipe === 'packaged-sign-trezor')
+      assert.ok(planned !== undefined && target !== undefined)
+      const modifiedPlanned = input.plannedRuns.map((run) =>
+        run.recipe === 'packaged-sign-trezor' ? { ...run, lane: 'web' as const } : run,
+      )
+      target.lane = 'web'
+      const report = evaluateRoundParity({
+        ...input,
+        plannedRuns: modifiedPlanned,
+        pendingPackagedSignDevices: {},
+      })
+      assert.equal(report.ok, false)
+      assert.equal(report.verdict, 'FAIL')
+      assert.equal(
+        report.failures.some((msg) => msg.includes('packaged-sign-trezor') && msg.includes('lane=web')),
+        true,
+      )
+    })
+
+    // Failing packaged-sign-trezor hard-fails
+    withPassingInput(mapped, (input) => {
+      const target = input.ledger.find((entry) => entry.recipe === 'packaged-sign-trezor')
+      assert.ok(target !== undefined)
+      target.result = 'Failed'
+      const report = evaluateRoundParity({ ...input, pendingPackagedSignDevices: {} })
+      assert.equal(report.ok, false)
+      assert.equal(report.verdict, 'FAIL')
+      assert.equal(
+        report.failures.some((msg) => msg.includes('packaged-sign-trezor')),
+        true,
+      )
     })
   })
 
@@ -516,6 +688,68 @@ describe('round-parity', () => {
       assert.equal(failedReport.fullRound, false)
       assert.equal(failedReport.verdict, 'FAIL')
       assert.match(failedReport.markdown, /# FAILED PARTIAL VERIFICATION RUN — NOT A FULL ROUND/)
+    })
+  })
+
+  it('defaults expectedSkippedUnitTests to 20 and expectedLiveTests to 19, failing on any other count', () => {
+    const mapped = loadMappedRecipeIds()
+    withPassingInput(mapped, (input) => {
+      const okReport = evaluateRoundParity(input)
+      assert.equal(okReport.ok, true)
+      assert.equal(okReport.verdict, 'PASS')
+
+      const unit1 = input.unitPasses[0]
+      assert.ok(unit1 !== undefined)
+      for (const stale of [13, 19, 21]) {
+        unit1.skipped = stale
+        const staleSkipReport = evaluateRoundParity(input)
+        assert.equal(staleSkipReport.ok, false, `skipped=${stale}`)
+        assert.equal(
+          staleSkipReport.failures.some((line) => line.includes('Unit suite unit1') && line.includes('20 skipped')),
+          true,
+        )
+      }
+      unit1.skipped = 20
+
+      const live = input.live
+      assert.ok(live !== null)
+      for (const stale of [12, 18, 20]) {
+        live.passed = stale
+        assert.equal(evaluateRoundParity(input).ok, false, `live passed=${stale}`)
+      }
+      live.passed = 19
+      assert.equal(evaluateRoundParity(input).ok, true)
+    })
+  })
+
+  it('routes hardware-test-page-trezor to the trezor lane, excludes driver=agent rows from scripted dispatch, and enforces port 21335 decoy', () => {
+    const mapped = loadMappedRecipeIds()
+    assert.equal(mapped.includes('hardware-test-page-trezor'), true)
+    assert.equal(mapped.includes('trezor-manual-prompt'), false)
+    assert.equal(mapped.includes('trezor-auto-approve-parity'), false)
+    assert.equal(laneForRecipe('hardware-test-page-trezor'), 'trezor')
+    withPassingInput(mapped, (input) => {
+      input.leftovers.decoyPort21335Bound = true
+      input.leftovers.decoyPort21335Connections = 0
+      assert.equal(evaluateRoundParity(input).ok, true)
+
+      input.leftovers.decoyPort21335Connections = 1
+      const leaked = evaluateRoundParity(input)
+      assert.equal(leaked.ok, false)
+      assert.equal(
+        leaked.failures.some((line) => line.includes('Port 21335 decoy received 1 connection')),
+        true,
+      )
+
+      input.leftovers.decoyPort21335Bound = false
+      input.leftovers.decoyPort21335Connections = undefined
+      input.leftovers.decoyPort21335Note = 'port 21335 unavailable (EADDRINUSE): quit Trezor Suite Desktop and rerun'
+      const unbound = evaluateRoundParity(input)
+      assert.equal(unbound.ok, false)
+      assert.equal(
+        unbound.failures.some((line) => line.includes('port 21335 decoy was not bound')),
+        true,
+      )
     })
   })
 })

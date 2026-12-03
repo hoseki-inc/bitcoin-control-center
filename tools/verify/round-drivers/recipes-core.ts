@@ -243,8 +243,8 @@ export const CORE_RECIPES = {
     await a.nav(address)
     await a.url('/accounts#archived')
     await a.ck('Archived detail redirects', 'Verify Watch Taproot', /Archived \(1\)/)
-    await a.c('Restore')
-    await a.ck('Restore returns balance', /Account restored/, '1.79999000 BTC')
+    await a.during(async () => a.B('Restore').click(), /Account restored/)
+    await a.ck('Restore returns balance', '1.79999000 BTC')
     const rows = await a.q()
     assert.equal(
       rows.every((row) => row['deleted_at'] === null),
@@ -293,8 +293,8 @@ export const CORE_RECIPES = {
     await a.snap('Read empty name')
     await name.fill('Verify Owner')
     await a.disabled(a.B('Save name'), false)
-    await a.c('Save name')
-    await a.ck('Save name', /Name saved/i)
+    await a.during(async () => a.B('Save name').click(), /Name saved/i)
+    await a.snap('Save name')
     const rows = await a.q()
     assert.equal(rows[0]?.['value'], 'Verify Owner')
     await a.reload()

@@ -12,16 +12,14 @@ import {
   resolveSeedFile,
   runPaths,
   selectRunId,
+  trackHelperStats,
   wait,
   withRunLock,
 } from './run'
 
-// Seeds a launched run through Sentinel's API, the calls the web app makes. Running it again on a seeded run does
-// nothing; a fresh run, or a run with other data, is refused rather than changed. On a --setup-pin-in-ui run it waits
-// for the PIN set in the UI, then makes the fake mempool the only price source, which launch could not do without it.
-// Usage: helpers/verify seed [--run <id>]
-
+const recordHelperStats = trackHelperStats('seed')
 const paths = runPaths(selectRunId(readArgs({ run: { type: 'string' } }).values.run))
+recordHelperStats(paths.runId)
 const state =
   requireJsonFile(readRunState(paths)) ?? fail(`Run ${paths.runId} is not running. Run ${HELPER} launch first.`)
 if (!ownsSentinel(state)) {

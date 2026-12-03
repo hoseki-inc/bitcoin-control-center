@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { EMULATOR_DEVICES, type EmulatorDevice } from '../run'
 import { FEATURES_DIR, type RecipeDriverFn } from './context'
 import { ACCOUNTS_RECIPES } from './recipes-accounts'
 import { AUTH_FAULT_RECIPES } from './recipes-auth-fault'
@@ -19,6 +20,33 @@ const STANDARD_RECIPE_MAP = new Map<string, RecipeDriverFn>(Object.entries(STAND
 
 export const LEDGER_MAPPED_RECIPES = new Set(['add-ledger', 'hardware-test-page'])
 
+export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor', 'add-trezor', 'multisig-verify-trezor'])
+
+export interface EmulatorDeviceRunnerSpec {
+  readonly implemented: boolean
+  readonly packagedRecipe: string | null
+  readonly mappedRecipes: ReadonlySet<string>
+}
+
+export const EMULATOR_DEVICE_RUNNERS = {
+  ledger: { implemented: true, packagedRecipe: 'packaged-sign-ledger', mappedRecipes: LEDGER_MAPPED_RECIPES },
+  trezor: { implemented: true, packagedRecipe: 'packaged-sign-trezor', mappedRecipes: TREZOR_MAPPED_RECIPES },
+  coldcard: { implemented: false, packagedRecipe: null, mappedRecipes: new Set<string>() },
+} as const satisfies Readonly<Record<EmulatorDevice, EmulatorDeviceRunnerSpec>>
+
+export function implementedEmulatorDevices(
+  runners: Readonly<Record<EmulatorDevice, { implemented: boolean }>> = EMULATOR_DEVICE_RUNNERS,
+): readonly EmulatorDevice[] {
+  return EMULATOR_DEVICES.filter((device) => runners[device].implemented)
+}
+
+export const PACKAGED_EMULATOR_RECIPES = new Set<string>(
+  EMULATOR_DEVICES.flatMap((device) => {
+    const spec = EMULATOR_DEVICE_RUNNERS[device]
+    return spec.implemented ? [spec.packagedRecipe] : []
+  }),
+)
+
 const DESKTOP_WEB_RECIPES = new Set([
   'settings-electrum',
   'settings-statement-source',
@@ -34,6 +62,8 @@ const ELECTRON_RECIPES = new Set([
   'onboarding-server-tor',
   'statement-pdf-download',
   'desktop-shell',
+  'packaged-sign-trezor',
+  'packaged-sign-ledger',
 ])
 
 const PIN_RECIPES = new Set(['pin-lock', 'settings-security', 'pin-reset'])
@@ -89,8 +119,14 @@ export function launchSpecForMappedRecipe(recipeId: string, appBundle?: string):
   if (recipeId === 'desktop-shell') {
     flags.push('--setup-pin-in-ui')
   }
-  if (LEDGER_MAPPED_RECIPES.has(recipeId)) {
+  if (LEDGER_MAPPED_RECIPES.has(recipeId) || recipeId === 'packaged-sign-ledger') {
     flags.push('--emulator', 'ledger', '--ledger-model', 'flex')
+  }
+  if (TREZOR_MAPPED_RECIPES.has(recipeId) || recipeId === 'packaged-sign-trezor') {
+    flags.push('--emulator', 'trezor', '--trezor-model', 'safe5')
+    if (recipeId === 'hardware-test-page-trezor') {
+      flags.push('--auto-approve')
+    }
   }
   return {
     flags,
@@ -105,5 +141,10 @@ export function getStandardDriver(recipeId: string): RecipeDriverFn | undefined 
 }
 
 export function hasDriverForMappedRecipe(recipeId: string): boolean {
-  return LEDGER_MAPPED_RECIPES.has(recipeId) || STANDARD_RECIPE_MAP.has(recipeId)
+  return (
+    LEDGER_MAPPED_RECIPES.has(recipeId) ||
+    TREZOR_MAPPED_RECIPES.has(recipeId) ||
+    PACKAGED_EMULATOR_RECIPES.has(recipeId) ||
+    STANDARD_RECIPE_MAP.has(recipeId)
+  )
 }

@@ -1,13 +1,12 @@
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { readArgs } from './args'
-import { fail, readRunState, requireJsonFile, resolveDataDir, runPaths, selectRunId } from './run'
+import { fail, readRunState, requireJsonFile, resolveDataDir, runPaths, selectRunId, trackHelperStats } from './run'
 
-// Reads a run's Sentinel database, read-only, to prove what a journey stored. Prints rows as JSON.
-// Usage: helpers/verify query [--run <id>] --sql "SELECT ..."
-
+const recordHelperStats = trackHelperStats('query')
 const { values } = readArgs({ run: { type: 'string' }, sql: { type: 'string' } })
 const paths = runPaths(selectRunId(values.run))
+recordHelperStats(paths.runId)
 const { sql } = values
 if (sql === undefined || !/^\s*(select|with)\b/i.test(sql)) {
   fail('Pass one read-only statement: --sql "SELECT ..."')
