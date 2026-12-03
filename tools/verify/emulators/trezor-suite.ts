@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { CORE_CALL, CORE_CALL_CANCEL, ERRORS, POPUP, getSerializedPath, validatePath } from '@trezor/connect-common'
 import { getScriptType } from '@trezor/connect-common/lib/utils/pathUtils.js'
+import bs58check from 'bs58check'
 import { z } from 'zod'
 import type { BridgeMode } from './ledger-bridge'
 import { type TrezorAgentApi, TrezorAgentError, type TrezorFeatures } from './trezor-driver'
@@ -56,76 +56,16 @@ export interface TrezorSuite {
   callLog: () => readonly SuiteCallLogEntry[]
 }
 
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-const BASE58_MAP = new Map<string, number>(Array.from(BASE58_ALPHABET, (ch, idx) => [ch, idx]))
 const XPUB_VERSION_PLAIN = Buffer.from([0x04, 0x88, 0xb2, 0x1e])
 const XPUB_VERSION_YPUB = Buffer.from([0x04, 0x9d, 0x7c, 0xb2])
 const XPUB_VERSION_ZPUB = Buffer.from([0x04, 0xb2, 0x47, 0x46])
 
-function decodeBase58Check(encoded: string): Buffer | null {
-  if (encoded.length === 0) {
-    return null
-  }
-  let value = 0n
-  for (const ch of encoded) {
-    const digit = BASE58_MAP.get(ch)
-    if (digit === undefined) {
-      return null
-    }
-    value = value * 58n + BigInt(digit)
-  }
-  const bytes: number[] = []
-  while (value > 0n) {
-    bytes.push(Number(value & 0xffn))
-    value >>= 8n
-  }
-  bytes.reverse()
-  let leadingZeros = 0
-  for (const ch of encoded) {
-    if (ch === '1') {
-      leadingZeros += 1
-    } else {
-      break
-    }
-  }
-  const raw = Buffer.concat([Buffer.alloc(leadingZeros), Buffer.from(bytes)])
-  if (raw.length !== 82) {
-    return null
-  }
-  const payload = raw.subarray(0, 78)
-  const checksum = raw.subarray(78)
-  const expected = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest().subarray(0, 4)
-  return checksum.equals(expected) ? payload : null
-}
-
-function encodeBase58Check(payload: Buffer): string {
-  const checksum = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest().subarray(0, 4)
-  const raw = Buffer.concat([payload, checksum])
-  let value = 0n
-  for (const byte of raw) {
-    value = (value << 8n) | BigInt(byte)
-  }
-  const chars: string[] = []
-  while (value > 0n) {
-    chars.push(BASE58_ALPHABET[Number(value % 58n)] ?? '')
-    value /= 58n
-  }
-  for (const byte of raw) {
-    if (byte === 0) {
-      chars.push('1')
-    } else {
-      break
-    }
-  }
-  return chars.reverse().join('')
-}
-
 function reencodeXpub(encoded: string, version: Buffer): string {
-  const payload = decodeBase58Check(encoded)
-  if (payload === null) {
-    return encoded
+  const payload = bs58check.decode(encoded)
+  if (payload.length !== 78) {
+    throw new Error(`Invalid extended public key payload length: ${payload.length}`)
   }
-  return encodeBase58Check(Buffer.concat([version, payload.subarray(4)]))
+  return bs58check.encode(Buffer.concat([version, payload.subarray(4)]))
 }
 
 interface FormattedConnectXpubs {
@@ -168,6 +108,10 @@ const WireMessageSchema = z.object({
 const CallPayloadSchema = z
   .object({
     method: z.string(),
+    callId: z
+      .union([z.string(), z.number()])
+      .transform((v) => String(v))
+      .optional(),
   })
   .passthrough()
 
@@ -267,6 +211,7 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
 
   let activeCall: {
     id: string
+    callId?: string
     method: string
     socketId: string
     cancelled: boolean
@@ -288,9 +233,9 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
     return cachedDeviceMeta
   }
 
-  const cancelActiveCall = async (): Promise<void> => {
+  const cancelActiveCall = async (): Promise<Error | null> => {
     if (activeCall === null || activeCall.cancelled) {
-      return
+      return null
     }
     activeCall.cancelled = true
     const reachedDevice = activeCall.reachedDevice
@@ -300,12 +245,15 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       resolve({ cancel: true })
     }
     if (!reachedDevice) {
-      return
+      return null
     }
     try {
       await api.cancel()
+      return null
     } catch (error) {
-      log(`suite cancel device error: ${error instanceof Error ? error.message : String(error)}`)
+      const err = error instanceof Error ? error : new Error(String(error))
+      log(`suite cancel device error: ${err.message}`)
+      return err
     }
   }
 
@@ -332,7 +280,7 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       const features = await api.features()
       const device = deviceMetaFromFeatures(features)
       cachedDeviceMeta = device
-      return { payload: features, device }
+      return { payload: { ...features, capabilities: features.capabilities ?? [] }, device }
     }
 
     if (method === 'selectAccount') {
@@ -370,7 +318,7 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
             {
               symbol: 'btc',
               path: serializedPath,
-              xpub: formatted.xpub,
+              xpub: formatted.xpubSegwit ?? formatted.xpub,
               accountType,
             },
           ],
@@ -532,8 +480,18 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       if (msg.type === CORE_CALL_CANCEL) {
         const cancelParsed = msg.payload === undefined ? null : parseUnknown(CancelPayloadSchema, msg.payload)
         const targetCallId = cancelParsed?.isOk() === true ? cancelParsed.unwrap().callId : undefined
-        if (activeCall?.socketId === socketId && (targetCallId === undefined || activeCall.id === targetCallId)) {
-          await cancelActiveCall()
+        const matchesActive =
+          activeCall?.socketId === socketId &&
+          (targetCallId === undefined || activeCall.id === targetCallId || activeCall.callId === targetCallId)
+        if (matchesActive) {
+          const cancelErr = await cancelActiveCall()
+          if (cancelErr !== null) {
+            return {
+              id: msg.id,
+              success: false,
+              error: serializeConnectError(cancelErr),
+            }
+          }
         }
         return { id: msg.id, success: true }
       }
@@ -577,7 +535,14 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       }
       logEntries.push(entry)
       log(`suite call ${method} (id=${msg.id})`)
-      activeCall = { id: msg.id, method, socketId, cancelled: false, reachedDevice: false }
+      activeCall = {
+        id: msg.id,
+        callId: callPayload.callId,
+        method,
+        socketId,
+        cancelled: false,
+        reachedDevice: false,
+      }
       try {
         const result = await executeMethod(method, callPayload)
         if (activeCall.cancelled) {
@@ -592,7 +557,12 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
           device: result.device,
         }
       } catch (err) {
-        const error = serializeConnectError(err instanceof Error ? err : new Error(String(err)))
+        const effectiveErr = activeCall.cancelled
+          ? ERRORS.TypedError('Method_Cancel', 'Call cancelled')
+          : err instanceof Error
+            ? err
+            : new Error(String(err))
+        const error = serializeConnectError(effectiveErr)
         entry.finishedAt = new Date().toISOString()
         entry.success = false
         if (error.code !== undefined) {

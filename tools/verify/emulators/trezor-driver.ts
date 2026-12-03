@@ -42,6 +42,7 @@ export const TrezorFeaturesSchema = z.object({
   fw_vendor: z.string().nullable().optional(),
   unlocked: z.boolean().nullable().optional(),
   session_id: z.string().nullable().optional(),
+  capabilities: z.array(z.string()).optional(),
 })
 export type TrezorFeatures = z.infer<typeof TrezorFeaturesSchema>
 
@@ -74,6 +75,11 @@ export const TrezorLoadSchema = z.object({
   internal_model: z.string().nullable().optional(),
 })
 export type TrezorLoadResult = z.infer<typeof TrezorLoadSchema>
+
+const TrezorCancelSchema = z.object({
+  ok: z.boolean(),
+  screen: TrezorLayoutSchema.optional(),
+})
 
 const ErrorBodySchema = z.object({
   error: z.string(),
@@ -193,7 +199,20 @@ export function trezorAgentApi(baseUrl: string, token: string): TrezorAgentApi {
     screenshot: async () =>
       Buffer.from(await (await call('/screenshot', { method: 'GET' }, true, 15_000)).arrayBuffer()),
     cancel: async () => {
-      await (await call('/cancel', { method: 'POST', body: '{}' }, true, 15_000)).arrayBuffer()
+      const response = await call('/cancel', { method: 'POST', body: '{}' }, true, 15_000)
+      const parsed = parseUnknown(TrezorCancelSchema, await response.json())
+      if (parsed.isErr()) {
+        throw new Error(`Trezor agent POST /cancel returned unexpected JSON: ${parsed.unwrapErr().message}`)
+      }
+      const result = parsed.unwrap()
+      if (!result.ok) {
+        const component = result.screen?.main_component ?? 'unknown'
+        throw new TrezorAgentError(
+          500,
+          `Trezor prompt did not return to Homescreen after cancel (screen=${component})`,
+          'Device_CancelFailed',
+        )
+      }
     },
   }
 }

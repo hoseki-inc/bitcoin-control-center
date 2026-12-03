@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 import { readArgs } from './args'
 import {
+  DEFAULT_TREZOR_CONCURRENCY,
   RoundUsageError,
   detectHostLaneCaps,
   formatDuration,
@@ -60,7 +61,8 @@ const laneCapsInfo = resolveLaneConcurrency(detectHostLaneCaps(), {
   electron: parseOptionalPositiveInt(values['electron-concurrency'], '--electron-concurrency'),
 })
 const { web: webConcurrency, ledger: ledgerConcurrency, electron: electronConcurrency } = laneCapsInfo.resolved
-const trezorConcurrency = parseOptionalPositiveInt(values['trezor-concurrency'], '--trezor-concurrency') ?? 3
+const trezorConcurrency =
+  parseOptionalPositiveInt(values['trezor-concurrency'], '--trezor-concurrency') ?? DEFAULT_TREZOR_CONCURRENCY
 const onlyRecipes =
   values.only === undefined
     ? undefined

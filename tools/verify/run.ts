@@ -583,8 +583,18 @@ export function bridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'ledger-bridge.json')
 }
 
+export const UnresolvedTrezorBridgeSchema = z.object({
+  pid: z.number().int().positive(),
+  detail: z.string(),
+  recordedAt: z.string(),
+})
+
 export function trezorBridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-bridge.json')
+}
+
+export function unresolvedTrezorBridgeFile(paths: RunPaths): string {
+  return join(paths.runDir, 'trezor-bridge-unresolved.json')
 }
 
 /** Where a Trezor emulator's container token and API port are stored, readable only by this user. */
@@ -843,6 +853,7 @@ type JsonRecord =
   | Reservation
   | BridgeRecord
   | TrezorAgentRecord
+  | z.infer<typeof UnresolvedTrezorBridgeSchema>
   | z.infer<typeof FakesRecordSchema>
 
 /** Writes through a sibling temp file and a rename, so readers see the old file or the new one, never half of one. */
@@ -2498,6 +2509,7 @@ export async function discardContainer(
 
 export interface CleanupDeps {
   stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
+  stopOwnGroup?: typeof stopOwnGroup
   removeContainer?: (containerId: string, daemon: DockerDaemon | undefined) => ContainerRemoveResult
   docker?: DockerCommandRunner
   evidenceRoot?: string
@@ -2599,6 +2611,24 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
       if (recorded.name === 'ledger-bridge' || recorded.name === 'trezor-bridge') {
         confirmedGoneBridges.push(recorded)
       }
+    }
+  }
+  const unresolvedFile = unresolvedTrezorBridgeFile(paths)
+  const unresolvedBridge = readJsonFile(UnresolvedTrezorBridgeSchema, unresolvedFile)
+  if (unresolvedBridge.status === 'invalid') {
+    trezorBridgeUnresolved = true
+    errors.push(
+      `trezor-bridge recovery record is unreadable (${invalidMessage(unresolvedBridge)}); keeping ${paths.runDir}`,
+    )
+  } else if (unresolvedBridge.status === 'ok') {
+    const stoppedUnresolved = await (deps.stopOwnGroup ?? stopOwnGroup)(unresolvedBridge.value.pid)
+    if (stoppedUnresolved.isErr()) {
+      trezorBridgeUnresolved = true
+      errors.push(
+        `trezor-bridge (unresolved PID ${unresolvedBridge.value.pid}): ${stoppedUnresolved.unwrapErr()}; keeping ${paths.runDir}`,
+      )
+    } else {
+      rmSync(unresolvedFile, { force: true })
     }
   }
   const removal = removeRunContainers(paths, tracking, {

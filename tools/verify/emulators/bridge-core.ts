@@ -10,11 +10,39 @@ import { REPO_ROOT, boundPort } from '../run'
 export type ScriptInjectPosition = 'head-end' | 'head-start'
 
 function findRealHeadOpen(html: string): { start: number; end: number } | null {
-  const tokenRe = /<!--[\s\S]*?-->|<head(?:\s[^>]*)?>/gi
-  for (let match = tokenRe.exec(html); match !== null; match = tokenRe.exec(html)) {
-    if (!match[0].startsWith('<!--')) {
-      return { start: match.index, end: match.index + match[0].length }
+  let index = 0
+  while (index < html.length) {
+    const lt = html.indexOf('<', index)
+    if (lt === -1) {
+      return null
     }
+    if (html.startsWith('<!--', lt)) {
+      const commentEnd = html.indexOf('-->', lt + 4)
+      if (commentEnd === -1) {
+        return null
+      }
+      index = commentEnd + 3
+      continue
+    }
+    if (/^<head(?:[\s/>]|$)/i.test(html.slice(lt, lt + 6))) {
+      let cursor = lt + 5
+      let quote: '"' | "'" | null = null
+      while (cursor < html.length) {
+        const ch = html[cursor]
+        if (quote !== null) {
+          if (ch === quote) {
+            quote = null
+          }
+        } else if (ch === '"' || ch === "'") {
+          quote = ch
+        } else if (ch === '>') {
+          return { start: lt, end: cursor + 1 }
+        }
+        cursor += 1
+      }
+      return null
+    }
+    index = lt + 1
   }
   return null
 }

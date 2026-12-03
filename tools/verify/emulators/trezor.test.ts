@@ -698,6 +698,88 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       const containersAfter = readContainersFile(paths)
       assert.equal(containersAfter.status, 'ok')
       assert.equal(containersAfter.value.length, 1)
+
+      const blockedCleanup = await cleanupRunResources(paths, {
+        stopProcess: async () => ({ state: 'stopped' }),
+        stopOwnGroup: async () => Err('process group 99991 still running'),
+        removeContainer: () => {
+          throw new Error('cleanup must not remove container while unresolved bridge is still running')
+        },
+        log: () => undefined,
+      })
+      assert.equal(blockedCleanup.ok, false)
+      assert.equal(blockedCleanup.removedRunDir, false)
+      assert.equal(
+        blockedCleanup.errors.some((e) => e.includes('99991')),
+        true,
+      )
+
+      const clearedCleanup = await cleanupRunResources(paths, {
+        stopProcess: async () => ({ state: 'stopped' }),
+        stopOwnGroup: async () => Ok(undefined),
+        removeContainer: (cid) => ({ containerId: cid, removed: true, detail: 'removed container' }),
+        log: () => undefined,
+      })
+      assert.equal(clearedCleanup.ok, true)
+      assert.equal(clearedCleanup.removedContainers.length, 1)
+      assert.equal(clearedCleanup.removedRunDir, true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rollback keeps container and recovery state when stopBridge returns still-running', async () => {
+    const { root, paths } = makeFakeRun('trezor-rollback-still-running')
+    try {
+      const binFile = join(root, 'trezor-emu')
+      writeFileSync(binFile, 'elf-bytes')
+      const stageDir = join(paths.runDir, 'fake-stage')
+      mkdirSync(stageDir, { recursive: true })
+      const calls: string[][] = []
+      const res = await startTrezorEmulator(
+        paths,
+        {
+          model: 'safe5',
+          seed: 'secondary',
+          arch: 'arm64',
+          daemon: DAEMON,
+          imageRef: 'bcc-verify-trezor-runtime:deadbeef',
+          binaryPath: binFile,
+          expectedSha256: PIN_HASH,
+          bridge: { target: 'http://127.0.0.1:4000', mode: 'auto' },
+        },
+        {
+          docker: fakeDockerRunner(calls),
+          makeApi: () => fakeApiForSeed('secondary', PIN_HASH),
+          launchBridge: async () =>
+            Ok({
+              state: {
+                name: 'trezor-bridge',
+                pid: 88881,
+                startedAt: 'Tue Jan  1 00:00:00 2026',
+                port: 45123,
+                url: 'http://127.0.0.1:45123',
+                controlPort: 45124,
+                mode: 'auto',
+              },
+              record: { pid: 88881, drivePort: 45123, controlPort: 45124, token: 'tok' },
+              stageDir,
+            }),
+          commitLock: async () => {
+            throw new Error('simulated commit failure')
+          },
+          stopBridge: async () => ({ state: 'still-running', detail: 'process group refused SIGTERM' }),
+        },
+      )
+      assert.ok(res.isErr())
+      assert.match(res.unwrapErr(), /could not confirm Trezor bridge \(PID 88881\) stopped/)
+      assert.equal(
+        calls.some((args) => args[0] === 'rm'),
+        false,
+      )
+      const containersAfter = readContainersFile(paths)
+      assert.equal(containersAfter.status, 'ok')
+      assert.equal(containersAfter.value.length, 1)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

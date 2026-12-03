@@ -240,6 +240,12 @@ importers:
       '@trezor/connect-common':
         specifier: 10.0.1
         version: 10.0.1(tslib@2.9.1)
+      '@trezor/protobuf':
+        specifier: 10.0.1
+        version: 10.0.1(tslib@2.9.1)
+      '@trezor/schema-utils':
+        specifier: 10.0.1
+        version: 10.0.1(tslib@2.9.1)
       '@types/jsdom':
         specifier: 30.0.0
         version: 30.0.0

@@ -392,6 +392,10 @@ class EmulatorRuntime:
                 "fw_vendor": f.fw_vendor,
                 "unlocked": f.unlocked,
                 "session_id": f.session_id.hex() if f.session_id else None,
+                "capabilities": [
+                    cap.name if cap.name.startswith("Capability_") else f"Capability_{cap.name}"
+                    for cap in (f.capabilities or [])
+                ],
             }
 
     def load_seed(self, mnemonic: str, label: str = "Verify Trezor") -> dict[str, Any]:
@@ -532,21 +536,23 @@ class EmulatorRuntime:
             return False
         return after.get("button_request_code") == before.get("button_request_code")
 
+    def _layout_fingerprint(self, layout: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            layout.get("layout_type"),
+            layout.get("main_component"),
+            layout.get("title"),
+            layout.get("subtitle"),
+            layout.get("text_content"),
+            tuple(layout.get("all_components") or []),
+            layout.get("page_count"),
+        )
+
     def _wait_layout_change(self, before_fp: tuple[Any, ...], timeout_s: float = 3.0) -> dict[str, Any]:
         assert self.debug is not None
         deadline = time.monotonic() + timeout_s
         last = self._layout_dict(self.debug.read_layout())
         while time.monotonic() < deadline:
-            fp = (
-                last.get("layout_type"),
-                last.get("main_component"),
-                last.get("title"),
-                last.get("subtitle"),
-                last.get("text_content"),
-                tuple(last.get("all_components") or []),
-                last.get("page_count"),
-            )
-            if fp != before_fp and last.get("main_component") not in ("", "no main component"):
+            if self._layout_fingerprint(last) != before_fp and last.get("main_component") not in ("", "no main component"):
                 return last
             time.sleep(0.05)
             last = self._layout_dict(self.debug.read_layout())
@@ -557,28 +563,19 @@ class EmulatorRuntime:
         with self.debug_lock:
             before = self._layout_dict(self.debug.read_layout())
             if before.get("main_component") == "Homescreen":
-                return {"ok": True, "screen": before}
-            before_fp = (
-                before.get("layout_type"),
-                before.get("main_component"),
-                before.get("title"),
-                before.get("subtitle"),
-                before.get("text_content"),
-                tuple(before.get("all_components") or []),
-                before.get("page_count"),
-            )
+                wait_deadline = time.monotonic() + 0.5
+                while self.wire_lock.locked() and time.monotonic() < wait_deadline:
+                    time.sleep(0.05)
+                    before = self._layout_dict(self.debug.read_layout())
+                    if before.get("main_component") != "Homescreen":
+                        break
+                if before.get("main_component") == "Homescreen":
+                    return {"ok": True, "screen": before}
+            before_fp = self._layout_fingerprint(before)
             self.debug.press_no(wait=False)
             after = self._wait_layout_change(before_fp, timeout_s=3.0)
             if MODEL_HINT == "T2T1" and self._is_bolt_quit_dialog(before, after):
-                quit_fp = (
-                    after.get("layout_type"),
-                    after.get("main_component"),
-                    after.get("title"),
-                    after.get("subtitle"),
-                    after.get("text_content"),
-                    tuple(after.get("all_components") or []),
-                    after.get("page_count"),
-                )
+                quit_fp = self._layout_fingerprint(after)
                 self.debug.press_yes(wait=False)
                 after = self._wait_layout_change(quit_fp, timeout_s=3.0)
             cleared = after.get("main_component") == "Homescreen"

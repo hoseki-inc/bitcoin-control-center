@@ -193,7 +193,7 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
                     promptCallsInFlight > 0 &&
                     autoStoppedForSeq !== callSeq,
                 })
-                if (outcome.kind === 'stopped') {
+                if (outcome.kind === 'stopped' && manualInFlight.size === 0) {
                   autoStoppedForSeq = callSeq
                 }
                 const summary =

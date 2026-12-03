@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import '@hoseki/packages/result'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
@@ -7,6 +6,10 @@ import { CORE_CALL, CORE_CALL_CANCEL, POPUP } from '@trezor/connect-common'
 import { HDNodeResponse } from '@trezor/connect-common/lib/types/api/account/getPublicKey.js'
 import { SelectedAccount } from '@trezor/connect-common/lib/types/api/selectAccount.js'
 import { CoreInSuiteDesktop } from '@trezor/connect-web/lib/impl/core-in-suite-desktop.js'
+import { MessageSignature } from '@trezor/protobuf/lib/definitions/messages-bitcoin.js'
+import { Features as ProtoFeatures } from '@trezor/protobuf/lib/definitions/messages-management.js'
+import { Assert, Type } from '@trezor/schema-utils'
+import bs58check from 'bs58check'
 import { describe, it } from 'vitest'
 import { z } from 'zod'
 import { EMULATOR_PRIMARY, EMULATOR_SECONDARY } from '../emulator-seeds'
@@ -24,187 +27,24 @@ import {
 } from './trezor-driver'
 import { createTrezorSuite } from './trezor-suite'
 
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-const BASE58_MAP = new Map<string, number>(Array.from(BASE58_ALPHABET, (ch, idx) => [ch, idx]))
 const VER_YPUB = Buffer.from([0x04, 0x9d, 0x7c, 0xb2])
 const VER_ZPUB = Buffer.from([0x04, 0xb2, 0x47, 0x46])
 
+const SelectedAccountArraySchema = Type.Array(SelectedAccount)
+const HDNodeResponseArraySchema = Type.Array(HDNodeResponse)
+
+const BIP84_PRIMARY_ZPUB =
+  'zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs'
+const SECONDARY_XPUB_44 =
+  'xpub6BiVtCpG9fQPxnPmHXG8PhtzQdWC2Su4qWu6XW9tpWFYhxydCLJGrWBJZ5H6qTAHdPQ7pQhtpjiYZVZARo14qHiay2fvrX996oEP42u8wZy'
+const SECONDARY_XPUB_84 =
+  'xpub6DDUPHpUo4pcy43iJeZjbSVWGav1SMMmuWdMHiGtkK8rhKmfbomtkwW6GKs1GGAKehT6QRocrmda3WWxXawpjmwaUHfFRXuKrXSapdckEYF'
+
 function reencodeVersion(encoded: string, version: Buffer): string {
-  let value = 0n
-  for (const ch of encoded) {
-    const digit = BASE58_MAP.get(ch)
-    assert.ok(digit !== undefined)
-    value = value * 58n + BigInt(digit)
-  }
-  const bytes: number[] = []
-  while (value > 0n) {
-    bytes.push(Number(value & 0xffn))
-    value >>= 8n
-  }
-  bytes.reverse()
-  let zeros = 0
-  for (const ch of encoded) {
-    if (ch === '1') {
-      zeros += 1
-    } else {
-      break
-    }
-  }
-  const raw = Buffer.concat([Buffer.alloc(zeros), Buffer.from(bytes)])
-  const payload = Buffer.concat([version, raw.subarray(4, 78)])
-  const checksum = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest().subarray(0, 4)
-  const full = Buffer.concat([payload, checksum])
-  let out = 0n
-  for (const b of full) {
-    out = (out << 8n) | BigInt(b)
-  }
-  const chars: string[] = []
-  while (out > 0n) {
-    chars.push(BASE58_ALPHABET[Number(out % 58n)] ?? '')
-    out /= 58n
-  }
-  for (const b of full) {
-    if (b === 0) {
-      chars.push('1')
-    } else {
-      break
-    }
-  }
-  return chars.reverse().join('')
+  const payload = bs58check.decode(encoded)
+  assert.equal(payload.length, 78)
+  return bs58check.encode(Buffer.concat([version, payload.subarray(4)]))
 }
-
-const JsonSchemaNodeSchema: z.ZodType<JsonSchemaNode> = z.lazy(() =>
-  z.object({
-    type: z.string().optional(),
-    const: z.union([z.string(), z.number(), z.boolean()]).optional(),
-    required: z.array(z.string()).optional(),
-    properties: z.record(z.string(), JsonSchemaNodeSchema).optional(),
-    items: JsonSchemaNodeSchema.optional(),
-    allOf: z.array(JsonSchemaNodeSchema).optional(),
-    anyOf: z.array(JsonSchemaNodeSchema).optional(),
-  }),
-)
-
-interface JsonSchemaNode {
-  type?: string
-  const?: string | number | boolean
-  required?: string[]
-  properties?: Record<string, JsonSchemaNode>
-  items?: JsonSchemaNode
-  allOf?: JsonSchemaNode[]
-  anyOf?: JsonSchemaNode[]
-}
-
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
-
-const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
-  z.union([
-    z.string(),
-    z.number(),
-    z.boolean(),
-    z.null(),
-    z.array(JsonValueSchema),
-    z.record(z.string(), JsonValueSchema),
-  ]),
-)
-
-const JsonRecordSchema = z.record(z.string(), JsonValueSchema)
-
-function validateTypeBoxSchema(schemaRaw: JsonSchemaNode, value: JsonValue, path = '$'): string[] {
-  const parsedSchema = parseUnknown(JsonSchemaNodeSchema, schemaRaw)
-  if (parsedSchema.isErr()) {
-    return [`${path}: unreadable schema (${parsedSchema.unwrapErr().message})`]
-  }
-  const schema = parsedSchema.unwrap()
-  const errors: string[] = []
-  if (schema.allOf !== undefined) {
-    for (const branch of schema.allOf) {
-      errors.push(...validateTypeBoxSchema(branch, value, path))
-    }
-    return errors
-  }
-  if (schema.anyOf !== undefined) {
-    const anyOk = schema.anyOf.some((branch) => validateTypeBoxSchema(branch, value, path).length === 0)
-    if (!anyOk) {
-      errors.push(`${path}: did not match anyOf`)
-    }
-    return errors
-  }
-  if (schema.const !== undefined && value !== schema.const) {
-    return [`${path}: expected const ${String(schema.const)}, got ${JSON.stringify(value)}`]
-  }
-  if (schema.type === 'string' && parseUnknown(z.string(), value).isErr()) {
-    return [`${path}: expected string`]
-  }
-  if (schema.type === 'number' && parseUnknown(z.number(), value).isErr()) {
-    return [`${path}: expected number`]
-  }
-  if (schema.type === 'boolean' && parseUnknown(z.boolean(), value).isErr()) {
-    return [`${path}: expected boolean`]
-  }
-  if (schema.type === 'array') {
-    if (!Array.isArray(value)) {
-      return [`${path}: expected array`]
-    }
-    if (schema.items !== undefined) {
-      for (let i = 0; i < value.length; i += 1) {
-        const elem = value[i]
-        if (elem !== undefined) {
-          errors.push(...validateTypeBoxSchema(schema.items, elem, `${path}[${i}]`))
-        }
-      }
-    }
-    return errors
-  }
-  if (schema.type === 'object') {
-    const obj = parseUnknown(JsonRecordSchema, value)
-    if (obj.isErr()) {
-      return [`${path}: expected object`]
-    }
-    const rec = obj.unwrap()
-    for (const reqKey of schema.required ?? []) {
-      if (!(reqKey in rec)) {
-        errors.push(`${path}.${reqKey}: missing required property`)
-      }
-    }
-    for (const [propKey, propSchema] of Object.entries(schema.properties ?? {})) {
-      const propVal = rec[propKey]
-      if (propVal !== undefined) {
-        errors.push(...validateTypeBoxSchema(propSchema, propVal, `${path}.${propKey}`))
-      }
-    }
-  }
-  return errors
-}
-
-const FeaturesSchema = z.object({
-  vendor: z.string(),
-  major_version: z.number().int(),
-  minor_version: z.number().int(),
-  patch_version: z.number().int(),
-  device_id: z.string(),
-  label: z.string(),
-  initialized: z.boolean(),
-  model: z.string(),
-  internal_model: z.string(),
-})
-
-const MessageSignatureSchema = z.object({
-  address: z.string(),
-  signature: z.string(),
-})
-
-const HDNodeOutSchema = z.object({
-  serializedPath: z.string(),
-  xpub: z.string(),
-  xpubSegwit: z.string().optional(),
-  displayablePublicKey: z.string(),
-  descriptor: z.string().optional(),
-})
-
-const SelectedAccountListSchema = z.array(
-  z.object({ symbol: z.string(), path: z.string(), xpub: z.string(), accountType: z.string() }),
-)
 
 const IDLE_LAYOUT: TrezorLayout = {
   layout_type: 'Delizia',
@@ -231,6 +71,7 @@ const SAFE5_FEATURES: TrezorFeatures = {
   fw_vendor: 'SatoshiLabs',
   unlocked: true,
   session_id: 'deadbeef',
+  capabilities: ['Capability_Bitcoin', 'Capability_Crypto'],
 }
 
 interface FakeTrezorApiFixture {
@@ -323,18 +164,19 @@ function makeFakeTrezorApi(
   return { api, publicKeyCalls, signMessageCalls, cancelCalls: () => cancels }
 }
 
+const NonNullObjectSchema = z.custom<object>((v) => v !== null && Object(v) === v)
+
 function setCoreWsUrl(core: CoreInSuiteDesktop, url: string): void {
-  const wsDesc = Object.getOwnPropertyDescriptor(core, 'ws')
-  const wsVal = parseUnknown(z.object({}).passthrough(), wsDesc?.value)
-  if (wsVal.isErr()) {
+  const ws = parseUnknown(NonNullObjectSchema, Object.getOwnPropertyDescriptor(core, 'ws')?.value)
+  if (ws.isErr()) {
     throw new Error('CoreInSuiteDesktop missing ws client')
   }
-  const optsDesc = Object.getOwnPropertyDescriptor(wsVal.unwrap(), 'options')
-  const optsVal = parseUnknown(z.object({ url: z.string() }).passthrough(), optsDesc?.value)
-  if (optsVal.isErr()) {
+  const optsRaw: unknown = Object.getOwnPropertyDescriptor(ws.unwrap(), 'options')?.value
+  const opts = parseUnknown(NonNullObjectSchema, optsRaw)
+  if (opts.isErr() || parseUnknown(z.object({ url: z.string() }), optsRaw).isErr()) {
     throw new Error('CoreInSuiteDesktop ws client missing options.url')
   }
-  Object.defineProperty(optsDesc?.value, 'url', { value: url, writable: true, enumerable: true, configurable: true })
+  Object.defineProperty(opts.unwrap(), 'url', { value: url, writable: true, enumerable: true, configurable: true })
 }
 
 describe('trezor-suite stand-in', () => {
@@ -405,7 +247,7 @@ describe('trezor-suite stand-in', () => {
     const first = await firstP
     assert.ok(first !== null)
     assert.equal(first.success, false)
-    assert.equal(first.error?.code, 'Failure_ActionCancelled')
+    assert.equal(first.error?.code, 'Method_Cancel')
   })
 
   it('ignores cross-socket and wrong-callId CORE_CALL_CANCEL and skips api.cancel on picker-only cancel', async () => {
@@ -498,15 +340,11 @@ describe('trezor-suite stand-in', () => {
     const picked = await pickP
     assert.ok(picked !== null)
     assert.equal(picked.success, true)
-    const parsedAccounts = parseUnknown(SelectedAccountListSchema, picked.payload)
-    if (parsedAccounts.isErr()) {
-      throw parsedAccounts.unwrapErr()
-    }
-    const [account] = parsedAccounts.unwrap()
+    Assert(SelectedAccountArraySchema, picked.payload)
+    const [account] = picked.payload
     assert.ok(account !== undefined)
-    assert.deepEqual(validateTypeBoxSchema(SelectedAccount, account), [])
     assert.equal(account.path, "m/49'/0'/0'")
-    assert.equal(account.xpub, EMULATOR_SECONDARY.accounts.nestedSegwit.xpub.toString())
+    assert.equal(account.xpub, reencodeVersion(EMULATOR_SECONDARY.accounts.nestedSegwit.xpub.toString(), VER_YPUB))
     const [firstPkCall] = publicKeyCalls
     assert.ok(firstPkCall !== undefined)
     assert.equal(firstPkCall.show_display, true)
@@ -523,64 +361,113 @@ describe('trezor-suite stand-in', () => {
     assert.equal(cancelled.error?.code, 'Method_Cancel')
   })
 
-  // PLAN §2.6 fixture calibration: Trezor published vectors (`all all ... all` secondary and `abandon ... about` primary)
-  // and pinned Suite Desktop `selectAccount` payload contract (`packages/connect-common@10.0.1` SelectedAccount +
-  // `packages/connect-core/e2e/__fixtures__/getPublicKeyBip48.ts` at trezor-suite commit 2ee7bd06).
-  it('calibrates getPublicKey HDNodeResponse against connect-common TypeBox schema and §2.6 vectors', async () => {
-    for (const seed of ['secondary', 'primary'] as const) {
-      const seedSpec = seed === 'primary' ? EMULATOR_PRIMARY : EMULATOR_SECONDARY
-      const { api } = makeFakeTrezorApi(seed)
-      const suite = createTrezorSuite({ api, mode: () => 'auto' })
+  it('throws on malformed xpub instead of passing invalid base58check through', async () => {
+    const { api } = makeFakeTrezorApi('secondary', {
+      publicKey: async () => ({
+        xpub: 'not-a-valid-xpub',
+        root_fingerprint: '00000000',
+        descriptor: null,
+        node: {
+          depth: 3,
+          fingerprint: 0x12345678,
+          child_num: 0x80000000,
+          chain_code: '11'.repeat(32),
+          public_key: `02${'22'.repeat(32)}`,
+        },
+      }),
+    })
+    const suite = createTrezorSuite({ api, mode: () => 'auto' })
+    const reply = await suite.handleMessage(
+      JSON.stringify({ id: 'bad-xpub', type: CORE_CALL, payload: { method: 'getPublicKey', path: "m/84'/0'/0'" } }),
+      's1',
+    )
+    assert.ok(reply !== null)
+    assert.equal(reply.success, false)
+  })
 
-      const bundleReply = await suite.handleMessage(
-        JSON.stringify({
-          id: `vec-${seed}`,
-          type: CORE_CALL,
-          payload: {
-            method: 'getPublicKey',
-            bundle: [
-              { path: "m/44'/0'/0'", coin: 'btc' },
-              { path: "m/49'/0'/0'", coin: 'btc' },
-              { path: "m/84'/0'/0'", coin: 'btc' },
-              { path: "m/48'/0'/0'/2'", coin: 'btc' },
-            ],
-          },
-        }),
-        's1',
-      )
-      assert.ok(bundleReply !== null)
-      assert.equal(bundleReply.success, true)
-      const rawItemsRes = parseUnknown(z.array(JsonValueSchema), bundleReply.payload)
-      if (rawItemsRes.isErr()) {
-        throw rawItemsRes.unwrapErr()
-      }
-      for (const rawItem of rawItemsRes.unwrap()) {
-        assert.deepEqual(validateTypeBoxSchema(HDNodeResponse, rawItem), [])
-      }
-      const parsed = parseUnknown(z.array(HDNodeOutSchema), bundleReply.payload)
-      if (parsed.isErr()) {
-        throw parsed.unwrapErr()
-      }
-      const items = parsed.unwrap()
-      assert.equal(items.length, 4)
-      for (const item of items) {
-        assert.equal(item.xpub.startsWith('xpub'), true)
-        assert.equal('descriptor' in item, false)
-      }
-      const [legacy, nested, nativeSegwit, bip48] = items
-      assert.ok(legacy !== undefined && nested !== undefined && nativeSegwit !== undefined && bip48 !== undefined)
-      assert.equal(legacy.xpub, seedSpec.accounts.legacy.xpub.toString())
-      assert.equal(legacy.xpubSegwit, undefined)
-      assert.equal(nested.xpub, seedSpec.accounts.nestedSegwit.xpub.toString())
-      assert.equal(nested.xpubSegwit?.startsWith('ypub'), true)
-      assert.equal(nested.displayablePublicKey, nested.xpubSegwit)
-      assert.equal(nativeSegwit.xpub, seedSpec.accounts.nativeSegwit.xpub.toString())
-      assert.equal(nativeSegwit.xpubSegwit?.startsWith('zpub'), true)
-      assert.equal(nativeSegwit.displayablePublicKey, nativeSegwit.xpubSegwit)
-      assert.equal(bip48.xpub, seedSpec.multisigXpub.toString())
-      assert.equal(bip48.xpubSegwit?.startsWith('zpub'), true)
-      assert.equal(bip48.displayablePublicKey, bip48.xpubSegwit)
-    }
+  it('propagates cancel failure when device cancel returns ok=false', async () => {
+    let releaseCall: () => void = () => {}
+    let markStarted: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    const { api } = makeFakeTrezorApi('secondary', {
+      signMessage: async () => {
+        markStarted()
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        throw new TrezorAgentError(500, 'Action cancelled by user', 'Failure_ActionCancelled')
+      },
+      cancel: async () => {
+        throw new TrezorAgentError(500, 'prompt stayed open', 'Device_CancelFailed')
+      },
+    })
+    const suite = createTrezorSuite({ api, mode: () => 'auto' })
+    const callP = suite.handleMessage(
+      JSON.stringify({
+        id: 'cancel-fail-1',
+        type: CORE_CALL,
+        payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'stuck' },
+      }),
+      'sock-1',
+    )
+    await started
+    const cancelReply = await suite.handleMessage(
+      JSON.stringify({ id: 'cancel-fail-req', type: CORE_CALL_CANCEL, payload: { callId: 'cancel-fail-1' } }),
+      'sock-1',
+    )
+    assert.ok(cancelReply !== null)
+    assert.equal(cancelReply.success, false)
+    assert.equal(cancelReply.error?.code, 'Device_CancelFailed')
+    releaseCall()
+    const callReply = await callP
+    assert.ok(callReply !== null)
+    assert.equal(callReply.error?.code, 'Method_Cancel')
+  })
+
+  it('validates getPublicKey HDNodeResponse against vendor TypeBox schemas and independent vectors', async () => {
+    const secondarySuite = createTrezorSuite({ api: makeFakeTrezorApi('secondary').api, mode: () => 'auto' })
+    const secondaryBundle = await secondarySuite.handleMessage(
+      JSON.stringify({
+        id: 'vec-secondary',
+        type: CORE_CALL,
+        payload: {
+          method: 'getPublicKey',
+          bundle: [
+            { path: "m/44'/0'/0'", coin: 'btc' },
+            { path: "m/49'/0'/0'", coin: 'btc' },
+            { path: "m/84'/0'/0'", coin: 'btc' },
+            { path: "m/48'/0'/0'/2'", coin: 'btc' },
+          ],
+        },
+      }),
+      's1',
+    )
+    assert.ok(secondaryBundle !== null)
+    assert.equal(secondaryBundle.success, true)
+    Assert(HDNodeResponseArraySchema, secondaryBundle.payload)
+    const [legacy, nested, nativeSegwit, bip48] = secondaryBundle.payload
+    assert.ok(legacy !== undefined && nested !== undefined && nativeSegwit !== undefined && bip48 !== undefined)
+    assert.equal(legacy.xpub, SECONDARY_XPUB_44)
+    assert.equal(legacy.xpubSegwit, undefined)
+    assert.equal('descriptor' in legacy, false)
+    assert.equal(nested.xpubSegwit?.startsWith('ypub'), true)
+    assert.equal(nested.displayablePublicKey, nested.xpubSegwit)
+    assert.equal(nativeSegwit.xpub, SECONDARY_XPUB_84)
+    assert.equal(nativeSegwit.xpubSegwit, reencodeVersion(SECONDARY_XPUB_84, VER_ZPUB))
+    assert.equal(nativeSegwit.displayablePublicKey, nativeSegwit.xpubSegwit)
+    assert.equal(bip48.xpubSegwit?.startsWith('zpub'), true)
+
+    const primarySuite = createTrezorSuite({ api: makeFakeTrezorApi('primary').api, mode: () => 'auto' })
+    const primarySelect = await primarySuite.handleMessage(
+      JSON.stringify({ id: 'vec-primary-select', type: CORE_CALL, payload: { method: 'selectAccount', coin: 'btc' } }),
+      's1',
+    )
+    assert.ok(primarySelect !== null)
+    assert.equal(primarySelect.success, true)
+    Assert(SelectedAccountArraySchema, primarySelect.payload)
+    assert.equal(primarySelect.payload[0]?.xpub, BIP84_PRIMARY_ZPUB)
   })
 
   it("derives SPENDWITNESS for BIP-48 m/48'/0'/0'/2'/0/0 signMessage", async () => {
@@ -597,8 +484,7 @@ describe('trezor-suite stand-in', () => {
     )
     assert.ok(signReply !== null)
     assert.equal(signReply.success, true)
-    const parsedSign = parseUnknown(MessageSignatureSchema, signReply.payload)
-    assert.equal(parsedSign.isOk(), true)
+    Assert(MessageSignature, signReply.payload)
     const [firstSign] = signMessageCalls
     assert.ok(firstSign !== undefined)
     assert.equal(firstSign.script_type, 'SPENDWITNESS')
@@ -682,12 +568,10 @@ describe('trezor-suite stand-in', () => {
 
       const featuresRes = await core.call({ method: 'getFeatures' })
       assert.equal(featuresRes.success, true)
-      const parsedFeatures = parseUnknown(FeaturesSchema, featuresRes.payload)
-      if (parsedFeatures.isErr()) {
-        throw parsedFeatures.unwrapErr()
-      }
-      assert.equal(parsedFeatures.unwrap().internal_model, 'T3T1')
-      assert.equal(parsedFeatures.unwrap().label, 'Verify Trezor')
+      Assert(ProtoFeatures, featuresRes.payload)
+      assert.equal(featuresRes.payload.internal_model, 'T3T1')
+      assert.equal(featuresRes.payload.label, 'Verify Trezor')
+      assert.deepEqual(featuresRes.payload.capabilities, ['Capability_Bitcoin', 'Capability_Crypto'])
 
       const accountRes = await core.call({
         method: 'selectAccount',
@@ -697,33 +581,19 @@ describe('trezor-suite stand-in', () => {
         accountType: ['normal', 'segwit', 'legacy'],
       })
       assert.equal(accountRes.success, true)
-      const parsedAccounts = parseUnknown(SelectedAccountListSchema, accountRes.payload)
-      if (parsedAccounts.isErr()) {
-        throw parsedAccounts.unwrapErr()
-      }
-      const [firstAccount] = parsedAccounts.unwrap()
+      Assert(SelectedAccountArraySchema, accountRes.payload)
+      const [firstAccount] = accountRes.payload
       assert.ok(firstAccount !== undefined)
-      assert.deepEqual(validateTypeBoxSchema(SelectedAccount, firstAccount), [])
       assert.equal(firstAccount.path, "m/84'/0'/0'")
-      assert.equal(firstAccount.xpub, EMULATOR_SECONDARY.accounts.nativeSegwit.xpub.toString())
+      assert.equal(firstAccount.xpub, reencodeVersion(SECONDARY_XPUB_84, VER_ZPUB))
 
       const pkRes = await core.call({
         method: 'getPublicKey',
         bundle: [{ path: "m/48'/0'/0'/2'", coin: 'btc' }],
       })
       assert.equal(pkRes.success, true)
-      const rawPk = parseUnknown(z.array(JsonValueSchema), pkRes.payload)
-      if (rawPk.isErr()) {
-        throw rawPk.unwrapErr()
-      }
-      const [firstRawPk] = rawPk.unwrap()
-      assert.ok(firstRawPk !== undefined)
-      assert.deepEqual(validateTypeBoxSchema(HDNodeResponse, firstRawPk), [])
-      const parsedPk = parseUnknown(z.array(HDNodeOutSchema), pkRes.payload)
-      if (parsedPk.isErr()) {
-        throw parsedPk.unwrapErr()
-      }
-      const [firstPk] = parsedPk.unwrap()
+      Assert(HDNodeResponseArraySchema, pkRes.payload)
+      const [firstPk] = pkRes.payload
       assert.ok(firstPk !== undefined)
       assert.equal(firstPk.xpub, EMULATOR_SECONDARY.multisigXpub.toString())
       assert.equal(firstPk.xpubSegwit?.startsWith('zpub'), true)
@@ -734,12 +604,125 @@ describe('trezor-suite stand-in', () => {
         message: 'contract test',
       })
       assert.equal(signRes.success, true)
-      const parsedSigned = parseUnknown(MessageSignatureSchema, signRes.payload)
-      if (parsedSigned.isErr()) {
-        throw parsedSigned.unwrapErr()
-      }
-      assert.equal(parsedSigned.unwrap().address, 'bc1qtestaddress')
+      Assert(MessageSignature, signRes.payload)
+      assert.equal(signRes.payload.address, 'bc1qtestaddress')
       assert.equal(bridge.suite.callLog().length, 4)
+    } finally {
+      await core.dispose()
+      relayWss.close()
+      await closeServers([originRelay, sentinel])
+      await bridge.close()
+    }
+  })
+
+  it('cancels an in-flight CoreInSuiteDesktop call by application callId distinct from transport id', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    let releaseCall: () => void = () => {}
+    let markStarted: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    const { api, cancelCalls } = makeFakeTrezorApi('secondary', {
+      signMessage: async () => {
+        markStarted()
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        throw new TrezorAgentError(500, 'Action cancelled by user', 'Failure_ActionCancelled')
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'cancel-secret',
+      shim: '',
+      api,
+      log: () => {},
+    })
+    const { WebSocket: NodeWs, WebSocketServer } = await import('ws')
+    const originRelay = createServer()
+    const relayWss = new WebSocketServer({ server: originRelay, path: TREZOR_WS_ROUTE })
+    relayWss.on('connection', (clientWs) => {
+      const upstream = new NodeWs(`ws://127.0.0.1:${bridge.drivePort}${TREZOR_WS_ROUTE}`, {
+        headers: { origin: `http://127.0.0.1:${bridge.drivePort}` },
+      })
+      const pending: string[] = []
+      upstream.on('open', () => {
+        for (const msg of pending) {
+          upstream.send(msg)
+        }
+        pending.length = 0
+      })
+      clientWs.on('message', (data) => {
+        const text = Buffer.isBuffer(data)
+          ? data.toString('utf8')
+          : Array.isArray(data)
+            ? Buffer.concat(data).toString('utf8')
+            : Buffer.from(data).toString('utf8')
+        if (upstream.readyState === NodeWs.OPEN) {
+          upstream.send(text)
+        } else {
+          pending.push(text)
+        }
+      })
+      upstream.on('message', (data) => {
+        if (clientWs.readyState === clientWs.OPEN) {
+          const text = Buffer.isBuffer(data)
+            ? data.toString('utf8')
+            : Array.isArray(data)
+              ? Buffer.concat(data).toString('utf8')
+              : Buffer.from(data).toString('utf8')
+          clientWs.send(text)
+        }
+      })
+      clientWs.on('close', () => {
+        upstream.close()
+      })
+      upstream.on('close', () => {
+        clientWs.close()
+      })
+    })
+    const relayPort = await listenLoopback(originRelay)
+    const core = new CoreInSuiteDesktop()
+    setCoreWsUrl(core, `ws://127.0.0.1:${relayPort}${TREZOR_WS_ROUTE}`)
+    try {
+      await core.init({
+        manifest: {
+          email: 'support@bitcoincontrolcenter.com',
+          appName: 'Bitcoin Control Center',
+          appUrl: 'https://www.bitcoincontrolcenter.com',
+        },
+        version: '10.0.1',
+        requestedPermissions: [],
+      })
+      const callP = core.call({
+        method: 'signMessage',
+        path: "m/84'/0'/0'/0/0",
+        message: 'cancel-by-app-call-id',
+        callId: 'app-call-42',
+      })
+      await started
+      core.cancel({ callId: 'wrong-app-id' })
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 40)
+      })
+      assert.equal(cancelCalls(), 0)
+      core.cancel({ callId: 'app-call-42' })
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 40)
+      })
+      assert.equal(cancelCalls(), 1)
+      releaseCall()
+      const res = await callP
+      assert.equal(res.success, false)
+      assert.equal(res.error.code, 'Method_Cancel')
     } finally {
       await core.dispose()
       relayWss.close()

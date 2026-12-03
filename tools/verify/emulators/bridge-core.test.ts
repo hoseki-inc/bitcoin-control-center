@@ -103,6 +103,15 @@ describe('bridge-core injectScriptTag', () => {
       '<!-- <head><script src="/__bcc_verify/b.js"></script> --><html><head><script src="/__bcc_verify/b.js"></script><title>App</title></head><body>Hi</body></html>',
     )
   })
+
+  it('handles > inside quoted <head> attributes when injecting at head-start', () => {
+    const html = '<html><head data-x="a>b" data-y=\'c>d\'><title>App</title></head><body>Hi</body></html>'
+    const injected = injectScriptTag(html, '/__bcc_verify/b.js', 'head-start')
+    assert.equal(
+      injected,
+      '<html><head data-x="a>b" data-y=\'c>d\'><script src="/__bcc_verify/b.js"></script><title>App</title></head><body>Hi</body></html>',
+    )
+  })
 })
 
 describe('bridge-core proxyToTarget', () => {

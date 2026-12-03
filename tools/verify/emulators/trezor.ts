@@ -40,6 +40,7 @@ import {
   stopProcess,
   trezorAgentRecordFile,
   trezorBridgeRecordFile,
+  unresolvedTrezorBridgeFile,
   wait,
   withRunLock,
   writeJson,
@@ -386,10 +387,20 @@ export async function launchTrezorBridge(
   }
   let knownBridge: RecordedProcess | null = null
   let journaled = false
+  const recordUnresolvedBridge = (unresolvedPid: number, reason: string): void => {
+    writeJson(
+      unresolvedTrezorBridgeFile(paths),
+      { pid: unresolvedPid, detail: reason, recordedAt: new Date().toISOString() },
+      0o600,
+    )
+  }
   const giveUp = async (detail: string): Promise<Result<StagedTrezorBridge, LaunchTrezorBridgeError>> => {
     if (knownBridge !== null) {
       const outcome = await stopProcess(knownBridge)
       if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+        if (!journaled) {
+          recordUnresolvedBridge(pid, outcome.detail)
+        }
         return Err({
           message: `${detail}; bridge (PID ${pid}) could not be confirmed stopped (${outcome.detail}), so recovery state is kept`,
           unresolvedBridge: { pid, detail: outcome.detail },
@@ -398,6 +409,7 @@ export async function launchTrezorBridge(
     } else {
       const stopped = await stopOwnGroup(pid)
       if (stopped.isErr()) {
+        recordUnresolvedBridge(pid, stopped.unwrapErr())
         return Err({
           message: `${detail}; its process group ${pid} could not be confirmed stopped (${stopped.unwrapErr()}), so recovery state is kept`,
           unresolvedBridge: { pid, detail: stopped.unwrapErr() },
@@ -405,7 +417,9 @@ export async function launchTrezorBridge(
       }
     }
     rmSync(stageDir, { recursive: true, force: true })
-    unlinkCanonicalBridgeIfOwned(paths, pid)
+    await withRunLock(paths, () => {
+      unlinkCanonicalBridgeIfOwned(paths, pid)
+    }).catch(() => undefined)
     if (journaled && knownBridge !== null) {
       await forgetEmulatorBridges(paths, [knownBridge]).catch(() => undefined)
     }
@@ -523,6 +537,11 @@ async function startReserved(
     unresolvedBridge?: { pid: number; detail: string },
   ): Promise<Result<EmulatorState, string>> => {
     if (unresolvedBridge !== undefined) {
+      writeJson(
+        unresolvedTrezorBridgeFile(paths),
+        { pid: unresolvedBridge.pid, detail: unresolvedBridge.detail, recordedAt: new Date().toISOString() },
+        0o600,
+      )
       return Err(
         `${reason}; could not confirm Trezor bridge (PID ${unresolvedBridge.pid}) stopped (${unresolvedBridge.detail}), so container ${containerId} and recovery records are kept; run ${HELPER} cleanup`,
       )
