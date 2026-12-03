@@ -128,7 +128,8 @@ async function runNoPriceVariant(
     await a.I('xpub or Descriptor').fill(keyMatch[0])
     await a.t(/Nested SegWit \(P2SH\)/)
     await a.c('Track Wallet')
-    await a.ck('Track public fixture', '0.10000000 BTC')
+    await a.page.waitForURL(/\/accounts\/(?!verify\/)[^/]+$/, { timeout: 30_000 })
+    await a.ck('Track public fixture', 'Back to Accounts', '0.10000000 BTC')
     await a.l(variant.startsWith('home') ? 'Home' : 'Accounts')
     await a.ck(
       'Read balances without USD',

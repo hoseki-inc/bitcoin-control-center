@@ -38,7 +38,7 @@ Steps (repeat on a fresh run for `safe3` with `--trezor-model safe3`):
   - Run `helpers/verify emulator pick --device trezor --account normal --index 0 --run <run-id>`.
   - Run `helpers/verify emulator status --device trezor --run <run-id>` and confirm the device shows a prompt (`screen=review` or `screen=confirm`).
   - Save a device screenshot with `helpers/verify emulator screenshot --device trezor --recipe trezor-manual-prompt --step manual-pick-prompt --run <run-id>`.
-  - Run `helpers/verify emulator press --device trezor --run <run-id>` and confirm it approves the prompt back to `screen=idle` and the WebSocket receives `{ "id": "2", "success": true }` with the expected plain `xpub` at `m/84'/0'/0'` (`EMULATOR_SECONDARY.accounts.nativeSegwit.xpub`).
+  - Run `helpers/verify emulator press --device trezor --run <run-id>` and confirm it approves the prompt back to `screen=idle` and the WebSocket receives `{ "id": "2", "success": true }` with the script-specific extended public key serialization that `selectAccount` returns for native SegWit (`zpub...` at `m/84'/0'/0'`, matching `EMULATOR_SECONDARY.accounts.nativeSegwit.xpub` re-encoded as `zpub`).
 - **Trigger `signMessage` + `reject`**: send:
   ```json
   {

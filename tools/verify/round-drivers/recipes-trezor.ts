@@ -947,6 +947,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
         })
       })
     const decoy = await startDecoy21335()
+    let openFallbackPopupsBeforeTeardown = 0
     try {
       await control.disableProxy()
       await page.getByRole('button', { name: 'Show Trezor Device Details', exact: true }).click()
@@ -990,6 +991,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
       }
       for (const popup of extraPages) {
         if (!popup.isClosed()) {
+          openFallbackPopupsBeforeTeardown += 1
           const finalUrl = popup.url()
           assert.equal(
             finalUrl === 'chrome-error://chromewebdata/' || finalUrl === 'about:blank' || finalUrl === '',
@@ -1023,7 +1025,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
       `- Renderer SOCKS5 nonce probe: matched \`${expectedNonce}\``,
       `- Test-page details: \`T3T1\` / \`Verify Trezor\``,
       `- Signed claim: \`${claimId}\` (model \`Safe 5\`, balance \`0.12000000 BTC\`, BIP-322 oracle + negatives + reload verified)`,
-      `- Forced fallback after disabling proxy: exact error shown, decoy connections=${decoy !== null ? String(decoy.connections()) : 'n/a'}, bridge calls unchanged (${callsBeforeFallback}), observed popups=${observedPopups.length} (all closed by app), succeeded trezor.io responses=0`,
+      `- Forced fallback after disabling proxy: exact error shown, decoy connections=${decoy !== null ? String(decoy.connections()) : 'n/a'}, bridge calls unchanged (${callsBeforeFallback}), observed popups=${observedPopups.length} (refused; ${openFallbackPopupsBeforeTeardown} still open before driver teardown), succeeded trezor.io responses=0`,
       '',
     ]
     writeFileSync(join(attemptDir, 'trace.md'), traceLines.join('\n'))
