@@ -49,6 +49,12 @@ describe('emulator-seeds', () => {
   it('defines distinct deterministic seeds for primary, secondary, and empty', () => {
     assert.equal(EMULATOR_SEED_NAMES, RUN_EMULATOR_SEED_NAMES)
     assert.equal(EMULATOR_SECONDARY.mnemonic, 'all all all all all all all all all all all all')
+    // add-trezor hardcodes these receive addresses for Safe 7 and Trezor One.
+    assert.equal(
+      EMULATOR_SECONDARY.accounts.nestedSegwit.receiveAddress(0).toString(),
+      '3L6TyTisPBmrDAj6RoKmDzNnj4eQi54gD2',
+    )
+    assert.equal(EMULATOR_SECONDARY.accounts.legacy.receiveAddress(0).toString(), '1JAd7XCBzGudGpJQSDSfpmJhiygtLQWaGL')
     assert.equal(EMULATOR_EMPTY.mnemonic, 'legal winner thank year wave sausage worth useful legal winner thank yellow')
     const fingerprints = new Set(Object.values(EMULATOR_SEEDS).map((seed) => seed.masterFingerprint))
     assert.equal(fingerprints.size, 3)
@@ -82,6 +88,8 @@ describe('emulator-seeds', () => {
     assert.equal(addressBalanceSats(EMULATOR_PRIMARY.accounts.nestedSegwit.receiveAddress(0).toString()), 15_000_000)
     assert.equal(addressBalanceSats(EMULATOR_PRIMARY.accounts.legacy.receiveAddress(0).toString()), 5_000_000)
     assert.equal(addressBalanceSats(EMULATOR_SECONDARY.accounts.nativeSegwit.receiveAddress(0).toString()), 12_000_000)
+    assert.equal(addressBalanceSats(EMULATOR_SECONDARY.accounts.nestedSegwit.receiveAddress(0).toString()), 7_000_000)
+    assert.equal(addressBalanceSats(EMULATOR_SECONDARY.accounts.legacy.receiveAddress(0).toString()), 3_000_000)
     assert.equal(addressBalanceSats(EMULATOR_MULTISIG_2OF3.account.receiveAddress(0).toString()), 30_000_000)
 
     for (const account of Object.values(EMULATOR_EMPTY.accounts)) {

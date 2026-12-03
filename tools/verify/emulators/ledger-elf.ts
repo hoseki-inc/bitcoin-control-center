@@ -86,7 +86,7 @@ export type SourceFetcher = (dir: string) => Result<void, string>
 
 export const fetchPinnedSource: SourceFetcher = (dir) => {
   const git = (args: string[]): boolean => {
-    const result = runCommandResult('git', args, { cwd: dir, env: ChildEnv.with() })
+    const result = runCommandResult('git', args, { cwd: dir, env: ChildEnv.with(), timeoutMs: 120_000 })
     return result.error === null && result.status === 0
   }
   const fetched =
@@ -96,7 +96,11 @@ export const fetchPinnedSource: SourceFetcher = (dir) => {
   if (!fetched) {
     return Err(`Could not fetch ${APP_BITCOIN_REPO} at ${APP_BITCOIN_COMMIT}`)
   }
-  const head = runCommandResult('git', ['rev-parse', 'HEAD'], { cwd: dir, env: ChildEnv.with() }).stdout.trim()
+  const head = runCommandResult('git', ['rev-parse', 'HEAD'], {
+    cwd: dir,
+    env: ChildEnv.with(),
+    timeoutMs: 30_000,
+  }).stdout.trim()
   return head === APP_BITCOIN_COMMIT
     ? Ok(undefined)
     : Err(`Fetched app-bitcoin is at ${head}, not ${APP_BITCOIN_COMMIT}`)
@@ -143,15 +147,15 @@ export async function buildLedgerElf(
       return Err(created.unwrapErr())
     }
     const containerId = created.unwrap()
-    const ok = (args: string[]): boolean => {
-      const result = docker(args, build.daemon)
+    const ok = (args: string[], timeoutMs?: number): boolean => {
+      const result = docker(args, build.daemon, timeoutMs)
       return result.error === null && result.status === 0
     }
     const out = join(work, 'app.elf')
     const built =
-      ok(['cp', `${source}/.`, `${containerId}:/app`]) &&
-      ok(['start', '--attach', containerId]) &&
-      ok(['cp', `${containerId}:/app/bin/app.elf`, out]) &&
+      ok(['cp', `${source}/.`, `${containerId}:/app`], 120_000) &&
+      ok(['start', '--attach', containerId], 600_000) &&
+      ok(['cp', `${containerId}:/app/bin/app.elf`, out], 60_000) &&
       existsSync(out)
     const removal = await discardContainer(paths, containerId, build.daemon, docker)
     return built

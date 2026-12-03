@@ -11,8 +11,10 @@ import {
   fail,
   runPaths,
   selectRunId,
+  trackHelperStats,
 } from './run'
 
+const recordHelperStats = trackHelperStats('fault')
 const USAGE = `Usage: ${HELPER} fault [--run <id>] ${FAULT_TARGETS.join('|')} ${FAULT_MODES.join('|')}`
 
 const { values, positionals } = readArgs({ run: { type: 'string' } }, 2)
@@ -23,6 +25,7 @@ if (!isTarget(target) || !isMode(mode)) {
   fail(USAGE)
 }
 const paths = runPaths(selectRunId(values.run))
+recordHelperStats(paths.runId)
 let next: Faults
 try {
   next = await applyRunFault(paths, target, mode)

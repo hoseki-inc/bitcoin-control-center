@@ -9,7 +9,7 @@ import { z } from 'zod'
 import {
   type Attempt,
   type EmulatorProbe,
-  type LiveLedger,
+  type LiveEmulator,
   LiveRun,
   MAP_FILE,
   type Outcome,
@@ -287,10 +287,10 @@ type AliveInput = Pick<Parameters<typeof launchDecision>[0], 'alive'>
 describe('launchDecision', () => {
   describe('with --emulator ledger', () => {
     const base = { folderExists: true, evidenceExists: true, fresh: false, desktop: false, pin: false }
-    const running = (ledger: LiveLedger): AliveInput => ({
+    const running = (ledger: LiveEmulator): AliveInput => ({
       alive: { fresh: false, desktop: false, pin: false, ledger },
     })
-    const flexPrimary: LiveLedger = { model: 'flex', seed: 'primary', mode: 'manual' }
+    const flexPrimary: LiveEmulator = { model: 'flex', seed: 'primary', mode: 'manual' }
     const ask = { model: 'flex', seed: 'primary', autoApprove: false }
 
     it('refuses a run with no Ledger, or another model or seed, naming what runs and what was asked', () => {
@@ -339,7 +339,7 @@ describe('launchDecision', () => {
     })
 
     it('refuses an explicit request when the bridge is missing or does not answer, but not a plain reopen', () => {
-      const dead: LiveLedger = {
+      const dead: LiveEmulator = {
         ...flexPrimary,
         mode: 'unknown',
         problem: 'control port 61118 is not held by the bridge',
@@ -912,10 +912,26 @@ describe('parseEmulatorCommand', () => {
       assert.equal(bad.ok, false, badMode)
       assert.match(bad.error, /Unknown Ledger --mode/)
     }
-    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'anything' }), {
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor' }), {
       ok: true,
-      command: { action: 'fault', device: 'trezor', mode: 'anything' },
+      command: { action: 'start', device: 'trezor', seed: 'secondary', model: 'safe5', bridge: null },
     })
+    assert.deepEqual(
+      parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor', model: 'safe3', seed: 'primary' }),
+      { ok: true, command: { action: 'start', device: 'trezor', seed: 'primary', model: 'safe3', bridge: null } },
+    )
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor', model: 'bogus' }).ok, false)
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'press', device: 'trezor', button: 'yes' }), {
+      ok: true,
+      command: { action: 'press', device: 'trezor', button: 'yes' },
+    })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'press', device: 'trezor', button: 'bogus' }).ok, false)
+    assert.equal(nextShotName(['01-trezor-idle.png'], 'sign', 'trezor'), '02-trezor-sign.png')
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'suite-cancel' }), {
+      ok: true,
+      command: { action: 'fault', device: 'trezor', mode: 'suite-cancel' },
+    })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'anything' }).ok, false)
   })
 
   it('parses screenshot with its recipe and step, and only the Ledger buttons press knows', () => {
@@ -963,6 +979,46 @@ describe('parseEmulatorCommand', () => {
     assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'reject', device: 'ledger', button: 'both' }).ok, false)
     assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'ledger', mode: 'locked' }).ok, false)
     assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor', seed: 'bogus' }).ok, false)
+  })
+
+  it('parses Trezor --bridge/--auto-approve and emulator pick with account/index/cancel', () => {
+    assert.deepEqual(
+      parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'trezor', bridge: true, autoApprove: true }),
+      {
+        ok: true,
+        command: { action: 'start', device: 'trezor', seed: 'secondary', model: 'safe5', bridge: 'auto' },
+      },
+    )
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'start', device: 'coldcard', bridge: true }).ok, false)
+    assert.deepEqual(
+      parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', account: 'segwit', index: '2' }),
+      {
+        ok: true,
+        command: { action: 'pick', device: 'trezor', cancel: false, accountType: 'segwit', index: 2 },
+      },
+    )
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', cancel: true }), {
+      ok: true,
+      command: { action: 'pick', device: 'trezor', cancel: true },
+    })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'ledger', account: 'normal' }).ok, false)
+    assert.equal(
+      parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', account: 'normal', cancel: true }).ok,
+      false,
+    )
+    assert.equal(
+      parseEmulatorCommand({ ...emptyInput, action: 'pick', device: 'trezor', account: 'normal', index: '-1' }).ok,
+      false,
+    )
+    assert.equal(
+      parseEmulatorCommand({ ...emptyInput, action: 'status', device: 'trezor', account: 'normal' }).ok,
+      false,
+    )
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'takeover', device: 'trezor' }), {
+      ok: true,
+      command: { action: 'takeover', device: 'trezor' },
+    })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'takeover', device: 'ledger' }).ok, false)
   })
 })
 
@@ -1048,10 +1104,19 @@ describe('checkEmulatorsRule for 3B', () => {
     healthSummary: 'screen idle',
   }
 
-  it('says what the health check read, and fails a create still in the journal', () => {
+  it('says what the health check read, and fails a create or reservation still in the journal', () => {
     assert.deepEqual(checkEmulatorsRule([probe], []), [true, 'ledger (nanosp) container aaaaaaaaaaaa ok, screen idle'])
     const [ok, detail] = checkEmulatorsRule([], [], null, ['emulator:ledger'])
     assert.equal(ok, false)
     assert.match(detail, /emulator:ledger: a container create is in progress or was interrupted/)
+    const [resOk, resDetail] = checkEmulatorsRule(
+      [],
+      [],
+      null,
+      [],
+      ['emulator:trezor: start interrupted (PID 12345); stop the device or clean up'],
+    )
+    assert.equal(resOk, false)
+    assert.match(resDetail, /emulator:trezor: start interrupted/)
   })
 })

@@ -26,6 +26,7 @@ Preconditions: the baseline.
 - **Second view**: click link `Accounts`. The card reads `Verify Taproot Renamed` with `0.05000000 BTC`.
 - **Stored proof**: `helpers/verify query --sql "SELECT id, display_name FROM accounts WHERE id = '<id>'"` into `stored.json`: `Verify Taproot Renamed`.
 - **Rename back**: open the card, click `Rename`, replace the name with `Verify Watch Taproot` and press Enter. The heading reads `Verify Watch Taproot`. Run the same query and add its result to `stored.json` under its own key.
+- **Trezor-signed key variant (agent):** on a Trezor-verified multisig account (see `multisig-verify-trezor-agent.md`), rename a Trezor-signed keystore, reload the page, and confirm the updated key name persists in both the UI and `keystores` table.
 
 ## Gotchas
 

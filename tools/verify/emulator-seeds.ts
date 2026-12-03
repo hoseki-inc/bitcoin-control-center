@@ -113,7 +113,8 @@ export const EMULATOR_PRIMARY: EmulatorSeed = buildSeed(
 
 /**
  * Trezor official emulator default mnemonic (valid BIP-39 checksum).
- * Funded on m/84'/0'/0'/0/0 (0.12 BTC) and Key 2 of the deterministic 2-of-3 Native SegWit multisig.
+ * Funded on m/84'/0'/0'/0/0 (0.12 BTC), m/49'/0'/0'/0/0 (0.07 BTC), m/44'/0'/0'/0/0 (0.03 BTC), and Key 2 of the
+ * deterministic 2-of-3 Native SegWit multisig.
  */
 export const EMULATOR_SECONDARY: EmulatorSeed = buildSeed(
   'secondary',
@@ -123,7 +124,7 @@ export const EMULATOR_SECONDARY: EmulatorSeed = buildSeed(
 /**
  * Public BIP-39 test vector (0x7f...7f 128-bit entropy).
  * Intentionally holds 0 BTC on the fake chain and is excluded from the 2-of-3 multisig so
- * zero-balance ("No wallets found") and non-matching cosigner ("Not a match :(") flows can be verified.
+ * zero-balance ("No wallets found") and non-matching cosigner ("No trezor account found matching any keystore xpub") flows can be verified.
  */
 export const EMULATOR_EMPTY: EmulatorSeed = buildSeed(
   'empty',
@@ -233,5 +234,17 @@ export const EMULATOR_FUNDING_OUTPUTS: readonly EmulatorFundingOutput[] = [
     date: '2026-01-19T12:00:00Z',
     address: EMULATOR_MULTISIG_2OF3.account.receiveAddress(0).toString(),
     valueSats: 0.3 * SATS,
+  },
+  {
+    label: 'emulator-secondary-nested-segwit-deposit',
+    date: '2026-01-20T12:00:00Z',
+    address: EMULATOR_SECONDARY.accounts.nestedSegwit.receiveAddress(0).toString(),
+    valueSats: 7_000_000,
+  },
+  {
+    label: 'emulator-secondary-legacy-deposit',
+    date: '2026-01-21T12:00:00Z',
+    address: EMULATOR_SECONDARY.accounts.legacy.receiveAddress(0).toString(),
+    valueSats: 3_000_000,
   },
 ] as const
