@@ -21,6 +21,7 @@ import {
 import {
   CHROME_EXECUTABLE,
   type HelperCallOptions,
+  fillPinInput,
   queryRunDatabase,
   runHelperAsync,
   runHelperChecked,
@@ -799,8 +800,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
         await Promise.race([enterPin.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined), wait(500)])
       }
       if (await enterPin.isVisible().catch(() => false)) {
-        await pinInput.click()
-        await pinInput.pressSequentially(VERIFY_PIN, { delay: 25 })
+        await fillPinInput(pinInput, VERIFY_PIN)
         await enterPin.waitFor({ state: 'hidden', timeout: 15_000 })
       }
     }

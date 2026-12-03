@@ -17,6 +17,7 @@ import { readArgs } from './args'
 import { VERIFY_PIN, sentinelClient, signIn } from './client'
 import { extractPdfText, pdfTextIncludes } from './pdf-text'
 import { ChildEnv, runAsync, verifyCliHelperEnv } from './process'
+import { fillPinInput } from './round-drivers/context'
 import { type TorMode, classifyTorOutcome } from './rules'
 import {
   EVIDENCE_ROOT,
@@ -238,9 +239,10 @@ async function waitForPinInputReady(page: Page, ariaLabel: string): Promise<void
 async function enterPin(page: Page, ariaLabel: string, pin: string): Promise<void> {
   await waitForPinInputReady(page, ariaLabel)
   const input = page.locator(`input[aria-label="${ariaLabel}"]`)
-  await input.click()
-  await input.fill('')
-  await input.pressSequentially(pin, { delay: 30 })
+  await fillPinInput(input, pin, {
+    timeoutMs: UI_TIMEOUT_MS,
+    allowClearedOnComplete: ariaLabel === 'New PIN, 6 digits',
+  })
 }
 
 async function unlockIfLocked(page: Page): Promise<void> {

@@ -1505,8 +1505,9 @@ describe('round-runner helpers', () => {
     assert.deepEqual(realViolations, [])
   })
 
-  it('enterDesktopPin uses a single scoped fill and refuses non-empty partial inputs', async () => {
+  it('enterDesktopPin fills the full PIN, replaces partial inputs, and fails if readback mismatches', async () => {
     const calls: string[] = []
+    let value = ''
     await enterDesktopPin(
       {
         waitFor: async (options) => {
@@ -1514,10 +1515,11 @@ describe('round-runner helpers', () => {
         },
         inputValue: async (options) => {
           calls.push(`inputValue:${String(options?.timeout ?? '')}`)
-          return ''
+          return value
         },
-        fill: async (value, options) => {
-          calls.push(`fill:${value}:${String(options?.timeout ?? '')}`)
+        fill: async (next, options) => {
+          calls.push(`fill:${next}:${String(options?.timeout ?? '')}`)
+          value = next
         },
       },
       '246813',
@@ -1526,24 +1528,41 @@ describe('round-runner helpers', () => {
       `waitFor:visible:${DESKTOP_PIN_ENTRY_TIMEOUT_MS}`,
       `inputValue:${DESKTOP_PIN_ENTRY_TIMEOUT_MS}`,
       `fill:246813:${DESKTOP_PIN_ENTRY_TIMEOUT_MS}`,
+      `inputValue:${DESKTOP_PIN_ENTRY_TIMEOUT_MS}`,
     ])
 
-    let fillCalled = false
+    let partialValue = '46813'
+    let partialFills = 0
+    await enterDesktopPin(
+      {
+        waitFor: async () => {},
+        inputValue: async () => partialValue,
+        fill: async (next) => {
+          partialFills += 1
+          partialValue = next
+        },
+      },
+      '246813',
+    )
+    assert.equal(partialFills, 1)
+    assert.equal(partialValue, '246813')
+
+    let badFills = 0
     await assert.rejects(
       async () =>
         enterDesktopPin(
           {
             waitFor: async () => {},
-            inputValue: async () => '2468',
+            inputValue: async () => '46813',
             fill: async () => {
-              fillCalled = true
+              badFills += 1
             },
           },
           '246813',
         ),
-      /Refusing to enter PIN into non-empty input \(already has 4 digit\(s\)\)/,
+      /PIN input did not hold the full PIN after fill \(observed "46813"\)/,
     )
-    assert.equal(fillCalled, false)
+    assert.equal(badFills, 1)
   })
 
   it('pollOnScreenWindows keeps a fixed probe timeout and stays within ceiling on delayed window match', async () => {

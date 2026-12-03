@@ -341,6 +341,29 @@ export async function runDuringArmedWaits(
   await Promise.all([...waits, action()])
 }
 
+export interface PinFillInput {
+  waitFor: (options?: { state?: 'visible'; timeout?: number }) => Promise<void>
+  inputValue: (options?: { timeout?: number }) => Promise<string>
+  fill: (value: string, options?: { timeout?: number }) => Promise<void>
+}
+
+export interface FillPinOptions {
+  timeoutMs?: number
+  allowClearedOnComplete?: boolean
+}
+
+export async function fillPinInput(input: PinFillInput, pin: string, options: FillPinOptions = {}): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 30_000
+  const allowClearedOnComplete = options.allowClearedOnComplete ?? false
+  await input.waitFor({ state: 'visible', timeout: timeoutMs })
+  await input.inputValue({ timeout: timeoutMs })
+  await input.fill(pin, { timeout: timeoutMs })
+  const observed = await input.inputValue({ timeout: timeoutMs })
+  if (observed !== pin && !(allowClearedOnComplete && observed === '')) {
+    throw new Error(`PIN input did not hold the full PIN after fill (observed ${JSON.stringify(observed)})`)
+  }
+}
+
 export interface RecipeDriverApi {
   readonly runId: string
   readonly recipeId: string
@@ -704,8 +727,8 @@ export async function runRecipeWithContext(options: {
     )
   }
   const enterPin = async (digits: string, targetPage = page): Promise<void> => {
-    const field = targetPage.getByRole('textbox', { name: /PIN/i }).last()
-    await field.waitFor({ state: 'visible' })
+    const rawField = targetPage.getByRole('textbox', { name: /PIN/i }).last()
+    await rawField.waitFor({ state: 'visible' })
     await targetPage.waitForFunction(() => {
       const inputs = [...document.querySelectorAll('input[aria-label]')].filter((el) => {
         const rect = el.getBoundingClientRect()
@@ -714,8 +737,9 @@ export async function runRecipeWithContext(options: {
       const last = inputs[inputs.length - 1]
       return last instanceof HTMLInputElement && !last.disabled && last.value === ''
     })
-    await field.click()
-    await field.pressSequentially(digits, { delay: 30 })
+    const ariaLabel = await rawField.getAttribute('aria-label')
+    const field = ariaLabel !== null ? targetPage.locator(`input[aria-label="${ariaLabel}"]`).last() : rawField
+    await fillPinInput(field, digits, { allowClearedOnComplete: true })
   }
 
   const api: RecipeDriverApi = {

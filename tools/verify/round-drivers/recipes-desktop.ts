@@ -7,7 +7,7 @@ import { VERIFY_PIN } from '../client'
 import { extractPdfText } from '../pdf-text'
 import { ChildEnv, runAsync } from '../process'
 import { REPO_ROOT, isMacScreenLocked } from '../run'
-import type { RecipeDriverApi, RecipeDriverFn } from './context'
+import { type PinFillInput, type RecipeDriverApi, type RecipeDriverFn, fillPinInput } from './context'
 
 const CdpTargetSchema = z.array(z.object({ type: z.string() }))
 const TorElectrumStatusSchema = z.object({
@@ -33,23 +33,15 @@ export const DESKTOP_WINDOW_PROBE_TIMEOUT_MS = 10_000
 export const DESKTOP_WINDOW_FINAL_PROBE_TIMEOUT_MS = 15_000
 export const DESKTOP_WINDOW_FINAL_CONFIRM_ALLOWANCE_MS = 2_000
 
-export interface DesktopPinInput {
-  waitFor: (options?: { state?: 'visible'; timeout?: number }) => Promise<void>
-  inputValue: (options?: { timeout?: number }) => Promise<string>
-  fill: (value: string, options?: { timeout?: number }) => Promise<void>
-}
+export type DesktopPinInput = PinFillInput
 
 export async function enterDesktopPin(
   input: DesktopPinInput,
   pin: string,
   timeoutMs = DESKTOP_PIN_ENTRY_TIMEOUT_MS,
+  allowClearedOnComplete = false,
 ): Promise<void> {
-  await input.waitFor({ state: 'visible', timeout: timeoutMs })
-  const existing = await input.inputValue({ timeout: timeoutMs })
-  if (existing !== '') {
-    throw new Error(`Refusing to enter PIN into non-empty input (already has ${existing.length} digit(s))`)
-  }
-  await input.fill(pin, { timeout: timeoutMs })
+  await fillPinInput(input, pin, { timeoutMs, allowClearedOnComplete })
 }
 
 async function desktopIntro(a: RecipeDriverApi): Promise<void> {
@@ -59,7 +51,7 @@ async function desktopIntro(a: RecipeDriverApi): Promise<void> {
     }
     await Promise.race([a.I('PIN, 6 digits').waitFor(), a.T('Step 1 of 6').waitFor()])
     if (await a.I('PIN, 6 digits').isVisible()) {
-      await a.I('PIN, 6 digits').pressSequentially(VERIFY_PIN, { delay: 25 })
+      await enterDesktopPin(a.I('PIN, 6 digits'), VERIFY_PIN)
     }
   } else {
     await a.nav('/')
@@ -99,8 +91,7 @@ async function unlockElectronIfNeeded(a: RecipeDriverApi): Promise<boolean> {
   ])
   const enter = a.page.getByText('Enter your PIN', { exact: true })
   if (await enter.isVisible().catch(() => false)) {
-    await pinInput.click()
-    await pinInput.pressSequentially(VERIFY_PIN, { delay: 25 })
+    await enterDesktopPin(pinInput, VERIFY_PIN)
     await enter.waitFor({ state: 'hidden', timeout: 15_000 })
     return true
   }
@@ -821,7 +812,7 @@ export const DESKTOP_RECIPES = {
     await a.snap('set-up-pin')
     const typePin = async (label: string): Promise<void> => {
       const input = a.page.locator(`input[aria-label="${label}"]`)
-      await enterDesktopPin(input, VERIFY_PIN)
+      await enterDesktopPin(input, VERIFY_PIN, DESKTOP_PIN_ENTRY_TIMEOUT_MS, label === 'New PIN, 6 digits')
     }
     await typePin('New PIN, 6 digits')
     await a.page.getByText('Confirm your PIN', { exact: true }).waitFor({ timeout: 15_000 })

@@ -37,6 +37,7 @@ import {
   type HelperCallOptions,
   RECIPE_TEARDOWN_TIMEOUT_MS,
   type SqlRow,
+  fillPinInput,
   queryRunDatabase,
   runBoundedTeardown,
   runHelperAsync,
@@ -1535,8 +1536,7 @@ export async function runPackagedSignLedgerRecipe(ctx: LedgerExerciseContext): P
         await Promise.race([enterPin.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined), wait(500)])
       }
       if (await enterPin.isVisible().catch(() => false)) {
-        await pinInput.click()
-        await pinInput.pressSequentially(VERIFY_PIN, { delay: 25 })
+        await fillPinInput(pinInput, VERIFY_PIN)
         await enterPin.waitFor({ state: 'hidden', timeout: 15_000 })
       }
     }
