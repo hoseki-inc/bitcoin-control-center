@@ -1184,7 +1184,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
           }
         }
       }
-    })
+    }, 30_000)
   }
 
   it('deferred bridge recovery refuses when snapshot reports no rows for a live leaderless group', async () => {

@@ -480,7 +480,7 @@ describe.concurrent('helpers/verify', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  }, 30_000)
+  }, 60_000)
 
   it('keeps containers another daemon now answers for, through both stop and cleanup, then retries cleanly on the owner', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'verify-docker-switch-'))

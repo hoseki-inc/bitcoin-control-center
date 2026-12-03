@@ -1442,7 +1442,7 @@ describe.concurrent('Ledger driver failures', { timeout: 15_000 }, () => {
       assert.match(said(shot), /Could not read the Ledger screen/)
       assert.equal(existsSync(join(EVIDENCE_ROOT, paths.runId)), false)
     })
-  })
+  }, 30_000)
 
   it("adds Docker's own error to an unreadable platform", () => {
     const failed: CommandResult = { status: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon', error: null }

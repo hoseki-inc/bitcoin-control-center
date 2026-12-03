@@ -50,6 +50,7 @@ import {
   isValidContainerId,
   ledgerElfCacheDir,
   ownsSentinel,
+  parseLsofListeners,
   parseNetstatListeners,
   parseProcessSnapshot,
   parseScopedGroupSnapshot,
@@ -2345,6 +2346,74 @@ describe('process identity, stopProcess and journal pruning', () => {
     assert.equal(parseNetstatListeners(missingPid).isErr(), true)
 
     assert.equal(parseNetstatListeners('Unexpected header\ntcp4 0 0 127.0.0.1.3400 *.* LISTEN\n').isErr(), true)
+    assert.equal(
+      parseNetstatListeners(
+        'Active Internet connections (only servers)\nProto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n',
+      ).isErr(),
+      true,
+    )
+  })
+
+  it('uses lsof on Linux and macOS netstat on darwin in tcpListeners, and parses lsof -Fpn LISTEN rows', () => {
+    const lsofSample = [
+      'p41001',
+      'n127.0.0.1:3400',
+      'p40513',
+      'n[::1]:3401',
+      'p42002',
+      'n*:6768',
+      'p49999',
+      'n127.0.0.1:3400',
+    ].join('\n')
+    const parsed = parseLsofListeners(lsofSample)
+    assert.deepEqual(parsed.get(3400), [41001, 49999])
+    assert.deepEqual(parsed.get(3401), [40513])
+    assert.deepEqual(parsed.get(6768), [42002])
+
+    const seenCommands: Array<{ command: string; args: string[] }> = []
+    const linuxRes = tcpListeners(undefined, {
+      platform: 'linux',
+      run: (command, args) => {
+        seenCommands.push({ command, args })
+        return { status: 0, stdout: lsofSample, stderr: '', error: null }
+      },
+    })
+    assert.equal(linuxRes.isOk(), true)
+    assert.deepEqual(seenCommands, [{ command: 'lsof', args: ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'] }])
+    assert.deepEqual(linuxRes.expect('linux lsof should parse').get(3400), [41001, 49999])
+
+    const linuxEmpty = tcpListeners(undefined, {
+      platform: 'linux',
+      run: () => ({ status: 1, stdout: '', stderr: '', error: null }),
+    })
+    assert.equal(linuxEmpty.isOk(), true)
+    assert.equal(linuxEmpty.expect('empty lsof status 1 is empty map').size, 0)
+
+    const linuxErr = tcpListeners(undefined, {
+      platform: 'linux',
+      run: () => ({ status: 1, stdout: '', stderr: 'lsof: permission denied', error: null }),
+    })
+    assert.equal(linuxErr.isErr(), true)
+
+    const darwinCommands: string[] = []
+    const darwinRes = tcpListeners(undefined, {
+      platform: 'darwin',
+      run: (command) => {
+        darwinCommands.push(command)
+        return {
+          status: 0,
+          stdout: [
+            'Active Internet connections (including servers)',
+            'Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs',
+            'tcp4       0      0  127.0.0.1.3400         *.*                    LISTEN                 0            0  131072  131072             node:41001   00100 00000006 000000000274e40b 00000000 00000800      1      0 000000',
+          ].join('\n'),
+          stderr: '',
+          error: null,
+        }
+      },
+    })
+    assert.deepEqual(darwinCommands, ['netstat'])
+    assert.deepEqual(darwinRes.expect('darwin netstat should parse').get(3400), [41001])
   })
 
   it('parses scoped ps group snapshots and backs off polling so a 2s exit takes at most 10 samples', async () => {

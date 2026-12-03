@@ -1394,18 +1394,71 @@ export function parseNetstatListeners(stdout: string): Result<Map<number, number
   return Ok(byPort)
 }
 
-export function tcpListeners(timeoutMs = PROBE_COMMAND_TIMEOUT_MS): Result<Map<number, number[]>, string> {
-  const result = runCommandResult('netstat', ['-anv', '-p', 'tcp'], {
-    env: ChildEnv.with({ LC_ALL: 'C' }),
-    timeoutMs,
-  })
+export function parseLsofListeners(stdout: string): Map<number, number[]> {
+  const byPort = new Map<number, number[]>()
+  let currentPid: number | null = null
+  for (const rawLine of stdout.split('\n')) {
+    if (rawLine.startsWith('p')) {
+      const parsed = Number(rawLine.slice(1))
+      currentPid = Number.isInteger(parsed) && parsed > 0 ? parsed : null
+    } else if (rawLine.startsWith('n') && currentPid !== null) {
+      const match = /:(\d+)$/.exec(rawLine)
+      if (match?.[1] !== undefined) {
+        const port = Number(match[1])
+        if (Number.isInteger(port) && port > 0) {
+          const existing = byPort.get(port)
+          if (existing === undefined) {
+            byPort.set(port, [currentPid])
+          } else if (!existing.includes(currentPid)) {
+            existing.push(currentPid)
+          }
+        }
+      }
+    }
+  }
+  return byPort
+}
+
+export interface TcpListenersOptions {
+  platform?: NodeJS.Platform
+  run?: (command: string, args: string[], timeoutMs: number) => CommandResult
+}
+
+export function tcpListeners(
+  timeoutMs = PROBE_COMMAND_TIMEOUT_MS,
+  options: TcpListenersOptions = {},
+): Result<Map<number, number[]>, string> {
+  const platform = options.platform ?? process.platform
+  const run =
+    options.run ??
+    ((command: string, args: string[], limitMs: number): CommandResult =>
+      runCommandResult(command, args, {
+        env: ChildEnv.with({ LC_ALL: 'C' }),
+        timeoutMs: limitMs,
+      }))
+
+  if (platform === 'darwin') {
+    const result = run('netstat', ['-anv', '-p', 'tcp'], timeoutMs)
+    if (result.error !== null) {
+      return Err(`netstat failed: ${result.error}`)
+    }
+    if (result.status !== 0) {
+      return Err(`netstat exited ${String(result.status)}: ${result.stderr.trim() || 'unknown error'}`)
+    }
+    return parseNetstatListeners(result.stdout)
+  }
+
+  const result = run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], timeoutMs)
   if (result.error !== null) {
-    return Err(`netstat failed: ${result.error}`)
+    return Err(`lsof failed: ${result.error}`)
   }
-  if (result.status !== 0) {
-    return Err(`netstat exited ${String(result.status)}: ${result.stderr.trim() || 'unknown error'}`)
+  if (result.status === 0) {
+    return Ok(parseLsofListeners(result.stdout))
   }
-  return parseNetstatListeners(result.stdout)
+  if (result.status === 1 && result.stdout.trim() === '' && result.stderr.trim() === '') {
+    return Ok(new Map())
+  }
+  return Err(`lsof exited ${String(result.status)}: ${result.stderr.trim() || 'unknown error'}`)
 }
 
 /** PIDs listening on a TCP port. */
