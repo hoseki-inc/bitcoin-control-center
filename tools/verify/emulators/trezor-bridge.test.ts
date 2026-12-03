@@ -8,8 +8,10 @@ import { z } from 'zod'
 import { closeServers, listenLoopback } from './bridge-core'
 import {
   TREZOR_SHIM_FILE,
+  TREZOR_SUITE_WS_PATH,
   TREZOR_WS_ROUTE,
   bundleTrezorShim,
+  probeTrezorProxyNonce,
   startTrezorBridge,
   trezorBridgeControl,
 } from './trezor-bridge'
@@ -1277,6 +1279,93 @@ describe('trezor-bridge', () => {
       assert.equal(reply?.success, true)
       assert.deepEqual(buttons, ['next', 'yes'])
       assert.equal((await control.status()).mode, 'auto')
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('socksProxy mode serves nonce probe, enforces Origin on /connect-ws, and accepts configured origin', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    const { api } = makeBridgeApi()
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'manual',
+      token: 'bridge-secret',
+      shim: '',
+      socksProxy: true,
+      api,
+      log: () => {},
+    })
+    try {
+      assert.ok(bridge.socksPort !== undefined)
+      assert.ok(bridge.proxyNonce !== undefined)
+      const okProbe = await probeTrezorProxyNonce(bridge.socksPort, bridge.proxyNonce)
+      assert.equal(okProbe.ok, true)
+      const wrongProbe = await probeTrezorProxyNonce(bridge.socksPort, '0'.repeat(32))
+      assert.equal(wrongProbe.ok, false)
+
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
+      const appOrigin = `http://127.0.0.1:${sentinelPort}`
+
+      const rejectUpgrade = async (origin?: string): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(
+            `ws://127.0.0.1:${bridge.drivePort}${TREZOR_SUITE_WS_PATH}`,
+            origin === undefined ? {} : { headers: { origin } },
+          )
+          ws.on('unexpected-response', (_req, res) => {
+            resolve(res.statusCode ?? 0)
+            ws.close()
+          })
+          ws.on('open', () => {
+            ws.close()
+            reject(new Error(`Expected 403 for origin=${String(origin)}`))
+          })
+          ws.on('error', () => undefined)
+        })
+
+      assert.equal(await rejectUpgrade(appOrigin), 403)
+      await control.setAllowedOrigin(appOrigin)
+      assert.equal(await rejectUpgrade('http://127.0.0.1:9999'), 403)
+      assert.equal(await rejectUpgrade(), 403)
+
+      const ws = new WebSocket(`ws://127.0.0.1:${bridge.drivePort}${TREZOR_SUITE_WS_PATH}`, {
+        headers: { origin: appOrigin },
+      })
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => {
+          resolve()
+        })
+        ws.once('error', reject)
+      })
+      const replyPromise = new Promise<string>((resolve) => {
+        ws.once('message', (data) => {
+          resolve(
+            Buffer.isBuffer(data)
+              ? data.toString('utf8')
+              : Array.isArray(data)
+                ? Buffer.concat(data).toString('utf8')
+                : Buffer.from(data).toString('utf8'),
+          )
+        })
+      })
+      ws.send(JSON.stringify({ id: 'p1', type: CORE_CALL, payload: { method: 'getFeatures' } }))
+      const rawReply = await replyPromise
+      assert.ok(rawReply.includes('"success":true'))
+      ws.close()
     } finally {
       await bridge.close()
       await closeServers([sentinel])

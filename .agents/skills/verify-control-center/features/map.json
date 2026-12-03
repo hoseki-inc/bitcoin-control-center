@@ -2412,6 +2412,41 @@
               "needs": "outside"
             }
           ]
+        },
+        {
+          "id": "desktop-trezor",
+          "does": "Connects and signs with a Trezor in the packaged macOS app through the per-run SOCKS5 proxy",
+          "routes": ["/test/hardware-wallets", "/accounts/verify/trezor", "/accounts/:claimId/signing"],
+          "needs": "trezor-emulator",
+          "subFeatures": [
+            {
+              "id": "connect-and-sign",
+              "kind": "happy",
+              "does": "Packaged app gets Trezor details, connects, signs on-device, passes the BIP-322 oracle, and survives reload"
+            },
+            {
+              "id": "forced-fallback",
+              "kind": "failure",
+              "does": "Killing the SOCKS5 proxy produces a clean error with no direct 21335 retry and no successful trezor.io fallback"
+            },
+            {
+              "id": "parallel-21335-holder",
+              "kind": "edge",
+              "does": "Two parallel packaged Trezor runs with distinct seeds stay isolated while a real 21335 listener stays untouched"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "packaged-sign-trezor.md",
+              "proves": ["connect-and-sign", "forced-fallback"],
+              "driver": "scripted"
+            },
+            {
+              "file": "desktop-trezor.md",
+              "proves": ["parallel-21335-holder"],
+              "driver": "agent"
+            }
+          ]
         }
       ]
     },

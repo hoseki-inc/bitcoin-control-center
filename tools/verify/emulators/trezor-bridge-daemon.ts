@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readArgs } from '../args'
-import { TREZOR_MODELS, checkId, fail, processGroup } from '../run'
+import { type BridgeRecord, TREZOR_MODELS, checkId, fail, processGroup } from '../run'
 import { BRIDGE_MODES } from './ledger-bridge'
 import { bundleTrezorShim, startTrezorBridge } from './trezor-bridge'
 
@@ -11,6 +11,8 @@ const { values } = readArgs({
   agent: { type: 'string' },
   target: { type: 'string' },
   mode: { type: 'string' },
+  'socks-proxy': { type: 'boolean' },
+  'allowed-origin': { type: 'string' },
   'agent-token-file': { type: 'string' },
   'record-file': { type: 'string' },
 })
@@ -41,6 +43,8 @@ const bridge = await startTrezorBridge({
   model,
   mode,
   token,
+  socksProxy: values['socks-proxy'] === true,
+  allowedOrigin: values['allowed-origin'],
   shim: await bundleTrezorShim(),
   log: (line) => {
     console.log(`${new Date().toISOString()} ${line}`)
@@ -61,12 +65,21 @@ for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
   })
 }
 
-writeFileSync(
-  temp,
-  `${JSON.stringify({ pid: myPid, drivePort: bridge.drivePort, controlPort: bridge.controlPort, token })}\n`,
-  { mode: 0o600 },
-)
+const recordPayload: BridgeRecord = {
+  pid: myPid,
+  drivePort: bridge.drivePort,
+  controlPort: bridge.controlPort,
+  token,
+}
+if (bridge.socksPort !== undefined) {
+  recordPayload.socksPort = bridge.socksPort
+}
+if (bridge.proxyNonce !== undefined) {
+  recordPayload.proxyNonce = bridge.proxyNonce
+}
+writeFileSync(temp, `${JSON.stringify(recordPayload)}\n`, { mode: 0o600 })
 renameSync(temp, recordFile)
+const socksPart = bridge.socksPort === undefined ? '' : `, socks5 127.0.0.1:${bridge.socksPort}`
 console.log(
-  `Trezor bridge for ${model} (${mode}): drive http://127.0.0.1:${bridge.drivePort}, control port ${bridge.controlPort}`,
+  `Trezor bridge for ${model} (${mode}): drive http://127.0.0.1:${bridge.drivePort}, control port ${bridge.controlPort}${socksPart}`,
 )

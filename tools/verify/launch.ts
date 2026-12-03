@@ -7,7 +7,7 @@ import { readArgs } from './args'
 import { VERIFY_PIN, sentinelClient, signIn } from './client'
 import { type KeptBridge, bridgeModeNow } from './emulators/ledger'
 import { startLedger } from './emulators/ledger-launch'
-import { trezorBridgeControl } from './emulators/trezor-bridge'
+import { probeTrezorProxyNonce, trezorBridgeControl } from './emulators/trezor-bridge'
 import { startTrezor } from './emulators/trezor-launch'
 import { describeBundle } from './evidence-record'
 import { withLock } from './lock'
@@ -20,6 +20,7 @@ import {
   DEFAULT_TREZOR_SEED,
   EMULATOR_SEED_NAMES,
   EVIDENCE_ROOT,
+  type EmulatorState,
   FakesRecordSchema,
   HELPER,
   LEDGER_MODELS,
@@ -134,8 +135,8 @@ if (emulator === 'ledger' && values['trezor-model'] !== undefined) {
 if (emulator === 'trezor' && values['ledger-model'] !== undefined) {
   fail('--ledger-model requires --emulator ledger.')
 }
-if (emulator !== undefined && electron) {
-  fail('--emulator does not combine with --electron yet: the packaged app reaches emulators in a later change.')
+if (emulator === 'ledger' && electron) {
+  fail('--emulator ledger does not combine with --electron yet: the packaged app reaches Ledger in a later change.')
 }
 const model =
   LEDGER_MODELS.find((candidate) => candidate === ledgerModel) ??
@@ -531,6 +532,33 @@ if (electron) {
     }
     writeFileSync(verifyConfigFile, `${JSON.stringify(verifyConfig, null, 2)}\n`, { mode: 0o600 })
 
+    let trezorEntry: EmulatorState | null = null
+    const electronExtraArgs: string[] = []
+    if (emulator === 'trezor') {
+      const trezorStart = await startTrezor(paths, {
+        model: trezorModel,
+        seed,
+        bridge: { mode: autoApprove ? 'auto' : 'manual', target: 'http://127.0.0.1:1', socksProxy: true },
+        registerInRunState: false,
+      })
+      if (trezorStart.isErr()) {
+        await abort(`The Trezor emulator did not start: ${trezorStart.unwrapErr()}`)
+        throw new Error(trezorStart.unwrapErr())
+      }
+      const startedTrezor = trezorStart.unwrap()
+      trezorEntry = startedTrezor
+      const socksPort = startedTrezor.bridge?.socksPort
+      if (socksPort === undefined) {
+        await abort('The Trezor bridge did not expose a SOCKS5 proxy port for --electron')
+        throw new Error('The Trezor bridge did not expose a SOCKS5 proxy port for --electron')
+      }
+      electronExtraArgs.push(
+        `--proxy-server=socks5://127.0.0.1:${socksPort}`,
+        '--proxy-bypass-list=<-loopback>',
+        '--host-resolver-rules=MAP trezor.io ~NOTFOUND, MAP *.trezor.io ~NOTFOUND',
+      )
+    }
+
     console.log('Starting the packaged Electron app')
     const electronBin = join(copiedApp, 'Contents/MacOS/Bitcoin Control Center')
     const electronProcess = await startProcess(
@@ -545,6 +573,7 @@ if (electron) {
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
         '--disable-background-timer-throttling',
+        ...electronExtraArgs,
       ],
       REPO_ROOT,
       ChildEnv.with({ BCC_VERIFY_CONFIG: verifyConfigFile }),
@@ -593,6 +622,19 @@ if (electron) {
       await client.portalProve.price.setSettings.mutate({ source: 'mempool', fallbacks: false })
     }
 
+    if (trezorEntry !== null) {
+      const record = readJsonFile(BridgeRecordSchema, trezorBridgeRecordFile(paths))
+      if (record.status !== 'ok' || record.value.socksPort === undefined || record.value.proxyNonce === undefined) {
+        await abort('Trezor bridge proxy record is missing socksPort or proxyNonce')
+        throw new Error('Trezor bridge proxy record is missing socksPort or proxyNonce')
+      }
+      await trezorBridgeControl(record.value, 5_000).setAllowedOrigin(url)
+      const nonceCheck = await probeTrezorProxyNonce(record.value.socksPort, record.value.proxyNonce, 5_000)
+      if (!nonceCheck.ok) {
+        await abort(`Trezor SOCKS5 proxy nonce probe failed: ${nonceCheck.detail}`)
+      }
+    }
+
     const state: RunState = {
       runId,
       launchedAt: new Date().toISOString(),
@@ -612,10 +654,17 @@ if (electron) {
       sentinel: { ...electronProcess, port },
       fakes: { ...fakesProcess, ...fakes },
     }
+    if (trezorEntry !== null) {
+      state.emulators = [trezorEntry]
+    }
     if (releaseTag !== undefined) {
       state.releaseTag = releaseTag
     }
     await writeRunState(paths, state)
+    const trezorSummary =
+      trezorEntry === null
+        ? ''
+        : `\n  trezor:    ${trezorModel}, seed ${seed}, ${autoApprove ? 'auto-approve' : 'manual'} (socks5 127.0.0.1:${String(trezorEntry.bridge?.socksPort)})`
     console.log(`
 Run ${runId} is ready (packaged macOS Electron)
   bundle:    ${describeBundle(bundle, build.commit)}
@@ -624,7 +673,7 @@ Run ${runId} is ready (packaged macOS Electron)
   userData:  ${userDataDir}
   downloads: ${downloadsDir}
   logs:      ${paths.logsDir}
-  pin:       ${setupPinInUi ? 'unset (drive PIN setup in UI)' : `${VERIFY_PIN} (desktop)`}
+  pin:       ${setupPinInUi ? 'unset (drive PIN setup in UI)' : `${VERIFY_PIN} (desktop)`}${trezorSummary}
 Next: ${setupPinInUi ? `set PIN ${VERIFY_PIN} in the app\n      ` : ''}${fresh ? '' : `${HELPER} seed --run ${runId}\n      `}${HELPER} doctor --run ${runId}`)
   } catch (error) {
     await abort(`Launch failed: ${error instanceof Error ? error.message : String(error)}`)

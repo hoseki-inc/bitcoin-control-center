@@ -8,7 +8,6 @@ import type { EmulatorDevice } from './run'
 export const IMPLEMENTED_EMULATOR_DEVICES: readonly EmulatorDevice[] = ['ledger', 'trezor']
 
 export const PENDING_PACKAGED_SIGN_DEVICES: Readonly<Partial<Record<EmulatorDevice, string>>> = {
-  trezor: 'pending until chunk 5 (packaged Trezor signature journey)',
   ledger: 'pending until chunk 6 (packaged Ledger signature journey)',
 }
 
@@ -270,6 +269,7 @@ const PRIORITY_WEIGHTS = {
   'statement-details': 55,
   'home-price-chart-error': 52,
   'packaged-smoke': 48,
+  'packaged-sign-trezor': 110,
   'settings-security': 44,
   'portfolio-history': 43,
   'portfolio-monthly': 43,

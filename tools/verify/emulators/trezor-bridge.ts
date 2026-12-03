@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { WebSocketServer } from 'ws'
@@ -18,6 +19,7 @@ import {
 } from './bridge-core'
 import { TREZOR_SHIM_FILE, TREZOR_WS_ROUTE } from './connect-ws-shim'
 import { BRIDGE_MODES, type BridgeMode } from './ledger-bridge'
+import { type LoopbackSocks5Proxy, socks5HttpGet, startLoopbackSocks5Proxy } from './socks5-proxy'
 import {
   TREZOR_BUTTONS,
   type TrezorAgentApi,
@@ -31,6 +33,11 @@ import {
 import { TREZOR_PICK_ACCOUNT_TYPES, type TrezorPickDecision, type TrezorSuite, createTrezorSuite } from './trezor-suite'
 
 export { TREZOR_SHIM_FILE, TREZOR_WS_ROUTE }
+export const TREZOR_PROXY_NONCE_ROUTE = '/__bcc_verify/proxy-nonce'
+export const TREZOR_SUITE_WS_PATH = '/connect-ws'
+const TREZOR_PROXY_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/
+const AllowedOriginBodySchema = z.object({ origin: z.string().regex(TREZOR_PROXY_ORIGIN_RE) }).strict()
+const ProxyNonceResponseSchema = z.object({ nonce: z.string().regex(/^[0-9a-f]{32}$/) })
 
 const RESTART_HINT = `restart it with ${HELPER} emulator stop --device trezor, then ${HELPER} emulator start --device trezor --bridge`
 
@@ -115,6 +122,8 @@ export interface TrezorBridgeOptions {
   mode: BridgeMode
   token: string
   shim: string
+  socksProxy?: boolean
+  allowedOrigin?: string
   api?: TrezorAgentApi
   pollMs?: number
   driveOptions?: TrezorDriveOptions
@@ -124,6 +133,8 @@ export interface TrezorBridgeOptions {
 export interface TrezorBridge {
   drivePort: number
   controlPort: number
+  socksPort?: number
+  proxyNonce?: string
   suite: TrezorSuite
   mode: () => BridgeMode
   close: () => Promise<void>
@@ -250,9 +261,27 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
     calls: [...suite.callLog()],
   })
 
+  let allowedOrigin: string | null = options.allowedOrigin ?? null
+  const proxyNonce = options.socksProxy === true ? randomBytes(16).toString('hex') : undefined
+  let socksProxy: LoopbackSocks5Proxy | null = null
+
   let drivePort = 0
   const driveServer = createServer((req, res) => {
     const path = new URL(req.url ?? '/', 'http://bridge').pathname
+    if (path === TREZOR_PROXY_NONCE_ROUTE && proxyNonce !== undefined) {
+      const origin = req.headers.origin
+      if (origin !== undefined && (allowedOrigin === null || origin !== allowedOrigin)) {
+        reply(res, 403, 'cross-origin proxy probe is not allowed')
+        return
+      }
+      const headers =
+        origin !== undefined && allowedOrigin !== null && origin === allowedOrigin
+          ? { 'content-type': 'application/json', 'access-control-allow-origin': allowedOrigin }
+          : { 'content-type': 'application/json' }
+      res.writeHead(200, headers)
+      res.end(JSON.stringify({ nonce: proxyNonce }))
+      return
+    }
     if (path === TREZOR_SHIM_FILE) {
       if (loopbackHost(req, drivePort) === null) {
         reply(res, 403, 'cross-origin requests are not allowed')
@@ -291,7 +320,13 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
 
   driveServer.on('upgrade', (req, socket, head) => {
     const path = new URL(req.url ?? '/', 'http://bridge').pathname
-    if (path !== TREZOR_WS_ROUTE || !isSameOriginLoopback(req, drivePort)) {
+    const webAllowed = path === TREZOR_WS_ROUTE && isSameOriginLoopback(req, drivePort)
+    const proxyAllowed =
+      socksProxy !== null &&
+      path === TREZOR_SUITE_WS_PATH &&
+      allowedOrigin !== null &&
+      req.headers.origin === allowedOrigin
+    if (!webAllowed && !proxyAllowed) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       socket.destroy()
       return
@@ -324,6 +359,17 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
         reply(res, 409, submitted.detail)
         return
       }
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
+    if (path === '/allowed-origin' && req.method === 'POST') {
+      const parsed = parseStrictJson(AllowedOriginBodySchema, await readBody(req))
+      if (parsed === null) {
+        reply(res, 400, 'expected {"origin":"http://127.0.0.1:<port>"}')
+        return
+      }
+      allowedOrigin = parsed.origin
+      log(`Trezor bridge proxy allowed origin set to ${allowedOrigin}`)
       reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
       return
     }
@@ -385,12 +431,15 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
   }
 
   drivePort = await listenLoopback(driveServer)
+  if (options.socksProxy === true) {
+    socksProxy = await startLoopbackSocks5Proxy({ rewrites: new Map([[21335, drivePort]]), log })
+  }
   const { server: controlServer, port: controlPort } = await startTokenControlServer({
     token: options.token,
     onRequest: controlRoute,
   })
 
-  return {
+  const bridge: TrezorBridge = {
     drivePort,
     controlPort,
     suite,
@@ -403,8 +452,41 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       }
       await Promise.all(disconnecting)
       wss.close()
+      if (socksProxy !== null) {
+        await socksProxy.close()
+      }
       await closeServers([driveServer, controlServer])
     },
+  }
+  if (socksProxy !== null) {
+    bridge.socksPort = socksProxy.port
+  }
+  if (proxyNonce !== undefined) {
+    bridge.proxyNonce = proxyNonce
+  }
+  return bridge
+}
+
+export async function probeTrezorProxyNonce(
+  socksPort: number,
+  expectedNonce: string,
+  timeoutMs = 5_000,
+): Promise<{ ok: true } | { ok: false; detail: string }> {
+  try {
+    const res = await socks5HttpGet(socksPort, '127.0.0.1', 21335, TREZOR_PROXY_NONCE_ROUTE, timeoutMs)
+    if (res.status !== 200) {
+      return { ok: false, detail: `SOCKS5 nonce probe returned HTTP ${res.status}` }
+    }
+    const parsed = parseUnknown(ProxyNonceResponseSchema, JSON.parse(res.body))
+    if (parsed.isErr()) {
+      return { ok: false, detail: `SOCKS5 nonce probe returned invalid payload: ${res.body.slice(0, 120)}` }
+    }
+    if (parsed.unwrap().nonce !== expectedNonce) {
+      return { ok: false, detail: 'SOCKS5 nonce probe matched a different bridge instance' }
+    }
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, detail: error instanceof Error ? error.message : String(error) }
   }
 }
 
@@ -414,6 +496,7 @@ export interface TrezorBridgeControl {
   reject: () => Promise<TrezorDriveOutcome>
   pick: (decision: TrezorPickDecision) => Promise<TrezorBridgeStatus>
   takeover: () => Promise<TrezorBridgeStatus>
+  setAllowedOrigin: (origin: string) => Promise<TrezorBridgeStatus>
   screenshot: () => Promise<Buffer>
 }
 
@@ -458,6 +541,11 @@ export function trezorBridgeControl(record: BridgeRecord, timeoutMs = 120_000): 
     pick: async (decision) =>
       parseStatus(await call('/pick', { method: 'POST', body: JSON.stringify(decision) }), '/pick'),
     takeover: async () => parseStatus(await call('/takeover', { method: 'POST', body: '{}' }), '/takeover'),
+    setAllowedOrigin: async (origin) =>
+      parseStatus(
+        await call('/allowed-origin', { method: 'POST', body: JSON.stringify({ origin }) }),
+        '/allowed-origin',
+      ),
     screenshot: async () => Buffer.from(await (await call('/screenshot')).arrayBuffer()),
   }
 }

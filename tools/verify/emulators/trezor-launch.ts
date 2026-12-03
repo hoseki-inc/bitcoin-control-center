@@ -14,6 +14,7 @@ export interface TrezorLaunch {
   model: TrezorModel
   seed: EmulatorSeedName
   bridge?: TrezorBridgeRequest
+  registerInRunState?: boolean
   log?: (line: string) => void
 }
 
@@ -23,7 +24,7 @@ export interface TrezorLaunch {
  */
 export async function startTrezor(paths: RunPaths, launch: TrezorLaunch): Promise<Result<EmulatorState, string>> {
   const log = launch.log ?? console.log
-  const reserved = await reserveTrezor(paths)
+  const reserved = await reserveTrezor(paths, launch.registerInRunState !== false)
   if (reserved.isErr()) {
     return Err(reserved.unwrapErr())
   }
@@ -59,6 +60,7 @@ export async function startTrezor(paths: RunPaths, launch: TrezorLaunch): Promis
         imageRef: image.unwrap(),
         binaryPath: binary.unwrap(),
         bridge: launch.bridge,
+        registerInRunState: launch.registerInRunState,
       },
       { reservation },
     )

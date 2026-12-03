@@ -7,7 +7,7 @@ import { countAccounts, sentinelClient, signIn } from './client'
 import { SHIM_FILE, bridgeControl } from './emulators/ledger-bridge'
 import { classifyScreen, screenFromEvents } from './emulators/ledger-driver'
 import { probeTrezorHealth } from './emulators/trezor'
-import { TREZOR_SHIM_FILE, trezorBridgeControl } from './emulators/trezor-bridge'
+import { TREZOR_SHIM_FILE, probeTrezorProxyNonce, trezorBridgeControl } from './emulators/trezor-bridge'
 import { TrezorHealthSchema } from './emulators/trezor-driver'
 import {
   type EmulatorProbe,
@@ -382,6 +382,16 @@ async function probeTrezorBridge(
     }
   } catch (error) {
     problems.push(`the Trezor drive proxy did not answer: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (bridge.socksPort !== undefined) {
+    if (!portOwnershipFromSnapshot(bridge.socksPort, bridge.pid, listenersByPort, groupsByPid).owned) {
+      problems.push(`Trezor SOCKS5 proxy port ${bridge.socksPort} is not held by the Trezor bridge`)
+    } else if (record.status === 'ok' && record.value.proxyNonce !== undefined) {
+      const nonceCheck = await probeTrezorProxyNonce(bridge.socksPort, record.value.proxyNonce, 3_000)
+      if (!nonceCheck.ok) {
+        problems.push(`Trezor SOCKS5 proxy nonce probe failed: ${nonceCheck.detail}`)
+      }
+    }
   }
   return problems
 }

@@ -188,6 +188,11 @@ export const BridgeRecordSchema = z.object({
   drivePort: z.number().int().positive(),
   controlPort: z.number().int().positive(),
   token: z.string().regex(/^[0-9a-f]{64}$/),
+  socksPort: z.number().int().positive().optional(),
+  proxyNonce: z
+    .string()
+    .regex(/^[0-9a-f]{32}$/)
+    .optional(),
 })
 export type BridgeRecord = z.infer<typeof BridgeRecordSchema>
 
@@ -215,6 +220,7 @@ export const EmulatorStateSchema = z
       port: z.number().int().positive(),
       url: z.string().url(),
       controlPort: z.number().int().positive(),
+      socksPort: z.number().int().positive().optional(),
       /** The mode it started in; a manual press or reject turns auto-approve off, which only the bridge knows. */
       mode: z.enum(['manual', 'auto']),
     }).optional(),

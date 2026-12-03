@@ -1132,7 +1132,7 @@ describe('round-runner helpers', () => {
   it('defines a journey ceiling in RECIPE_CEILING_MS for every planned recipe', () => {
     const plan = buildRoundPlan('c8-check', loadMappedRecipeIds())
     const ceilingEntries = new Map<string, number>(Object.entries(RECIPE_CEILING_MS))
-    assert.equal(plan.length, 84)
+    assert.equal(plan.length, 85)
     for (const item of plan) {
       const ceiling = ceilingEntries.get(item.recipe)
       assert.ok(

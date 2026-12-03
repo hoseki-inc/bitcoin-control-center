@@ -57,9 +57,14 @@ import {
   runStaleProcessExercise,
   runUnconfirmedStopExercise,
 } from './round-drivers/recipes-ledger'
-import { runAddTrezorRecipe, runHardwareTestPageTrezorRecipe } from './round-drivers/recipes-trezor'
+import {
+  runAddTrezorRecipe,
+  runHardwareTestPageTrezorRecipe,
+  runPackagedSignTrezorRecipe,
+} from './round-drivers/recipes-trezor'
 import {
   LEDGER_MAPPED_RECIPES,
+  PACKAGED_EMULATOR_RECIPES,
   TREZOR_MAPPED_RECIPES,
   getStandardDriver,
   launchSpecForMappedRecipe,
@@ -1827,6 +1832,7 @@ export const RECIPE_CEILING_MS = {
   'onboarding-server-public': DEFAULT_JOURNEY_CEILING_MS,
   'onboarding-server-tor': 240_000,
   'packaged-smoke': 270_000,
+  'packaged-sign-trezor': 300_000,
   'pending-claim-resume': DEFAULT_JOURNEY_CEILING_MS,
   'pin-lock': 210_000,
   'pin-reset': DEFAULT_JOURNEY_CEILING_MS,
@@ -2394,6 +2400,33 @@ async function executePlannedRun(
             await runHelperChecked(['doctor', '--run', runId], helperOpts())
             doctorPassed = true
           }
+        } else if (PACKAGED_EMULATOR_RECIPES.has(recipe)) {
+          const spec = launchSpecForMappedRecipe(recipe, appBundle)
+          const launchArgs = ['launch', ...spec.flags, '--run', runId]
+          const launchOut = await runHelperChecked(launchArgs, helperOpts())
+          log(launchOut.trim())
+          snapshotRun()
+          await runHelperChecked(['seed', '--run', runId], helperOpts())
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          await runHelperChecked(['evidence', 'start', '--run', runId], helperOpts())
+          const exCtx = {
+            runId,
+            driveUrl: '',
+            log,
+            onSpawn,
+            onBrowser: tracker.onBrowser,
+            onBrowserClosed: tracker.onBrowserClosed,
+            onTrackRunState: snapshotRun,
+            onRecipeCompleted: disarm,
+            journeyBudget: { startedAtMs: journeyStartedAtMs, timeoutMs: runWatchdogMs },
+          }
+          if (recipe === 'packaged-sign-trezor') {
+            await runPackagedSignTrezorRecipe(exCtx)
+          } else {
+            throw new Error(`Unhandled packaged emulator recipe: ${recipe}`)
+          }
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          doctorPassed = true
         } else if (TREZOR_MAPPED_RECIPES.has(recipe)) {
           const launchFlags = buildTrezorLaunchArgs(recipe, runId, appBundle)
           const launchOut = await runHelperChecked(launchFlags, helperOpts())

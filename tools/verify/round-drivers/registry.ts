@@ -21,6 +21,8 @@ export const LEDGER_MAPPED_RECIPES = new Set(['add-ledger', 'hardware-test-page'
 
 export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor', 'add-trezor'])
 
+export const PACKAGED_EMULATOR_RECIPES = new Set(['packaged-sign-trezor'])
+
 const DESKTOP_WEB_RECIPES = new Set([
   'settings-electrum',
   'settings-statement-source',
@@ -36,6 +38,7 @@ const ELECTRON_RECIPES = new Set([
   'onboarding-server-tor',
   'statement-pdf-download',
   'desktop-shell',
+  'packaged-sign-trezor',
 ])
 
 const PIN_RECIPES = new Set(['pin-lock', 'settings-security', 'pin-reset'])
@@ -94,7 +97,7 @@ export function launchSpecForMappedRecipe(recipeId: string, appBundle?: string):
   if (LEDGER_MAPPED_RECIPES.has(recipeId)) {
     flags.push('--emulator', 'ledger', '--ledger-model', 'flex')
   }
-  if (TREZOR_MAPPED_RECIPES.has(recipeId)) {
+  if (TREZOR_MAPPED_RECIPES.has(recipeId) || recipeId === 'packaged-sign-trezor') {
     flags.push('--emulator', 'trezor', '--trezor-model', 'safe5')
     if (recipeId === 'hardware-test-page-trezor') {
       flags.push('--auto-approve')
@@ -113,5 +116,10 @@ export function getStandardDriver(recipeId: string): RecipeDriverFn | undefined 
 }
 
 export function hasDriverForMappedRecipe(recipeId: string): boolean {
-  return LEDGER_MAPPED_RECIPES.has(recipeId) || TREZOR_MAPPED_RECIPES.has(recipeId) || STANDARD_RECIPE_MAP.has(recipeId)
+  return (
+    LEDGER_MAPPED_RECIPES.has(recipeId) ||
+    TREZOR_MAPPED_RECIPES.has(recipeId) ||
+    PACKAGED_EMULATOR_RECIPES.has(recipeId) ||
+    STANDARD_RECIPE_MAP.has(recipeId)
+  )
 }
