@@ -584,10 +584,14 @@ export function bridgeRecordFile(paths: RunPaths): string {
 }
 
 export const UnresolvedTrezorBridgeSchema = z.object({
+  name: z.literal('trezor-bridge'),
   pid: z.number().int().positive(),
+  startedAt: z.string().nullable(),
   detail: z.string(),
   recordedAt: z.string(),
 })
+
+export type UnresolvedTrezorBridgeRecord = z.infer<typeof UnresolvedTrezorBridgeSchema>
 
 export function trezorBridgeRecordFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-bridge.json')
@@ -595,6 +599,42 @@ export function trezorBridgeRecordFile(paths: RunPaths): string {
 
 export function unresolvedTrezorBridgeFile(paths: RunPaths): string {
   return join(paths.runDir, 'trezor-bridge-unresolved.json')
+}
+
+export async function resolveUnresolvedTrezorBridge(
+  paths: RunPaths,
+  deps: {
+    stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
+    probeStartTime?: (pid: number) => string | null
+  } = {},
+): Promise<{ ok: true; stopped?: RecordedProcess } | { ok: false; error: string }> {
+  const file = unresolvedTrezorBridgeFile(paths)
+  const record = readJsonFile(UnresolvedTrezorBridgeSchema, file)
+  if (record.status === 'missing') {
+    return { ok: true }
+  }
+  if (record.status === 'invalid') {
+    return { ok: false, error: `trezor-bridge recovery record is unreadable (${invalidMessage(record)})` }
+  }
+  const { name, pid, startedAt } = record.value
+  if (startedAt === null) {
+    const alive = (deps.probeStartTime ?? processStartTime)(pid)
+    if (alive === null) {
+      rmSync(file, { force: true })
+      return { ok: true }
+    }
+    return {
+      ok: false,
+      error: `trezor-bridge (unresolved PID ${pid}): start time was not captured, refusing to signal a potentially reused PID`,
+    }
+  }
+  const recorded: RecordedProcess = { name, pid, startedAt }
+  const outcome = await (deps.stopProcess ?? stopProcess)(recorded)
+  if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+    return { ok: false, error: `trezor-bridge (unresolved PID ${pid}): ${outcome.detail}` }
+  }
+  rmSync(file, { force: true })
+  return { ok: true, stopped: recorded }
 }
 
 /** Where a Trezor emulator's container token and API port are stored, readable only by this user. */
@@ -2509,7 +2549,7 @@ export async function discardContainer(
 
 export interface CleanupDeps {
   stopProcess?: (recorded: RecordedProcess) => Promise<StopOutcome>
-  stopOwnGroup?: typeof stopOwnGroup
+  probeStartTime?: (pid: number) => string | null
   removeContainer?: (containerId: string, daemon: DockerDaemon | undefined) => ContainerRemoveResult
   docker?: DockerCommandRunner
   evidenceRoot?: string
@@ -2613,23 +2653,15 @@ async function cleanupLocked(paths: RunPaths, tracking: RunTracking, deps: Clean
       }
     }
   }
-  const unresolvedFile = unresolvedTrezorBridgeFile(paths)
-  const unresolvedBridge = readJsonFile(UnresolvedTrezorBridgeSchema, unresolvedFile)
-  if (unresolvedBridge.status === 'invalid') {
+  const unresolvedBridge = await resolveUnresolvedTrezorBridge(paths, {
+    stopProcess: stop,
+    probeStartTime: deps.probeStartTime,
+  })
+  if (!unresolvedBridge.ok) {
     trezorBridgeUnresolved = true
-    errors.push(
-      `trezor-bridge recovery record is unreadable (${invalidMessage(unresolvedBridge)}); keeping ${paths.runDir}`,
-    )
-  } else if (unresolvedBridge.status === 'ok') {
-    const stoppedUnresolved = await (deps.stopOwnGroup ?? stopOwnGroup)(unresolvedBridge.value.pid)
-    if (stoppedUnresolved.isErr()) {
-      trezorBridgeUnresolved = true
-      errors.push(
-        `trezor-bridge (unresolved PID ${unresolvedBridge.value.pid}): ${stoppedUnresolved.unwrapErr()}; keeping ${paths.runDir}`,
-      )
-    } else {
-      rmSync(unresolvedFile, { force: true })
-    }
+    errors.push(`${unresolvedBridge.error}; keeping ${paths.runDir}`)
+  } else if (unresolvedBridge.stopped !== undefined) {
+    confirmedStopped.push(unresolvedBridge.stopped)
   }
   const removal = removeRunContainers(paths, tracking, {
     select: (name) =>

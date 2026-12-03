@@ -56,6 +56,7 @@ import {
   removeRunContainers,
   requireJsonFile,
   reservationOwnerAlive,
+  resolveUnresolvedTrezorBridge,
   runPaths,
   selectRunId,
   stopRecordedGroups,
@@ -129,6 +130,12 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
     return [
       `${unresolved.map(({ recorded, detail }) => `${recorded.name} (PID ${recorded.pid}): ${detail}`).join('; ')}; nothing else was removed. Stop it, then run emulator stop again.`,
     ]
+  }
+  if (device === 'trezor') {
+    const unresolvedRecovery = await resolveUnresolvedTrezorBridge(paths)
+    if (!unresolvedRecovery.ok) {
+      return [`${unresolvedRecovery.error}; nothing else was removed. Stop it, then run emulator stop again.`]
+    }
   }
   if (device === 'ledger') {
     rmSync(bridgeRecordFile(paths), { force: true })

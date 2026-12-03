@@ -302,6 +302,11 @@ export interface LowHeadroomJourney {
   headroomPct: number
 }
 
+export function buildTrezorLaunchArgs(recipe: string, runId: string, appBundle?: string): string[] {
+  const spec = launchSpecForMappedRecipe(recipe, appBundle)
+  return ['launch', ...spec.flags, '--run', runId]
+}
+
 export const DEFAULT_TREZOR_CONCURRENCY = 3
 
 export interface RoundOptions {
@@ -2390,16 +2395,7 @@ async function executePlannedRun(
             doctorPassed = true
           }
         } else if (TREZOR_MAPPED_RECIPES.has(recipe)) {
-          const launchFlags = [
-            'launch',
-            '--emulator',
-            'trezor',
-            '--trezor-model',
-            'safe5',
-            '--auto-approve',
-            '--run',
-            runId,
-          ]
+          const launchFlags = buildTrezorLaunchArgs(recipe, runId, appBundle)
           const launchOut = await runHelperChecked(launchFlags, helperOpts())
           log(launchOut.trim())
           snapshotRun()

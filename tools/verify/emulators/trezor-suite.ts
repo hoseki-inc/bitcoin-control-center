@@ -480,9 +480,9 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       if (msg.type === CORE_CALL_CANCEL) {
         const cancelParsed = msg.payload === undefined ? null : parseUnknown(CancelPayloadSchema, msg.payload)
         const targetCallId = cancelParsed?.isOk() === true ? cancelParsed.unwrap().callId : undefined
+        const activeTargetId = activeCall?.callId ?? activeCall?.id
         const matchesActive =
-          activeCall?.socketId === socketId &&
-          (targetCallId === undefined || activeCall.id === targetCallId || activeCall.callId === targetCallId)
+          activeCall?.socketId === socketId && (targetCallId === undefined || activeTargetId === targetCallId)
         if (matchesActive) {
           const cancelErr = await cancelActiveCall()
           if (cancelErr !== null) {

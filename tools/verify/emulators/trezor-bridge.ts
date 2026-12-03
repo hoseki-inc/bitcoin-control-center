@@ -184,16 +184,31 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
             const classified = classifyTrezorScreen(screen)
             if (classified.kind === 'review' || classified.kind === 'confirm') {
               try {
+                const yieldState = { toManual: false }
                 const outcome = await driveTrezorPrompt(api, 'approve', {
                   ...options.driveOptions,
-                  shouldContinue: () =>
-                    !state.closed &&
-                    currentMode() === 'auto' &&
-                    promptCallSeq === callSeq &&
-                    promptCallsInFlight > 0 &&
-                    autoStoppedForSeq !== callSeq,
+                  shouldContinue: () => {
+                    if (
+                      manualInFlight.size > 0 &&
+                      !latchedManual &&
+                      !state.closed &&
+                      promptCallSeq === callSeq &&
+                      promptCallsInFlight > 0 &&
+                      autoStoppedForSeq !== callSeq
+                    ) {
+                      yieldState.toManual = true
+                      return false
+                    }
+                    return (
+                      !state.closed &&
+                      currentMode() === 'auto' &&
+                      promptCallSeq === callSeq &&
+                      promptCallsInFlight > 0 &&
+                      autoStoppedForSeq !== callSeq
+                    )
+                  },
                 })
-                if (outcome.kind === 'stopped' && manualInFlight.size === 0) {
+                if (outcome.kind === 'stopped' && !yieldState.toManual) {
                   autoStoppedForSeq = callSeq
                 }
                 const summary =

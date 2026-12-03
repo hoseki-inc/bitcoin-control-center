@@ -448,12 +448,20 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
 
     await page.getByRole('button', { name: 'Retry', exact: true }).click()
     await page.waitForLoadState('load')
+    await assertTrezorMarker(page, driveUrl)
     await advanceSigningToProveControl(page)
+    const callsBeforeResign = (await safe5Control.status()).calls.length
     await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
     await waitForTrezorPrompt(runId, helperOpts)
     await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
 
     await page.waitForURL(new RegExp(`/accounts/verify/receipt/${safe5ClaimId}`), { timeout: 30_000 })
+    const resignCalls = (await safe5Control.status()).calls.slice(callsBeforeResign)
+    assert.equal(
+      resignCalls.some((c) => c.method === 'signMessage' && c.success === true),
+      true,
+      `Expected successful signMessage in bridge call log after Retry, got ${JSON.stringify(resignCalls)}`,
+    )
     await page.getByText('Trezor Verified!', { exact: true }).waitFor({ state: 'visible', timeout: 20_000 })
     await page.getByText('0.12000000').waitFor({ state: 'visible', timeout: 10_000 })
     await snap('safe5-verified')

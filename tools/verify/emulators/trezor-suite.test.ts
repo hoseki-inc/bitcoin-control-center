@@ -281,6 +281,37 @@ describe('trezor-suite stand-in', () => {
     assert.equal(cancelCalls(), 0)
   })
 
+  it('does not match transport envelope id when an explicit application callId is present on the same socket', async () => {
+    const mode: ModeHolder = { current: 'manual' }
+    const { api } = makeFakeTrezorApi()
+    const suite = createTrezorSuite({ api, mode: () => mode.current })
+
+    const pickP = suite.handleMessage(
+      JSON.stringify({
+        id: '42',
+        type: CORE_CALL,
+        payload: { method: 'selectAccount', coin: 'btc', callId: 'app-99' },
+      }),
+      'sock-a',
+    )
+    assert.equal(suite.awaitingPick(), true)
+
+    await suite.handleMessage(
+      JSON.stringify({ id: 'c-env', type: CORE_CALL_CANCEL, payload: { callId: '42' } }),
+      'sock-a',
+    )
+    assert.equal(suite.awaitingPick(), true)
+
+    await suite.handleMessage(
+      JSON.stringify({ id: 'c-app', type: CORE_CALL_CANCEL, payload: { callId: 'app-99' } }),
+      'sock-a',
+    )
+    const cancelled = await pickP
+    assert.ok(cancelled !== null)
+    assert.equal(cancelled.success, false)
+    assert.equal(cancelled.error?.code, 'Method_Cancel')
+  })
+
   it('returns Method_Cancel and logs failure when a cancelled device call resolves anyway', async () => {
     let releaseCall: () => void = () => {}
     let markStarted: () => void = () => {}

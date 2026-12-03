@@ -75,6 +75,7 @@ import {
   auditGlobalLeftovers,
   auditPerRunCleanup,
   awaitLaneAdmission,
+  buildTrezorLaunchArgs,
   closeBrowserBounded,
   createLiveStageState,
   createStallProbe,
@@ -1140,6 +1141,24 @@ describe('round-runner helpers', () => {
       )
       assert.equal(watchdogTimeoutFor(item.recipe), ceiling)
     }
+  })
+
+  it('derives Trezor-lane launch args from registry so add-trezor launches manual and hardware-test-page-trezor launches auto', () => {
+    const addTrezorArgs = buildTrezorLaunchArgs('add-trezor', 'r-add')
+    assert.deepEqual(addTrezorArgs, ['launch', '--emulator', 'trezor', '--trezor-model', 'safe5', '--run', 'r-add'])
+    assert.equal(addTrezorArgs.includes('--auto-approve'), false)
+
+    const detailsArgs = buildTrezorLaunchArgs('hardware-test-page-trezor', 'r-details')
+    assert.deepEqual(detailsArgs, [
+      'launch',
+      '--emulator',
+      'trezor',
+      '--trezor-model',
+      'safe5',
+      '--auto-approve',
+      '--run',
+      'r-details',
+    ])
   })
 
   it('bounds helper steps per command, logs phase lines, and kills a stuck helper naming the step and in-flight child', async () => {

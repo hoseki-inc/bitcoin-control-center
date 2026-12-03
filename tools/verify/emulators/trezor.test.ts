@@ -5,16 +5,19 @@ import { join } from 'node:path'
 import { Err, Ok } from '@hoseki/packages/result'
 import { describe, it } from 'vitest'
 import { EMULATOR_PRIMARY, EMULATOR_SECONDARY } from '../emulator-seeds'
-import type { CommandResult } from '../process'
+import { ChildEnv, type CommandResult, runAsync, spawnDetached, verifyHelperEnv } from '../process'
 import {
   BridgeRecordSchema,
   type DockerCommandRunner,
   type DockerDaemon,
   type EmulatorState,
+  REPO_ROOT,
   type RunPaths,
   type RunState,
   TrezorAgentRecordSchema,
   cleanupRunResources,
+  isOurProcess,
+  processStartTime,
   readContainersFile,
   readJsonFile,
   readReservation,
@@ -23,6 +26,7 @@ import {
   trackContainers,
   trezorAgentRecordFile,
   trezorBridgeRecordFile,
+  unresolvedTrezorBridgeFile,
   withRunLock,
   writeJson,
 } from '../run'
@@ -685,7 +689,11 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
           launchBridge: async () =>
             Err({
               message: 'bridge startup failed',
-              unresolvedBridge: { pid: 99991, detail: 'still running after SIGTERM' },
+              unresolvedBridge: {
+                pid: 99991,
+                startedAt: 'Tue Jan  1 00:00:00 2026',
+                detail: 'still running after SIGTERM',
+              },
             }),
         },
       )
@@ -700,8 +708,8 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       assert.equal(containersAfter.value.length, 1)
 
       const blockedCleanup = await cleanupRunResources(paths, {
-        stopProcess: async () => ({ state: 'stopped' }),
-        stopOwnGroup: async () => Err('process group 99991 still running'),
+        stopProcess: async (rec) =>
+          rec.pid === 99991 ? { state: 'still-running', detail: 'refused SIGTERM' } : { state: 'stopped' },
         removeContainer: () => {
           throw new Error('cleanup must not remove container while unresolved bridge is still running')
         },
@@ -715,8 +723,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       )
 
       const clearedCleanup = await cleanupRunResources(paths, {
-        stopProcess: async () => ({ state: 'stopped' }),
-        stopOwnGroup: async () => Ok(undefined),
+        stopProcess: async () => ({ state: 'not-running' }),
         removeContainer: (cid) => ({ containerId: cid, removed: true, detail: 'removed container' }),
         log: () => undefined,
       })
@@ -725,6 +732,97 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
       assert.equal(clearedCleanup.removedRunDir, true)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('never signals a reused PID on unresolved bridge cleanup or when start time is null, and blocks emulator stop', async () => {
+    const stopRunId = `trezor-unresolved-pid-reuse-${process.pid}-${Date.now()}`
+    const paths = runPaths(stopRunId)
+    mkdirSync(paths.runDir, { recursive: true })
+    const decoy = spawnDetached(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      env: ChildEnv.with(),
+      stdio: 'ignore',
+    })
+    assert.ok(decoy.pid !== undefined)
+    const decoyStartedAt = processStartTime(decoy.pid)
+    assert.ok(decoyStartedAt !== null)
+    const decoyRec = { name: 'decoy', pid: decoy.pid, startedAt: decoyStartedAt }
+    try {
+      writeJson(paths.containersFile, [
+        {
+          name: 'emulator:trezor',
+          containerId: CID,
+          image: 'img',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          daemon: DAEMON,
+        },
+      ])
+      writeJson(
+        unresolvedTrezorBridgeFile(paths),
+        {
+          name: 'trezor-bridge',
+          pid: decoy.pid,
+          startedAt: null,
+          detail: 'start time could not be read',
+          recordedAt: new Date().toISOString(),
+        },
+        0o600,
+      )
+
+      const stopRes = await runAsync(
+        join(REPO_ROOT, '.agents/skills/verify-control-center/helpers/verify'),
+        ['emulator', 'stop', '--device', 'trezor', '--run', stopRunId],
+        {
+          cwd: REPO_ROOT,
+          env: verifyHelperEnv(),
+        },
+      )
+      assert.notEqual(stopRes.code, 0)
+      assert.match(`${stopRes.stdout}\n${stopRes.stderr}`, /refusing to signal/)
+      assert.equal(isOurProcess(decoyRec), true)
+      assert.equal(existsSync(unresolvedTrezorBridgeFile(paths)), true)
+      const stillTracked = readContainersFile(paths)
+      assert.equal(stillTracked.status, 'ok')
+      assert.equal(stillTracked.value.length, 1)
+
+      const blockedCleanup = await cleanupRunResources(paths, {
+        removeContainer: () => {
+          throw new Error(
+            'cleanup must not remove container when unresolved bridge start time is null and PID is alive',
+          )
+        },
+        log: () => undefined,
+      })
+      assert.equal(blockedCleanup.ok, false)
+      assert.equal(isOurProcess(decoyRec), true)
+      assert.equal(existsSync(unresolvedTrezorBridgeFile(paths)), true)
+
+      writeJson(
+        unresolvedTrezorBridgeFile(paths),
+        {
+          name: 'trezor-bridge',
+          pid: decoy.pid,
+          startedAt: 'Mon Jan  1 00:00:00 1990',
+          detail: 'stale snapshot of reused PID',
+          recordedAt: new Date().toISOString(),
+        },
+        0o600,
+      )
+      const reusedCleanup = await cleanupRunResources(paths, {
+        removeContainer: (cid) => ({ containerId: cid, removed: true, detail: 'removed container' }),
+        log: () => undefined,
+      })
+      assert.equal(reusedCleanup.ok, true)
+      assert.equal(reusedCleanup.removedContainers.length, 1)
+      assert.equal(reusedCleanup.removedRunDir, true)
+      assert.equal(isOurProcess(decoyRec), true)
+    } finally {
+      try {
+        process.kill(-decoy.pid, 'SIGTERM')
+      } catch {
+        // already exited
+      }
+      rmSync(paths.runDir, { recursive: true, force: true })
     }
   })
 

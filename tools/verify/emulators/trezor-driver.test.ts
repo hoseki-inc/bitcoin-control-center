@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
 import { describe, it } from 'vitest'
+import { ChildEnv, runCommandResult } from '../process'
+import { REPO_ROOT } from '../run'
 import {
   type TrezorAgentApi,
   type TrezorButton,
@@ -818,5 +821,66 @@ describe('trezor-driver layout classification and prompt driving', () => {
     const badCrc = buildRgba1x1(Buffer.from([0, 255, 0, 0, 255]))
     badCrc[badCrc.byteLength - 1] = (badCrc[badCrc.byteLength - 1] ?? 0) ^ 0xff
     assert.match(validatePng(badCrc) ?? '', /PNG CRC mismatch/)
+  })
+
+  it('agent.py cancel returns ok=false when wire_lock stays held on Homescreen and ok=true when idle', () => {
+    const agentPath = join(REPO_ROOT, 'tools/verify/emulators/trezor-image/agent.py')
+    const pyScript = `
+import importlib.util, json, sys, types
+
+class _FakeEnum:
+    SPENDADDRESS = 0
+    SPENDMULTISIG = 1
+    SPENDWITNESS = 2
+    SPENDP2SHWITNESS = 3
+    SPENDTAPROOT = 4
+
+trezorlib = types.ModuleType("trezorlib")
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "tools", "transport", "transport.udp", "client"):
+    mod = types.ModuleType(f"trezorlib.{sub}")
+    sys.modules[f"trezorlib.{sub}"] = mod
+    setattr(trezorlib, sub.split(".")[-1], mod)
+sys.modules["trezorlib"] = trezorlib
+sys.modules["trezorlib.messages"].InputScriptType = _FakeEnum
+sys.modules["trezorlib.tools"].parse_path = lambda p: []
+sys.modules["trezorlib.client"].AppManifest = object
+sys.modules["trezorlib.client"].TrezorClient = object
+sys.modules["trezorlib.client"].get_client = lambda **kw: None
+sys.modules["trezorlib.debuglink"].DebugLink = object
+sys.modules["trezorlib.transport.udp"].UdpTransport = object
+sys.modules["trezorlib.exceptions"].Cancelled = Exception
+sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+class _FakeLayout:
+    def layout_type(self): return "Delizia"
+    def main_component(self): return "Homescreen"
+    def title(self): return ""
+    def subtitle(self): return ""
+    def text_content(self): return ""
+    def all_components(self): return ["Homescreen"]
+    def page_count(self): return 1
+
+class _FakeDebug:
+    def read_layout(self): return _FakeLayout()
+
+rt = agent.EmulatorRuntime.__new__(agent.EmulatorRuntime)
+rt.wire_lock = agent.threading.Lock()
+rt.debug_lock = agent.threading.Lock()
+rt.last_button_request_code = None
+rt.debug = _FakeDebug()
+rt.wire_lock.acquire()
+held = rt.cancel()
+rt.wire_lock.release()
+released = rt.cancel()
+print(json.dumps({"held": held["ok"], "released": released["ok"]}))
+`
+    const res = runCommandResult('python3', ['-c', pyScript, agentPath], { env: ChildEnv.with(), timeoutMs: 10_000 })
+    assert.equal(res.status, 0, res.stderr)
+    const parsed: unknown = JSON.parse(res.stdout.trim())
+    assert.deepEqual(parsed, { held: false, released: true })
   })
 })

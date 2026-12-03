@@ -1086,7 +1086,7 @@ describe('trezor-bridge', () => {
     }
   })
 
-  it('resumes auto-approve when a queued manual press lands zero inputs on an unknown screen', async () => {
+  it('keeps auto-approve stopped for the call on an unexpected successor even while a manual press is queued', async () => {
     const sentinel = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' })
       res.end('<html><head></head><body>ok</body></html>')
@@ -1122,6 +1122,110 @@ describe('trezor-bridge', () => {
           return current
         }
         current = IDLE_LAYOUT
+        return current
+      },
+      signMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCall = resolve
+        })
+        return { address: 'bc1q', signature: 'c2ln', signature_hex: '736967' }
+      },
+    })
+    const bridge = await startTrezorBridge({
+      target: `http://127.0.0.1:${sentinelPort}`,
+      agentUrl: 'http://127.0.0.1:1',
+      agentToken: 'unused',
+      model: 'safe5',
+      mode: 'auto',
+      token: 'bridge-secret',
+      shim: '',
+      api,
+      pollMs: 20,
+      driveOptions: { stepTimeoutMs: 200, pollMs: 15, waitPromptMs: 100 },
+      log: () => {},
+    })
+    try {
+      const control = trezorBridgeControl({
+        pid: 1,
+        drivePort: bridge.drivePort,
+        controlPort: bridge.controlPort,
+        token: 'bridge-secret',
+      })
+      const callP = bridge.suite.handleMessage(
+        JSON.stringify({
+          id: 'unexpected-successor',
+          type: CORE_CALL,
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'fail-closed' },
+        }),
+        's1',
+      )
+      await firstPressHit
+      const manualP = control.press()
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20)
+      })
+      releaseFirstPress()
+      const manualOutcome = await manualP
+      assert.equal(manualOutcome.kind, 'stopped')
+      assert.equal((await control.status()).mode, 'auto')
+      current = CONFIRM_LAYOUT
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 120)
+      })
+      assert.deepEqual(buttons, ['next'])
+      releaseCall()
+      await callP
+    } finally {
+      await bridge.close()
+      await closeServers([sentinel])
+    }
+  })
+
+  it('resumes auto-approve after an intentional yield to a queued manual press that lands zero inputs', async () => {
+    const sentinel = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>ok</body></html>')
+    })
+    const sentinelPort = await listenLoopback(sentinel)
+    const UNKNOWN_LAYOUT: TrezorLayout = {
+      layout_type: 'Delizia',
+      main_component: 'UnknownCustomScreen',
+      title: '',
+      subtitle: '',
+      text_content: '',
+      all_components: ['UnknownCustomScreen'],
+      page_count: 1,
+    }
+    let current = REVIEW_LAYOUT
+    const buttons: string[] = []
+    let releaseFirstPress: () => void = () => {}
+    let markFirstPress: () => void = () => {}
+    const firstPressHit = new Promise<void>((resolve) => {
+      markFirstPress = resolve
+    })
+    let screenReadsAfterConfirm = 0
+    let releaseCall: () => void = () => {}
+    const { api } = makeBridgeApi({
+      screen: async () => {
+        if (current === CONFIRM_LAYOUT && buttons.length === 1) {
+          screenReadsAfterConfirm += 1
+          if (screenReadsAfterConfirm === 2) {
+            return UNKNOWN_LAYOUT
+          }
+        }
+        return current
+      },
+      press: async (btn) => {
+        buttons.push(btn)
+        if (btn === 'next') {
+          markFirstPress()
+          await new Promise<void>((resolve) => {
+            releaseFirstPress = resolve
+          })
+          current = CONFIRM_LAYOUT
+          return current
+        }
+        current = IDLE_LAYOUT
         releaseCall()
         return current
       },
@@ -1154,9 +1258,9 @@ describe('trezor-bridge', () => {
       })
       const callP = bridge.suite.handleMessage(
         JSON.stringify({
-          id: 'resume-auto',
+          id: 'intentional-yield',
           type: CORE_CALL,
-          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'resume' },
+          payload: { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'yield' },
         }),
         's1',
       )
@@ -1169,7 +1273,6 @@ describe('trezor-bridge', () => {
       const manualOutcome = await manualP
       assert.equal(manualOutcome.kind, 'stopped')
       assert.equal((await control.status()).mode, 'auto')
-      current = CONFIRM_LAYOUT
       const reply = await callP
       assert.equal(reply?.success, true)
       assert.deepEqual(buttons, ['next', 'yes'])

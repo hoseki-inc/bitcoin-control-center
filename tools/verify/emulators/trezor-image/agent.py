@@ -570,7 +570,7 @@ class EmulatorRuntime:
                     if before.get("main_component") != "Homescreen":
                         break
                 if before.get("main_component") == "Homescreen":
-                    return {"ok": True, "screen": before}
+                    return {"ok": not self.wire_lock.locked(), "screen": before}
             before_fp = self._layout_fingerprint(before)
             self.debug.press_no(wait=False)
             after = self._wait_layout_change(before_fp, timeout_s=3.0)

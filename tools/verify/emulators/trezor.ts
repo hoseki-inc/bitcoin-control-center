@@ -306,7 +306,7 @@ export interface StagedTrezorBridge {
 
 export interface LaunchTrezorBridgeError {
   message: string
-  unresolvedBridge?: { pid: number; detail: string }
+  unresolvedBridge?: { pid: number; startedAt: string | null; detail: string }
 }
 
 function unlinkCanonicalBridgeIfOwned(paths: RunPaths, pid: number): void {
@@ -387,10 +387,16 @@ export async function launchTrezorBridge(
   }
   let knownBridge: RecordedProcess | null = null
   let journaled = false
-  const recordUnresolvedBridge = (unresolvedPid: number, reason: string): void => {
+  const recordUnresolvedBridge = (unresolvedPid: number, unresolvedStartedAt: string | null, reason: string): void => {
     writeJson(
       unresolvedTrezorBridgeFile(paths),
-      { pid: unresolvedPid, detail: reason, recordedAt: new Date().toISOString() },
+      {
+        name: 'trezor-bridge',
+        pid: unresolvedPid,
+        startedAt: unresolvedStartedAt,
+        detail: reason,
+        recordedAt: new Date().toISOString(),
+      },
       0o600,
     )
   }
@@ -399,20 +405,20 @@ export async function launchTrezorBridge(
       const outcome = await stopProcess(knownBridge)
       if (outcome.state === 'unknown' || outcome.state === 'still-running') {
         if (!journaled) {
-          recordUnresolvedBridge(pid, outcome.detail)
+          recordUnresolvedBridge(pid, knownBridge.startedAt, outcome.detail)
         }
         return Err({
           message: `${detail}; bridge (PID ${pid}) could not be confirmed stopped (${outcome.detail}), so recovery state is kept`,
-          unresolvedBridge: { pid, detail: outcome.detail },
+          unresolvedBridge: { pid, startedAt: knownBridge.startedAt, detail: outcome.detail },
         })
       }
     } else {
       const stopped = await stopOwnGroup(pid)
       if (stopped.isErr()) {
-        recordUnresolvedBridge(pid, stopped.unwrapErr())
+        recordUnresolvedBridge(pid, null, stopped.unwrapErr())
         return Err({
           message: `${detail}; its process group ${pid} could not be confirmed stopped (${stopped.unwrapErr()}), so recovery state is kept`,
-          unresolvedBridge: { pid, detail: stopped.unwrapErr() },
+          unresolvedBridge: { pid, startedAt: null, detail: stopped.unwrapErr() },
         })
       }
     }
@@ -534,12 +540,18 @@ async function startReserved(
 
   const rollback = async (
     reason: string,
-    unresolvedBridge?: { pid: number; detail: string },
+    unresolvedBridge?: { pid: number; startedAt: string | null; detail: string },
   ): Promise<Result<EmulatorState, string>> => {
     if (unresolvedBridge !== undefined) {
       writeJson(
         unresolvedTrezorBridgeFile(paths),
-        { pid: unresolvedBridge.pid, detail: unresolvedBridge.detail, recordedAt: new Date().toISOString() },
+        {
+          name: 'trezor-bridge',
+          pid: unresolvedBridge.pid,
+          startedAt: unresolvedBridge.startedAt,
+          detail: unresolvedBridge.detail,
+          recordedAt: new Date().toISOString(),
+        },
         0o600,
       )
       return Err(
@@ -549,6 +561,17 @@ async function startReserved(
     if (stagedBridge !== undefined) {
       const outcome = await stopBridge(stagedBridge.state)
       if (outcome.state === 'unknown' || outcome.state === 'still-running') {
+        writeJson(
+          unresolvedTrezorBridgeFile(paths),
+          {
+            name: 'trezor-bridge',
+            pid: stagedBridge.state.pid,
+            startedAt: stagedBridge.state.startedAt,
+            detail: outcome.detail,
+            recordedAt: new Date().toISOString(),
+          },
+          0o600,
+        )
         return Err(
           `${reason}; could not confirm Trezor bridge (PID ${stagedBridge.state.pid}) stopped (${outcome.detail}), so container ${containerId} and recovery records are kept; run ${HELPER} cleanup`,
         )

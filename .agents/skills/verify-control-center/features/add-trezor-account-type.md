@@ -12,7 +12,7 @@ Proves: `account-type`
 
 ## Driving it with the browser
 
-Preconditions: a fresh run launched with `helpers/verify launch --emulator trezor --trezor-model safe5 --seed primary --run <run-id>`, seeded, doctor passing. Run `helpers/verify evidence start --run <run-id>` and `helpers/verify evidence begin add-trezor-account-type --run <run-id>` before driving the browser. Open the app at the `open:` drive URL and confirm `window.__bccVerifyTrezor` and zero requests to `trezor.io` / `*.trezor.io`.
+Preconditions: a fresh run launched with `helpers/verify launch --emulator trezor --trezor-model safe5 --emulator-seed primary --run <run-id>`, seeded, doctor passing. Run `helpers/verify evidence start --run <run-id>` and `helpers/verify evidence begin add-trezor-account-type --run <run-id>` before driving the browser. Open the app at the `open:` drive URL and confirm `window.__bccVerifyTrezor` and zero requests to `trezor.io` / `*.trezor.io`.
 
 Steps:
 
@@ -22,5 +22,5 @@ Steps:
 
 ## Gotchas
 
-- The `primary` seed (`--seed primary`) is required here because `secondary` is only funded on `m/84'`, whereas `primary` is funded on `m/84'` (0.20 BTC), `m/49'` (0.15 BTC), and `m/44'` (0.05 BTC).
+- The `primary` seed (`--emulator-seed primary`) is required here because `secondary` is only funded on `m/84'`, whereas `primary` is funded on `m/84'` (0.20 BTC), `m/49'` (0.15 BTC), and `m/44'` (0.05 BTC).
 - Blur the display name input (or press Tab) after editing so `HardwareWalletCard` commits the updated name before clicking `Yes, Continue`.
