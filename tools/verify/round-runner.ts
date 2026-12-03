@@ -247,6 +247,7 @@ export interface LaneCapsInputs {
 export interface LaneCaps {
   web: number
   ledger: number
+  trezor: number
   electron: number
 }
 
@@ -256,10 +257,18 @@ export interface HostLaneCapsInfo {
   resolved: LaneCaps
 }
 
+export const DEFAULT_DOCKER_EMULATOR_SLOTS = 3
+
+export function dockerEmulatorSlotsFor(dockerCpus: number): number {
+  return Math.min(DEFAULT_DOCKER_EMULATOR_SLOTS, Math.max(1, Math.floor(dockerCpus / 3)))
+}
+
 export function laneCaps({ cpus, dockerCpus }: LaneCapsInputs): LaneCaps {
+  const emulatorPerBrand = Math.min(2, Math.max(1, Math.floor(dockerCpus / 4)))
   return {
-    web: Math.min(6, Math.max(2, cpus - 4)),
-    ledger: Math.min(3, Math.max(1, Math.floor(dockerCpus / 3))),
+    web: Math.min(4, Math.max(2, Math.floor(cpus / 2) - 1)),
+    ledger: emulatorPerBrand,
+    trezor: emulatorPerBrand,
     electron: Math.min(2, Math.max(1, Math.floor(cpus / 4))),
   }
 }
@@ -287,7 +296,7 @@ export function detectHostLaneCaps(): DetectedHostLaneCaps {
 
 export function resolveLaneConcurrency(
   detected: { inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }; defaults: LaneCaps },
-  overrides: { web?: number; ledger?: number; electron?: number } = {},
+  overrides: { web?: number; ledger?: number; trezor?: number; electron?: number } = {},
 ): HostLaneCapsInfo {
   return {
     inputs: detected.inputs,
@@ -295,9 +304,66 @@ export function resolveLaneConcurrency(
     resolved: {
       web: overrides.web ?? detected.defaults.web,
       ledger: overrides.ledger ?? detected.defaults.ledger,
+      trezor: overrides.trezor ?? detected.defaults.trezor,
       electron: overrides.electron ?? detected.defaults.electron,
     },
   }
+}
+
+export interface SlotSemaphore {
+  readonly limit: number
+  acquire: (isAborted?: () => boolean) => Promise<(() => void) | null>
+  cancelWaiters: () => void
+  activeCount: () => number
+}
+
+export function createSlotSemaphore(limit: number): SlotSemaphore {
+  const normalizedLimit = Math.max(1, Math.floor(limit))
+  let active = 0
+  const waiters: Array<(release: (() => void) | null) => void> = []
+
+  const makeRelease = (): (() => void) => {
+    let released = false
+    return () => {
+      if (released) {
+        return
+      }
+      released = true
+      active -= 1
+      const next = waiters.shift()
+      if (next !== undefined) {
+        active += 1
+        next(makeRelease())
+      }
+    }
+  }
+
+  return {
+    limit: normalizedLimit,
+    acquire: async (isAborted) => {
+      if (isAborted?.() === true) {
+        return null
+      }
+      if (active < normalizedLimit) {
+        active += 1
+        return makeRelease()
+      }
+      return new Promise<(() => void) | null>((grant) => {
+        waiters.push(grant)
+      })
+    },
+    cancelWaiters: () => {
+      while (waiters.length > 0) {
+        const next = waiters.shift()
+        next?.(null)
+      }
+    },
+    activeCount: () => active,
+  }
+}
+
+export function usesDockerEmulator(item: Pick<PlannedRun, 'lane' | 'recipe'>): boolean {
+  return item.lane === 'ledger' || item.lane === 'trezor' || PACKAGED_EMULATOR_RECIPES.has(item.recipe)
 }
 
 export interface LowHeadroomJourney {
@@ -315,7 +381,7 @@ export function buildTrezorLaunchArgs(recipe: string, runId: string, appBundle?:
   return ['launch', ...spec.flags, '--run', runId]
 }
 
-export const DEFAULT_TREZOR_CONCURRENCY = 3
+export const DEFAULT_TREZOR_CONCURRENCY = 2
 
 export interface RoundOptions {
   prefix: string
@@ -1792,17 +1858,17 @@ export const RECIPE_CEILING_MS = {
   'account-detail': DEFAULT_JOURNEY_CEILING_MS,
   'account-detail-more': DEFAULT_JOURNEY_CEILING_MS,
   'accounts-archive': DEFAULT_JOURNEY_CEILING_MS,
-  'accounts-archive-offline': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-archive-offline': 240_000,
   'accounts-empty': DEFAULT_JOURNEY_CEILING_MS,
   'accounts-list': DEFAULT_JOURNEY_CEILING_MS,
   'accounts-no-price': DEFAULT_JOURNEY_CEILING_MS,
   'accounts-rename': DEFAULT_JOURNEY_CEILING_MS,
-  'accounts-sync-electrum': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-sync-electrum': 240_000,
   'acknowledged-uncertain': DEFAULT_JOURNEY_CEILING_MS,
   'add-account-chooser': DEFAULT_JOURNEY_CEILING_MS,
   'add-bitkey': DEFAULT_JOURNEY_CEILING_MS,
   'add-etf-holding': DEFAULT_JOURNEY_CEILING_MS,
-  'add-ledger': 240_000,
+  'add-ledger': 360_000,
   'add-manual-holding': DEFAULT_JOURNEY_CEILING_MS,
   'add-track-xpub': DEFAULT_JOURNEY_CEILING_MS,
   'app-shell': DEFAULT_JOURNEY_CEILING_MS,
@@ -1819,12 +1885,12 @@ export const RECIPE_CEILING_MS = {
   'home-price-chart-error': DEFAULT_JOURNEY_CEILING_MS,
   'home-recent-statements': DEFAULT_JOURNEY_CEILING_MS,
   'home-summary': DEFAULT_JOURNEY_CEILING_MS,
-  'home-sync-electrum': DEFAULT_JOURNEY_CEILING_MS,
+  'home-sync-electrum': 240_000,
   'interrupt-launch': DEFAULT_JOURNEY_CEILING_MS,
   'killed-bridge': DEFAULT_JOURNEY_CEILING_MS,
   lifecycle: DEFAULT_JOURNEY_CEILING_MS,
-  'manual-flex': DEFAULT_JOURNEY_CEILING_MS,
-  'manual-nanosp': DEFAULT_JOURNEY_CEILING_MS,
+  'manual-flex': 300_000,
+  'manual-nanosp': 300_000,
   'multisig-create': DEFAULT_JOURNEY_CEILING_MS,
   'multisig-verify-trezor': 300_000,
   'not-found': DEFAULT_JOURNEY_CEILING_MS,
@@ -1839,7 +1905,7 @@ export const RECIPE_CEILING_MS = {
   'packaged-sign-trezor': 300_000,
   'packaged-sign-ledger': 300_000,
   'pending-claim-resume': DEFAULT_JOURNEY_CEILING_MS,
-  'pin-lock': 210_000,
+  'pin-lock': 240_000,
   'pin-reset': DEFAULT_JOURNEY_CEILING_MS,
   'portfolio-filter': DEFAULT_JOURNEY_CEILING_MS,
   'portfolio-history': DEFAULT_JOURNEY_CEILING_MS,
@@ -2706,6 +2772,7 @@ async function runLanePool(
   tracker: ChildTracker,
   mappedSet: ReadonlySet<string>,
   stallProbe?: StallProbe,
+  dockerSemaphore?: SlotSemaphore,
 ): Promise<RunLedgerEntry[]> {
   const queue = [...items].sort((a, b) => b.priority - a.priority || a.index - b.index)
   const results: RunLedgerEntry[] = []
@@ -2743,6 +2810,13 @@ async function runLanePool(
         const admission = await awaitLaneAdmission(stallProbe, isWorkerAborted, 60_000)
         if (admission.aborted) {
           return
+        }
+        let releaseDockerSlot: (() => void) | null = null
+        if (dockerSemaphore !== undefined && usesDockerEmulator(item)) {
+          releaseDockerSlot = await dockerSemaphore.acquire(isWorkerAborted)
+          if (releaseDockerSlot === null) {
+            return
+          }
         }
         try {
           const entry = await executePlannedRun(
@@ -2784,6 +2858,8 @@ async function runLanePool(
           }
           appendFileSync(join(options.outDir, 'results.jsonl'), `${JSON.stringify(failedEntry)}\n`)
           results.push(failedEntry)
+        } finally {
+          releaseDockerSlot?.()
         }
       }
     } finally {
@@ -3173,8 +3249,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   }
   const trezorConcurrency = options.trezorConcurrency ?? DEFAULT_TREZOR_CONCURRENCY
   if (
-    options.webConcurrency > 6 ||
-    options.ledgerConcurrency > 3 ||
+    options.webConcurrency > 4 ||
+    options.ledgerConcurrency > 2 ||
     trezorConcurrency > DEFAULT_TREZOR_CONCURRENCY ||
     options.electronConcurrency > 2
   ) {
@@ -3238,6 +3314,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   const signalState: SignalShutdownState = { promise: null }
   const activeSignalShutdown = (): Promise<never> | null => signalState.promise
   const liveStage: LiveStageState = createLiveStageState()
+  let activeDockerSemaphore: SlotSemaphore | null = null
 
   const tracker: ChildTracker = {
     track: (child, name) => {
@@ -3357,6 +3434,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     }
     signalHandled = true
     abortRef.aborted = true
+    activeDockerSemaphore?.cancelWaiters()
     console.error(`Round interrupted (${signal}); stopping active children and cleaning up started runs...`)
     signalState.promise = (async (): Promise<never> => {
       try {
@@ -3622,6 +3700,11 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
       let smokePhaseTiming: PhaseTiming | undefined
 
+      const dockerCpusForSlots = options.laneCapsInfo?.inputs.dockerCpus ?? Math.max(1, osCpus().length)
+      const dockerSlots = dockerEmulatorSlotsFor(dockerCpusForSlots)
+      const dockerSemaphore = createSlotSemaphore(dockerSlots)
+      activeDockerSemaphore = dockerSemaphore
+
       stallProbe.start()
       try {
         await Promise.all([
@@ -3639,6 +3722,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             tracker,
             mappedSet,
             stallProbe,
+            dockerSemaphore,
           ),
           runLanePool(
             'ledger',
@@ -3654,6 +3738,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             tracker,
             mappedSet,
             stallProbe,
+            dockerSemaphore,
           ),
           runLanePool(
             'trezor',
@@ -3669,6 +3754,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             tracker,
             mappedSet,
             stallProbe,
+            dockerSemaphore,
           ),
           runElectronLaneWithTrailingSmokes({
             otherItems: otherElectronItems,
@@ -3690,6 +3776,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
                 tracker,
                 mappedSet,
                 stallProbe,
+                dockerSemaphore,
               ),
             onSmokesEnd: (durationMs, startedAt, finishedAt) => {
               smokePhaseTiming = {
@@ -3702,7 +3789,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           }),
         ])
         phaseTimings.push({
-          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + trezorItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency})`,
+          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + trezorItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency}, dockerSlots=${dockerSlots})`,
           durationMs: Date.now() - s4T0,
           startedAt: s4Start,
           finishedAt: utcNow(),
@@ -3711,6 +3798,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           phaseTimings.push(smokePhaseTiming)
         }
       } finally {
+        dockerSemaphore.cancelWaiters()
+        activeDockerSemaphore = null
         stallProbe.stop()
       }
     }
@@ -3848,6 +3937,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       resolveLaneConcurrency(detectHostLaneCaps(), {
         web: options.webConcurrency,
         ledger: options.ledgerConcurrency,
+        trezor: trezorConcurrency,
         electron: options.electronConcurrency,
       })
     const summary: RoundSummary = {

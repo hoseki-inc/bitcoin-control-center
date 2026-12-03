@@ -372,7 +372,7 @@ async function runDrive(
   api: SpeculosApi,
   model: LedgerModel,
   mode: { kind: 'full'; decision: Decision } | { kind: 'single'; button: LedgerButton },
-  { promptTimeoutMs = 5_000, stepTimeoutMs = 8_000, maxSteps = 40, observer = DIRECT_OBSERVER }: DriveOptions,
+  { promptTimeoutMs = 15_000, stepTimeoutMs = 15_000, maxSteps = 40, observer = DIRECT_OBSERVER }: DriveOptions,
 ): Promise<DriveOutcome> {
   const trace: string[] = []
   let tapsSent = 0

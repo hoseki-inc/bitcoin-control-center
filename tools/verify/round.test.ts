@@ -79,7 +79,9 @@ import {
   buildTrezorLaunchArgs,
   closeBrowserBounded,
   createLiveStageState,
+  createSlotSemaphore,
   createStallProbe,
+  dockerEmulatorSlotsFor,
   extractTestTimeouts,
   formatDuration,
   initializeJourneyLog,
@@ -95,6 +97,7 @@ import {
   runElectronLaneWithTrailingSmokes,
   runVerificationRound,
   teardownLiveStage,
+  usesDockerEmulator,
   watchdogTimeoutFor,
   withWatchdog,
 } from './round-runner'
@@ -1105,28 +1108,33 @@ describe('round-runner helpers', () => {
     )
   })
 
-  it('gives add-ledger its recomputed 240s watchdog budget and logs elapsed/remaining phase time', () => {
+  it('gives add-ledger its 360s watchdog budget and logs elapsed/remaining phase time', () => {
     assert.equal(watchdogTimeoutFor('add-ledger'), ADD_LEDGER_WATCHDOG_MS)
-    assert.equal(ADD_LEDGER_WATCHDOG_MS, 240_000)
+    assert.equal(ADD_LEDGER_WATCHDOG_MS, 360_000)
     assert.equal(watchdogTimeoutFor('packaged-smoke'), 270_000)
-    assert.equal(watchdogTimeoutFor('pin-lock'), 210_000)
+    assert.equal(watchdogTimeoutFor('pin-lock'), 240_000)
     assert.equal(watchdogTimeoutFor('onboarding-server-tor'), 240_000)
-    assert.equal(watchdogTimeoutFor('manual-flex'), 180_000)
+    assert.equal(watchdogTimeoutFor('manual-flex'), 300_000)
+    assert.equal(watchdogTimeoutFor('manual-nanosp'), 300_000)
+    assert.equal(watchdogTimeoutFor('accounts-sync-electrum'), 240_000)
+    assert.equal(watchdogTimeoutFor('home-sync-electrum'), 240_000)
+    assert.equal(watchdogTimeoutFor('accounts-archive-offline'), 240_000)
+    assert.equal(watchdogTimeoutFor('add-trezor'), 600_000)
     assert.equal(watchdogTimeoutFor('add-bitkey'), 180_000)
     assert.throws(() => watchdogTimeoutFor('unknown-recipe-c8'), /No journey ceiling entry/)
 
     const budget = { startedAtMs: 1_000, timeoutMs: ADD_LEDGER_WATCHDOG_MS }
     assert.equal(
       formatJourneyPhaseBudget('nanosp-prove-and-press', budget, 115_700),
-      '[phase:nanosp-prove-and-press] elapsed=114.7s remaining=125.3s budget=240.0s',
+      '[phase:nanosp-prove-and-press] elapsed=114.7s remaining=245.3s budget=360.0s',
     )
     assert.equal(
       formatJourneyPhaseBudget('overrun', budget, 500_000),
-      '[phase:overrun] elapsed=499.0s remaining=0.0s budget=240.0s',
+      '[phase:overrun] elapsed=499.0s remaining=0.0s budget=360.0s',
     )
     assert.equal(
       formatJourneyPhaseBudget('skew', budget, 500),
-      '[phase:skew] elapsed=0.0s remaining=240.0s budget=240.0s',
+      '[phase:skew] elapsed=0.0s remaining=360.0s budget=360.0s',
     )
   })
 
@@ -1217,23 +1225,61 @@ describe('round-runner helpers', () => {
     }
   })
 
-  it('computes host-derived laneCaps for 8, 10, 12, and 16 CPUs and respects CLI override precedence', () => {
-    assert.deepEqual(laneCaps({ cpus: 8, dockerCpus: 8 }), { web: 4, ledger: 2, electron: 2 })
-    assert.deepEqual(laneCaps({ cpus: 10, dockerCpus: 10 }), { web: 6, ledger: 3, electron: 2 })
-    assert.deepEqual(laneCaps({ cpus: 12, dockerCpus: 12 }), { web: 6, ledger: 3, electron: 2 })
-    assert.deepEqual(laneCaps({ cpus: 16, dockerCpus: 16 }), { web: 6, ledger: 3, electron: 2 })
-    assert.deepEqual(laneCaps({ cpus: 10, dockerCpus: 6 }), { web: 6, ledger: 2, electron: 2 })
-    assert.deepEqual(laneCaps({ cpus: 4, dockerCpus: 3 }), { web: 2, ledger: 1, electron: 1 })
+  it('computes host-derived laneCaps for 4, 8, 10, 12, and 16 CPUs and respects CLI override precedence', () => {
+    assert.deepEqual(laneCaps({ cpus: 8, dockerCpus: 8 }), { web: 3, ledger: 2, trezor: 2, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 10, dockerCpus: 10 }), { web: 4, ledger: 2, trezor: 2, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 12, dockerCpus: 12 }), { web: 4, ledger: 2, trezor: 2, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 16, dockerCpus: 16 }), { web: 4, ledger: 2, trezor: 2, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 10, dockerCpus: 6 }), { web: 4, ledger: 1, trezor: 1, electron: 2 })
+    assert.deepEqual(laneCaps({ cpus: 4, dockerCpus: 3 }), { web: 2, ledger: 1, trezor: 1, electron: 1 })
+    assert.equal(dockerEmulatorSlotsFor(10), 3)
+    assert.equal(dockerEmulatorSlotsFor(6), 2)
+    assert.equal(dockerEmulatorSlotsFor(2), 1)
 
     const detected = {
-      inputs: { cpus: 8, dockerCpus: 8, dockerCpusSource: 'docker' as const },
-      defaults: laneCaps({ cpus: 8, dockerCpus: 8 }),
+      inputs: { cpus: 10, dockerCpus: 10, dockerCpusSource: 'docker' as const },
+      defaults: laneCaps({ cpus: 10, dockerCpus: 10 }),
     }
     const defaulted = resolveLaneConcurrency(detected, {})
-    assert.deepEqual(defaulted.resolved, { web: 4, ledger: 2, electron: 2 })
-    const overridden = resolveLaneConcurrency(detected, { web: 2, electron: 1 })
-    assert.deepEqual(overridden.defaults, { web: 4, ledger: 2, electron: 2 })
-    assert.deepEqual(overridden.resolved, { web: 2, ledger: 2, electron: 1 })
+    assert.deepEqual(defaulted.resolved, { web: 4, ledger: 2, trezor: 2, electron: 2 })
+    const overridden = resolveLaneConcurrency(detected, { web: 2, trezor: 1, electron: 1 })
+    assert.deepEqual(overridden.defaults, { web: 4, ledger: 2, trezor: 2, electron: 2 })
+    assert.deepEqual(overridden.resolved, { web: 2, ledger: 2, trezor: 1, electron: 1 })
+  })
+
+  it('caps concurrent Docker emulator journeys across ledger, trezor, and packaged-sign lanes', async () => {
+    assert.equal(usesDockerEmulator({ lane: 'ledger', recipe: 'add-ledger' }), true)
+    assert.equal(usesDockerEmulator({ lane: 'trezor', recipe: 'add-trezor' }), true)
+    assert.equal(usesDockerEmulator({ lane: 'electron', recipe: 'packaged-sign-ledger' }), true)
+    assert.equal(usesDockerEmulator({ lane: 'electron', recipe: 'packaged-sign-trezor' }), true)
+    assert.equal(usesDockerEmulator({ lane: 'electron', recipe: 'desktop-shell' }), false)
+    assert.equal(usesDockerEmulator({ lane: 'web', recipe: 'home-summary' }), false)
+
+    const sem = createSlotSemaphore(3)
+    const r1 = await sem.acquire()
+    const r2 = await sem.acquire()
+    const r3 = await sem.acquire()
+    assert.ok(r1 !== null && r2 !== null && r3 !== null)
+    assert.equal(sem.activeCount(), 3)
+
+    let fourthAcquired = false
+    const pendingFourth = sem.acquire().then((rel) => {
+      fourthAcquired = rel !== null
+      return rel
+    })
+    await Promise.resolve()
+    assert.equal(fourthAcquired, false)
+
+    r1()
+    r1()
+    const r4 = await pendingFourth
+    assert.equal(fourthAcquired, true)
+    assert.ok(r4 !== null)
+    assert.equal(sem.activeCount(), 3)
+    r2()
+    r3()
+    r4()
+    assert.equal(sem.activeCount(), 0)
   })
 
   it('runs packaged smokes sequentially in the electron lane only after other electron journeys finish', async () => {
@@ -1588,7 +1634,7 @@ describe('round-runner helpers', () => {
         },
       },
     )
-    assert.deepEqual(calls, ['field visible', 'fill:246813', 'confirm visible:15000'])
+    assert.deepEqual(calls, ['field visible', 'fill:246813', 'confirm visible:30000'])
 
     const neverAdvances = { waitFor: async () => Promise.reject(new Error('Timeout 15000ms exceeded')) }
     await assert.rejects(

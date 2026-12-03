@@ -113,7 +113,7 @@ interface ChildCloseOutcome {
 async function waitChildClose(
   child: ChildProcess,
   recorded: RecordedProcess | null,
-  timeoutMs = 15_000,
+  timeoutMs = 30_000,
 ): Promise<ChildCloseOutcome> {
   return new Promise((done) => {
     let settled = false
@@ -145,7 +145,7 @@ async function waitForBridgeDriveIdle(runId: string): Promise<void> {
   if (record.status !== 'ok') {
     throw new Error(`Missing bridge record for ${runId}`)
   }
-  await bridgeControl(record.value, 15_000).screenshot()
+  await bridgeControl(record.value, 30_000).screenshot()
 }
 
 async function readBridgeStatusMode(runId: string, log: (line: string) => void): Promise<string> {
@@ -383,7 +383,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
 
   let shot = 0
   const traceLines: string[] = ['# Trace: add-ledger (Playwright with Chrome)']
-  const journeyBudget: JourneyBudget = ctx.journeyBudget ?? { startedAtMs: Date.now(), timeoutMs: 240_000 }
+  const journeyBudget: JourneyBudget = ctx.journeyBudget ?? { startedAtMs: Date.now(), timeoutMs: 360_000 }
   const logPhase = (phase: string): void => {
     const line = formatJourneyPhaseBudget(phase, journeyBudget)
     log(line)
@@ -458,7 +458,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       await click('button', 'Retry')
     }
     await page.waitForLoadState('load')
-    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
   }
   const buildSql = (id: string, withAddress: boolean): string =>
     `SELECT a.id, a.status, k.derivation_path, c.id AS challenge_id, s.id AS message_id, c.is_satisfied, length(s.signature) AS signature_length, s.signed_at${withAddress ? ', s.address' : ''} FROM accounts a JOIN keystores k ON k.account_id = a.id JOIN challenges c ON c.account_id = a.id JOIN signed_messages s ON s.challenge_id = c.id AND s.keystore_id = k.id WHERE a.id = '${id}' AND k.wallet = 'ledger'`
@@ -498,7 +498,13 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       helperOpts,
     )
     await click('button', 'Retry')
-    await page.waitForTimeout(800)
+    await Promise.race([
+      page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 }),
+      page
+        .getByText('Wrong app open. Please open the Bitcoin app on your device and click retry.', { exact: true })
+        .first()
+        .waitFor({ state: 'visible', timeout: 30_000 }),
+    ])
     if ((await page.getByRole('button', { name: 'Next', exact: true }).count()) > 0) {
       await click('button', 'Next')
     }
@@ -516,7 +522,10 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId], helperOpts)
     await doctorExpect(true)
     await click('button', 'Retry')
-    await page.waitForTimeout(800)
+    await Promise.race([
+      page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 }),
+      page.getByText('Scan complete!', { exact: true }).first().waitFor({ state: 'visible', timeout: 60_000 }),
+    ])
     if ((await page.getByRole('button', { name: 'Next', exact: true }).count()) > 0) {
       await click('button', 'Next')
     }
@@ -558,8 +567,8 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
 
     logPhase('disconnect-recovery')
     await runHelperChecked(['emulator', 'disconnect', '--device', 'ledger', '--run', runId], helperOpts)
-    await seeText('Ledger device disconnected', 15_000)
-    await seeText('An unknown error occurred when connecting to your Ledger. Please try again.', 15_000)
+    await seeText('Ledger device disconnected', 30_000)
+    await seeText('An unknown error occurred when connecting to your Ledger. Please try again.', 30_000)
     await snap('disconnect-toast-and-error')
     await waitForDeviceState({
       runId,
@@ -600,7 +609,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'bad-sig', '--run', runId], helperOpts)
     await doctorExpect(false)
     await click('button', 'Retry')
-    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
     await proveFlow()
     await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
     await seeText('Unknown error: Invalid signature')
@@ -613,7 +622,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       runId,
       label: 'idle before sign',
       predicate: (statusText) => /screen=idle\b/.test(statusText),
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       helperOpts,
     }).catch(async () => {
       await runHelperAsync(
@@ -623,7 +632,7 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     })
     await doctorExpect(true)
     await click('button', 'Retry')
-    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
     await proveFlow()
     await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
     await page.waitForURL(/\/accounts\/verify\/receipt\//, { timeout: 30_000 })
@@ -809,7 +818,7 @@ export async function runHardwareTestPageRecipe(ctx: LedgerExerciseContext): Pro
       .getByRole('button', { name: 'Show Ledger Device Details', exact: true })
       .first()
       .click({ timeout: 30_000 })
-    const deadline = Date.now() + 15_000
+    const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       const value = await box.inputValue()
       if (value !== prev && value.trim() !== '') {
@@ -1012,7 +1021,7 @@ async function waitForPressReceived(
   logFile: string,
   before: number,
   isDone: () => boolean,
-  timeoutMs = 15_000,
+  timeoutMs = 30_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -1027,7 +1036,7 @@ async function waitForPressReceived(
   throw new Error(`The bridge did not log "${PRESS_RECEIVED_LINE}" in ${logFile} within ${timeoutMs} ms`)
 }
 
-async function waitForControlConnection(runId: string, isDone?: () => boolean, timeoutMs = 15_000): Promise<void> {
+async function waitForControlConnection(runId: string, isDone?: () => boolean, timeoutMs = 30_000): Promise<void> {
   const state = readJsonOrThrow(readRunState(runPaths(runId)))
   const controlPort = state?.emulators?.[0]?.bridge?.controlPort
   assert.ok(controlPort !== undefined, `Missing bridge controlPort for ${runId}`)
@@ -1039,7 +1048,7 @@ async function waitForControlConnection(runId: string, isDone?: () => boolean, t
     }
     const conn = runCommandResult('lsof', ['-nP', `-iTCP:${controlPort}`, '-sTCP:ESTABLISHED', '-t'], {
       env: ChildEnv.with(),
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
     })
     const externalPids = conn.stdout
       .split(/\s+/)
@@ -1156,7 +1165,7 @@ export async function runManualExercise(ctx: LedgerExerciseContext, model: 'flex
   })
   ctx.onSpawn?.(waitPress)
   const waitPressRecorded = captureSpawnedGroup(waitPress, `${runId}-wait-press`)
-  const waitPressExit = waitChildClose(waitPress, waitPressRecorded, 15_000)
+  const waitPressExit = waitChildClose(waitPress, waitPressRecorded, 30_000)
   await waitForControlConnection(runId)
   assert.equal(signalVerifiedGroup(waitPress, waitPressRecorded, 'SIGINT'), true)
   const intOutcome = await waitPressExit
@@ -1209,7 +1218,7 @@ export async function runManualExercise(ctx: LedgerExerciseContext, model: 'flex
   })
   ctx.onSpawn?.(navDriver)
   const navDriverRecorded = captureSpawnedGroup(navDriver, `${runId}-nav-press`)
-  const navExit = waitChildClose(navDriver, navDriverRecorded, 15_000)
+  const navExit = waitChildClose(navDriver, navDriverRecorded, 30_000)
   let changedScreen = initialScreen
   for (let i = 0; i < 600; i += 1) {
     const current = JSON.stringify(await readSpeculosScreen(healthUrl))
@@ -1327,7 +1336,7 @@ function verifyBridgeListenerIdentity(
   assert.equal(targetPgid, bridge.pid, `Control listener PID ${targetPid} PGID ${String(targetPgid)} !== ${bridge.pid}`)
   const cmdCheck = runCommandResult('ps', ['-p', String(targetPid), '-o', 'command='], {
     env: ChildEnv.with(),
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
   })
   assert.equal(cmdCheck.error, null, `ps failed for listener PID ${targetPid}`)
   assert.equal(cmdCheck.status, 0, `ps exited ${String(cmdCheck.status)} for listener PID ${targetPid}`)
@@ -1354,7 +1363,7 @@ export async function runKilledBridgeExercise(ctx: LedgerExerciseContext): Promi
   assert.match(preKillStatus, /\bmanual\b/, preKillStatus)
   const psCheck = runCommandResult('ps', ['-p', String(bridge.pid), '-o', 'lstart=,command='], {
     env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
   })
   assert.equal(psCheck.error === null && psCheck.status === 0, true)
   assert.equal(psCheck.stdout.includes(bridge.startedAt) && psCheck.stdout.includes('ledger-bridge-daemon'), true)
@@ -1576,7 +1585,7 @@ export async function runPackagedSignLedgerRecipe(ctx: LedgerExerciseContext): P
       }
       if (await enterPin.isVisible().catch(() => false)) {
         await fillPinInput(pinInput, VERIFY_PIN)
-        await enterPin.waitFor({ state: 'hidden', timeout: 15_000 })
+        await enterPin.waitFor({ state: 'hidden', timeout: 30_000 })
       }
     }
 

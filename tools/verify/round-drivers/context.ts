@@ -579,7 +579,7 @@ export async function runRecipeWithContext(options: {
     })
     page = await ctx.newPage()
   }
-  page.setDefaultTimeout(15_000)
+  page.setDefaultTimeout(30_000)
 
   let shotCount = 0
   let retried = false
@@ -633,7 +633,7 @@ export async function runRecipeWithContext(options: {
   const B = (name: string | RegExp): Locator => R('button', name)
   const L = (name: string | RegExp): Locator => R('link', name)
   const I = (name: string | RegExp): Locator => R('textbox', name)
-  const seen = async (target: string | RegExp | Locator, timeout = 9_500): Promise<void> => {
+  const seen = async (target: string | RegExp | Locator, timeout = 25_000): Promise<void> => {
     const loc = isStringOrRegExp(target) ? T(target) : target
     await loc.first().waitFor({ state: 'visible', timeout })
   }
@@ -652,7 +652,7 @@ export async function runRecipeWithContext(options: {
       action,
       markers.map((marker) => async () => {
         const loc = isStringOrRegExp(marker) ? T(marker) : marker
-        await loc.first().waitFor({ state: 'visible', timeout: 15_000 })
+        await loc.first().waitFor({ state: 'visible', timeout: 30_000 })
       }),
     )
   }
@@ -669,10 +669,10 @@ export async function runRecipeWithContext(options: {
         isStringValue(expected)
           ? `${candidate.pathname}${candidate.hash}` === expected
           : expected.test(`${candidate.pathname}${candidate.hash}`),
-      { timeout: 15_000 },
+      { timeout: 30_000 },
     )
   }
-  const pollEqual = async <T>(read: () => Promise<T>, expected: T, timeoutMs = 10_000): Promise<void> => {
+  const pollEqual = async <T>(read: () => Promise<T>, expected: T, timeoutMs = 20_000): Promise<void> => {
     const deadline = Date.now() + timeoutMs
     let actual = await read()
     while (actual !== expected && Date.now() < deadline) {

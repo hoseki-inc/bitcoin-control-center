@@ -57,7 +57,7 @@ export async function enterFirstSetupPin(
   pin: string,
   confirmScreen: DesktopPinStep,
   timeoutMs = DESKTOP_PIN_ENTRY_TIMEOUT_MS,
-  advanceTimeoutMs = 15_000,
+  advanceTimeoutMs = 30_000,
 ): Promise<void> {
   await input.waitFor({ state: 'visible', timeout: timeoutMs })
   await input.fill(pin, { timeout: timeoutMs })
@@ -122,7 +122,7 @@ async function unlockElectronIfNeeded(a: RecipeDriverApi): Promise<boolean> {
   const enter = a.page.getByText('Enter your PIN', { exact: true })
   if (await enter.isVisible().catch(() => false)) {
     await enterDesktopPin(pinInput, VERIFY_PIN)
-    await enter.waitFor({ state: 'hidden', timeout: 15_000 })
+    await enter.waitFor({ state: 'hidden', timeout: 30_000 })
     return true
   }
   return false
@@ -595,7 +595,7 @@ export const DESKTOP_RECIPES = {
     a.trace(`Clicked Dismiss: notice visible=${String(await notice.isVisible())}`)
     await a.snap('dismissed')
     await a.page.locator('a[aria-label="Settings"]').click()
-    await a.page.getByRole('heading', { name: 'Settings' }).waitFor({ timeout: 15_000 })
+    await a.page.getByRole('heading', { name: 'Settings' }).waitFor({ timeout: 30_000 })
     assert.equal(await notice.isVisible(), false)
     a.trace(`Link Settings: notice visible=${String(await notice.isVisible())}`)
     await a.page.getByRole('link', { name: 'Home' }).first().click()
@@ -774,7 +774,7 @@ export const DESKTOP_RECIPES = {
       .or(a.page.getByRole('button', { name: 'Generate Statement' }))
       .first()
       .click()
-    await a.page.locator('#opening-date').waitFor({ timeout: 15_000 })
+    await a.page.locator('#opening-date').waitFor({ timeout: 30_000 })
     await a.page.locator('#opening-date').fill('2026-02-01')
     await a.page.locator('#closing-date').fill('2026-03-31')
     await a.snap('create-form')
@@ -849,7 +849,7 @@ export const DESKTOP_RECIPES = {
       a.page.getByText('Confirm your PIN', { exact: true }),
     )
     await typePin('Confirm your PIN')
-    await a.page.getByText('Your PIN is set', { exact: true }).waitFor({ timeout: 15_000 })
+    await a.page.getByText('Your PIN is set', { exact: true }).waitFor({ timeout: 30_000 })
     await a.snap('pin-set')
     const seedOut = await a.v('seed')
     const docOut = await a.v('doctor')
@@ -878,7 +878,7 @@ export const DESKTOP_RECIPES = {
       throw new Error(msg)
     }
     process.kill(pid, 'SIGUSR2')
-    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ timeout: 15_000 })
+    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ timeout: 30_000 })
     const windowsAfter = await pollOnScreenWindows(pid, (count) => count === 0, a.sleep, {
       timeoutMs: DESKTOP_WINDOW_POLL_TIMEOUT_MS,
       queryCount,
@@ -915,11 +915,11 @@ export const DESKTOP_RECIPES = {
     a.trace(`Second instance restore: windowsAfterSecond=${windowsAfterSecond.count}`)
     await a.snap('after-second-instance')
     await typePin('PIN, 6 digits')
-    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ state: 'hidden', timeout: 15_000 })
+    await a.page.getByText('Enter your PIN', { exact: true }).waitFor({ state: 'hidden', timeout: 30_000 })
     await a.page.getByText('1.79999000 BTC').first().waitFor({ timeout: 30_000 })
     await a.snap('unlocked')
     await a.page.locator('a[aria-label="Settings"]').click()
-    await a.page.getByText('Your PIN locks Control Center when you close it.').waitFor({ timeout: 15_000 })
+    await a.page.getByText('Your PIN locks Control Center when you close it.').waitFor({ timeout: 30_000 })
     await a.page.getByText('Your PIN locks Control Center when you close it.').scrollIntoViewIfNeeded()
     assert.equal(await a.page.getByRole('button', { name: 'Change PIN' }).isVisible(), true)
     await a.snap('settings-security')

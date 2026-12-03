@@ -61,6 +61,7 @@ const CID = '1'.repeat(64)
 const DAEMON: DockerDaemon = { daemonId: 'daemon-test-1', context: 'default' }
 const PIN_HASH = 'a'.repeat(64)
 const NoSuchProcessSchema = z.object({ code: z.literal('ESRCH') })
+const TeardownIgnorableKillErrorSchema = z.object({ code: z.union([z.literal('ESRCH'), z.literal('EPERM')]) })
 
 function pidExists(pid: number): boolean {
   try {
@@ -78,9 +79,21 @@ function terminateIgnoringEsrch(target: number): void {
   try {
     process.kill(target, 'SIGTERM')
   } catch (error) {
-    if (parseUnknown(NoSuchProcessSchema, error).isErr()) {
-      throw error
+    if (parseUnknown(TeardownIgnorableKillErrorSchema, error).isErr()) {
+      console.error(`teardown kill(${target}) failed:`, error)
     }
+  }
+}
+
+async function waitUntilProcessGone(
+  rec: { name: string; pid: number; startedAt: string },
+  timeoutMs = 1_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline && isOurProcess(rec)) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 25)
+    })
   }
 }
 
@@ -898,6 +911,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
         const paths = runPaths(runId)
         mkdirSync(paths.runDir, { recursive: true })
         let liveProcessTarget: number | null = null
+        let liveProcessRecord: { name: string; pid: number; startedAt: string } | null = null
         let liveLeaderlessPgid: number | null = null
         let liveChildTarget: number | null = null
         try {
@@ -932,6 +946,7 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             const startedAt = processStartTime(proc.pid)
             assert.ok(startedAt !== null)
             watchRec = { name: 'decoy', pid: proc.pid, startedAt }
+            liveProcessRecord = watchRec
             if (tc.name === 'live-match') {
               writeJson(paths.processesFile, [{ name: 'trezor-bridge', pid: proc.pid, startedAt }])
               writeJson(
@@ -1037,6 +1052,9 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             assert.equal(existsSync(unresolvedPath), !tc.expectRecordCleared, `${tc.name}/${entrypoint} record`)
             assert.equal(removedIds.length === 1, tc.expectContainerRemoved, `${tc.name}/${entrypoint} container`)
             if (watchRec !== null) {
+              if (tc.expectSignal) {
+                await waitUntilProcessGone(watchRec)
+              }
               assert.equal(isOurProcess(watchRec), !tc.expectSignal, `${tc.name}/${entrypoint} signal`)
               if (tc.expectSignal && !isOurProcess(watchRec)) {
                 liveProcessTarget = null
@@ -1079,6 +1097,9 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
               `${tc.name}/${entrypoint} container dockerCalls=${dockerCalls}`,
             )
             if (watchRec !== null) {
+              if (tc.expectSignal) {
+                await waitUntilProcessGone(watchRec)
+              }
               assert.equal(isOurProcess(watchRec), !tc.expectSignal, `${tc.name}/${entrypoint} signal`)
               if (tc.expectSignal && !isOurProcess(watchRec)) {
                 liveProcessTarget = null
@@ -1146,18 +1167,21 @@ describe('startTrezorEmulator lifecycle and rollback', () => {
             )
           }
         } finally {
-          if (liveProcessTarget !== null) {
-            terminateIgnoringEsrch(-liveProcessTarget)
-            terminateIgnoringEsrch(liveProcessTarget)
+          try {
+            if (liveProcessTarget !== null && (liveProcessRecord === null || isOurProcess(liveProcessRecord))) {
+              terminateIgnoringEsrch(-liveProcessTarget)
+              terminateIgnoringEsrch(liveProcessTarget)
+            }
+            if (liveLeaderlessPgid !== null) {
+              terminateIgnoringEsrch(-liveLeaderlessPgid)
+            }
+            if (liveChildTarget !== null) {
+              terminateIgnoringEsrch(liveChildTarget)
+            }
+          } finally {
+            rmSync(paths.runDir, { recursive: true, force: true })
+            rmSync(scratch, { recursive: true, force: true })
           }
-          if (liveLeaderlessPgid !== null) {
-            terminateIgnoringEsrch(-liveLeaderlessPgid)
-          }
-          if (liveChildTarget !== null) {
-            terminateIgnoringEsrch(liveChildTarget)
-          }
-          rmSync(paths.runDir, { recursive: true, force: true })
-          rmSync(scratch, { recursive: true, force: true })
         }
       }
     })
