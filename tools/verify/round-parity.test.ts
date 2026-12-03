@@ -124,7 +124,7 @@ function createPassingFixture(mappedRecipes: readonly string[], includePackagedS
     durationMs: 20_000,
     passed: 350,
     failed: 0,
-    skipped: 13,
+    skipped: 20,
     loadWorkers: pass === 2 ? 8 : 0,
     remainingYesCount: 0,
     slowest: [],
@@ -161,7 +161,7 @@ function createPassingFixture(mappedRecipes: readonly string[], includePackagedS
       live: {
         exitCode: 0,
         durationMs: 45_000,
-        passed: 12,
+        passed: 19,
         failed: 0,
         skipped: 0,
         afterLiveContainers: [],
@@ -691,21 +691,34 @@ describe('round-parity', () => {
     })
   })
 
-  it('defaults expectedSkippedUnitTests to 13 while keeping expectedLiveTests at 12', () => {
+  it('defaults expectedSkippedUnitTests to 20 and expectedLiveTests to 19, failing on any other count', () => {
     const mapped = loadMappedRecipeIds()
     withPassingInput(mapped, (input) => {
       const okReport = evaluateRoundParity(input)
       assert.equal(okReport.ok, true)
       assert.equal(okReport.verdict, 'PASS')
 
-      assert.ok(input.unitPasses[0] !== undefined)
-      input.unitPasses[0].skipped = 12
-      const staleSkipReport = evaluateRoundParity(input)
-      assert.equal(staleSkipReport.ok, false)
-      assert.equal(
-        staleSkipReport.failures.some((line) => line.includes('Unit suite unit1') && line.includes('13 skipped')),
-        true,
-      )
+      const unit1 = input.unitPasses[0]
+      assert.ok(unit1 !== undefined)
+      for (const stale of [13, 19, 21]) {
+        unit1.skipped = stale
+        const staleSkipReport = evaluateRoundParity(input)
+        assert.equal(staleSkipReport.ok, false, `skipped=${stale}`)
+        assert.equal(
+          staleSkipReport.failures.some((line) => line.includes('Unit suite unit1') && line.includes('20 skipped')),
+          true,
+        )
+      }
+      unit1.skipped = 20
+
+      const live = input.live
+      assert.ok(live !== null)
+      for (const stale of [12, 18, 20]) {
+        live.passed = stale
+        assert.equal(evaluateRoundParity(input).ok, false, `live passed=${stale}`)
+      }
+      live.passed = 19
+      assert.equal(evaluateRoundParity(input).ok, true)
     })
   })
 

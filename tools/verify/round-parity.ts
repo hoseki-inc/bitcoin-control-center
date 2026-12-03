@@ -473,8 +473,8 @@ export function evaluateRoundParity(input: RoundParityInput): RoundParityReport 
   const fullRound = input.execution?.fullRound ?? input.skipGateChecks !== true
   const partialReasons = input.execution?.partialReasons ?? (fullRound ? [] : ['partial execution options active'])
   const minUnitTests = input.expectedMinUnitTests ?? 300
-  const expectedSkippedUnitTests = input.expectedSkippedUnitTests ?? 13
-  const expectedLiveTests = input.expectedLiveTests ?? 12
+  const expectedSkippedUnitTests = input.expectedSkippedUnitTests ?? 20
+  const expectedLiveTests = input.expectedLiveTests ?? 19
 
   const addRow = (
     category: string,
