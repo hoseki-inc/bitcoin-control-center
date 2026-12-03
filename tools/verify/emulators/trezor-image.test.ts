@@ -8,12 +8,12 @@ import { TREZOR_MODELS } from '../run'
 import {
   PINNED_TREZOR_EMU_SHA256,
   TREZOR_ARCHES,
-  TREZOR_FIRMWARE_VERSION,
   TREZOR_IMAGE_CONTEXT_DIR,
   ensureTrezorEmu,
   sha256Hex,
   trezorEmuCachePaths,
   trezorEmuUrl,
+  trezorEmuVersion,
   trezorRuntimeImageTag,
 } from './trezor-image'
 
@@ -24,7 +24,7 @@ describe('trezor-image pin table and host cache', () => {
         const hash = PINNED_TREZOR_EMU_SHA256[arch][model]
         assert.match(hash, /^[0-9a-f]{64}$/, `${arch}/${model}`)
         const url = trezorEmuUrl(model, arch)
-        assert.ok(url.includes(`v${TREZOR_FIRMWARE_VERSION}`), url)
+        assert.ok(url.includes(`v${trezorEmuVersion(model)}`), url)
         assert.equal(url.endsWith('-arm'), arch === 'arm64', url)
       }
     }

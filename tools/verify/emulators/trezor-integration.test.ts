@@ -26,12 +26,7 @@ import {
 } from '../run'
 import { extendedKeyPayloadMatches, trezorApiFor } from './trezor'
 import { TrezorAgentError, validatePng } from './trezor-driver'
-import {
-  TREZOR_FIRMWARE_VERSION,
-  TREZOR_INTERNAL_MODELS,
-  ensureTrezorRuntimeImage,
-  trezorDockerArch,
-} from './trezor-image'
+import { TREZOR_INTERNAL_MODELS, ensureTrezorRuntimeImage, trezorDockerArch, trezorEmuVersion } from './trezor-image'
 
 // Opt-in: BCC_VERIFY_EMULATOR_TESTS=1 corepack pnpm exec vitest run --root tools/verify emulators/trezor-integration.test.ts
 //
@@ -76,6 +71,9 @@ const EXPECTED_MODEL_NAMES: Readonly<Record<TrezorModel, string>> = {
   safe5: 'Safe 5',
   safe3: 'Safe 3',
   modelt: 'T',
+  'safe3-t2b1': 'Safe 3',
+  safe7: 'Safe 7',
+  one: '1',
 }
 
 // Independent pinned structural press sequences for firmware 2.13.1 per model (standard signMessage,
@@ -110,6 +108,38 @@ const EXPECTED_SIGN_TRACES: Readonly<
       'review (ButtonPage) [UnknownDerivationPath] -> yes',
       'review (Frame) -> yes',
       'review (Frame) -> yes',
+    ],
+  },
+  'safe3-t2b1': {
+    standard: ['review (ScrollableFrame) -> yes', 'confirm (ScrollableFrame) -> yes'],
+    bip48: ['review (ScrollableFrame) -> yes', 'confirm (ScrollableFrame) -> yes'],
+    pathWarning: [
+      'review (ScrollableFrame) [UnknownDerivationPath] -> yes',
+      'review (ScrollableFrame) -> yes',
+      'confirm (ScrollableFrame) -> yes',
+    ],
+  },
+  safe7: {
+    standard: ['review (TextScreen) -> yes', 'review (TextScreen) -> yes'],
+    bip48: ['review (TextScreen) -> yes', 'review (TextScreen) -> yes'],
+    pathWarning: [
+      'review (TextScreen) [UnknownDerivationPath] -> yes',
+      'review (TextScreen) -> yes',
+      'review (TextScreen) -> yes',
+    ],
+  },
+  one: {
+    standard: ['review (LegacyPrompt) -> yes', 'review (LegacyPrompt) -> yes'],
+    // Legacy firmware does not know BIP-48 single-key signing, so it warns before the message.
+    bip48: [
+      'review (LegacyPrompt) [UnknownDerivationPath] -> yes',
+      'review (LegacyPrompt) -> yes',
+      'review (LegacyPrompt) -> yes',
+    ],
+    pathWarning: [
+      'review (LegacyPrompt) [UnknownDerivationPath] -> yes',
+      'review (LegacyPrompt) -> yes',
+      'review (LegacyPrompt) -> yes',
     ],
   },
 }
@@ -246,7 +276,7 @@ async function runModelSuite(model: TrezorModel): Promise<void> {
     assert.equal(features.label, 'Verify Trezor')
     assert.equal(
       `${String(features.major_version)}.${String(features.minor_version)}.${String(features.patch_version)}`,
-      TREZOR_FIRMWARE_VERSION,
+      trezorEmuVersion(model),
     )
 
     const pub44 = await api.publicKey({ path: "m/44'/0'/0'", script_type: 'SPENDADDRESS' })
@@ -384,6 +414,18 @@ describe.skipIf(!emulatorTestsEnabled())('Trezor emulator live integration (Dock
 
   it('runs full lifecycle, signing, BIP-48, path warning, forbidden path, screenshot, and vectors on Model T (T2T1)', async () => {
     await runModelSuite('modelt')
+  }, 180_000)
+
+  it('runs full lifecycle, signing, BIP-48, path warning, forbidden path, screenshot, and vectors on Safe 3 (T2B1)', async () => {
+    await runModelSuite('safe3-t2b1')
+  }, 180_000)
+
+  it('runs full lifecycle, signing, BIP-48, path warning, forbidden path, screenshot, and vectors on Safe 7 (T3W1)', async () => {
+    await runModelSuite('safe7')
+  }, 180_000)
+
+  it('runs full lifecycle, signing, BIP-48, path warning, forbidden path, screenshot, and vectors on Trezor One (T1B1)', async () => {
+    await runModelSuite('one')
   }, 180_000)
 
   it('supports primary and empty seeds, matches BIP-84 vectors, and refuses ELF mismatch before starting loader', async () => {

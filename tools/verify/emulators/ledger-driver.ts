@@ -1,6 +1,6 @@
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
-import { type LedgerModel, wait } from '../run'
+import { LEDGER_MODELS, type LedgerModel, wait } from '../run'
 
 const ElementSchema = z.object({ text: z.string(), x: z.number(), y: z.number(), w: z.number(), h: z.number() })
 const EventsSchema = z.object({ events: z.array(ElementSchema) })
@@ -100,7 +100,7 @@ function kindOf(model: LedgerModel, texts: readonly string[]): ScreenKind {
   if (isResultText(joined)) {
     return 'result'
   }
-  if (model === 'nanosp') {
+  if (!isTouchLedger(model)) {
     return joined === 'Bitcoin app is ready'
       ? 'idle'
       : NANO_APPROVE.has(joined)
@@ -136,10 +136,25 @@ export function classifyScreen(model: LedgerModel, elements: readonly ScreenElem
 export type DeviceAction =
   | { type: 'button'; button: NanoButton }
   | { type: 'tap'; x: number; y: number; delay: number; label: string }
+/** Flex and Stax are touchscreens; Nano S Plus and Nano X have two buttons. */
+export function isTouchLedger(model: LedgerModel): model is 'flex' | 'stax' {
+  return model === 'flex' || model === 'stax'
+}
+
+/** A recorded or requested Ledger model, or the Flex (the default) when none is given. */
+export function ledgerModelOf(model: string | undefined): LedgerModel {
+  return LEDGER_MODELS.find((candidate) => candidate === model) ?? 'flex'
+}
+
+// Ragger's touch positions: the lower-right "next" arrow and the screen centre, which dismisses a result.
 export const FLEX_NEXT = { x: 415, y: 550 } as const
 export const FLEX_DISMISS = { x: 240, y: 300 } as const
+export const STAX_NEXT = { x: 342, y: 606 } as const
+export const STAX_DISMISS = { x: 200, y: 336 } as const
+const TOUCH_NEXT = { flex: FLEX_NEXT, stax: STAX_NEXT } as const
+const TOUCH_DISMISS = { flex: FLEX_DISMISS, stax: STAX_DISMISS } as const
 const TAP_DELAY = 0.1
-/** Flex "Hold to sign" needs a long press. */
+/** "Hold to sign" on the Flex and Stax needs a long press. */
 export const HOLD_DELAY = 2.5
 
 function tapOn(elements: readonly ScreenElement[], text: string, delay = TAP_DELAY): DeviceAction | null {
@@ -160,8 +175,8 @@ export function nextAction(
   if (screen.kind === 'idle') {
     return null
   }
-  if (model === 'nanosp') {
-    // The Nano S Plus returns to idle by itself.
+  if (!isTouchLedger(model)) {
+    // The Nano S Plus and Nano X return to idle by themselves.
     return screen.kind === 'review'
       ? { type: 'button', button: 'right' }
       : screen.kind === 'approve'
@@ -175,7 +190,7 @@ export function nextAction(
             : undefined
   }
   return screen.kind === 'result'
-    ? { type: 'tap', ...FLEX_DISMISS, delay: TAP_DELAY, label: 'dismiss' }
+    ? { type: 'tap', ...TOUCH_DISMISS[model], delay: TAP_DELAY, label: 'dismiss' }
     : screen.kind === 'confirm-reject'
       ? decision === 'reject'
         ? (tapOn(elements, 'Yes, reject') ?? undefined)
@@ -183,7 +198,7 @@ export function nextAction(
       : screen.kind === 'review'
         ? decision === 'reject'
           ? (tapOn(elements, 'Reject') ?? undefined)
-          : { type: 'tap', ...FLEX_NEXT, delay: TAP_DELAY, label: 'next' }
+          : { type: 'tap', ...TOUCH_NEXT[model], delay: TAP_DELAY, label: 'next' }
         : screen.kind === 'approve'
           ? decision === 'reject'
             ? (tapOn(elements, 'Reject') ?? undefined)
@@ -192,7 +207,7 @@ export function nextAction(
 }
 
 export function purposeOf(model: LedgerModel, kind: ScreenKind, action: DeviceAction): AttemptPurpose {
-  if (model === 'nanosp') {
+  if (!isTouchLedger(model)) {
     return (kind === 'approve' || kind === 'reject') && action.type === 'button' && action.button === 'both'
       ? 'decide'
       : 'navigate'
@@ -322,7 +337,9 @@ export const LEDGER_BUTTONS = ['left', 'right', 'both', 'next', 'approve', 'dism
 export type LedgerButton = (typeof LEDGER_BUTTONS)[number]
 const MODEL_BUTTONS: Readonly<Record<LedgerModel, readonly LedgerButton[]>> = {
   nanosp: ['left', 'right', 'both'],
+  nanox: ['left', 'right', 'both'],
   flex: ['next', 'approve', 'dismiss'],
+  stax: ['next', 'approve', 'dismiss'],
 }
 
 function singleAction(
@@ -505,11 +522,11 @@ async function runDrive(
         if (observer.stillAttributable() !== null) {
           return appendNote(decided, screen, skipped)
         }
-        if (model === 'flex' && !dismissed && screen.kind === 'result') {
+        if (isTouchLedger(model) && !dismissed && screen.kind === 'result') {
           const matched = screenEvidence(op, screen)
           if (matched !== null && observedFromEvidence(matched) === expected && observer.mayInput(false) === null) {
             const att = await send(
-              { type: 'tap', ...FLEX_DISMISS, delay: TAP_DELAY, label: 'dismiss' },
+              { type: 'tap', ...TOUCH_DISMISS[model], delay: TAP_DELAY, label: 'dismiss' },
               'dismiss',
               false,
               snap,

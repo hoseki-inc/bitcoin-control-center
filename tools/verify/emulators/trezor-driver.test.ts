@@ -836,7 +836,7 @@ class _FakeEnum:
     SPENDTAPROOT = 4
 
 trezorlib = types.ModuleType("trezorlib")
-for sub in ("btc", "debuglink", "device", "exceptions", "messages", "tools", "transport", "transport.udp", "client"):
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
     mod = types.ModuleType(f"trezorlib.{sub}")
     sys.modules[f"trezorlib.{sub}"] = mod
     setattr(trezorlib, sub.split(".")[-1], mod)
@@ -850,6 +850,7 @@ sys.modules["trezorlib.debuglink"].DebugLink = object
 sys.modules["trezorlib.transport.udp"].UdpTransport = object
 sys.modules["trezorlib.exceptions"].Cancelled = Exception
 sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+sys.modules["trezorlib.thp.pairing"].default_pairing_flow = lambda *a, **kw: None
 
 spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)

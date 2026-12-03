@@ -676,13 +676,13 @@ describe('container tracking and cleanup', () => {
     for (const model of LEDGER_MODELS) {
       assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, model }).isOk(), true, model)
     }
-    for (const model of ['nanos', 'stax', 'Flex', '', undefined]) {
+    for (const model of ['nanos', 'apex', 'Flex', '', undefined]) {
       assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, model }).isErr(), true, String(model))
     }
     for (const model of TREZOR_MODELS) {
       assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, device: 'trezor', model }).isOk(), true, model)
     }
-    for (const model of ['T2T1', 'safe7', '', undefined]) {
+    for (const model of ['T2T1', 'safe7-t3w1', '', undefined]) {
       assert.equal(
         parseUnknown(EmulatorStateSchema, { ...ledger, device: 'trezor', model }).isErr(),
         true,

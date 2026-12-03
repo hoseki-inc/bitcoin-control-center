@@ -223,6 +223,8 @@ describe('Ledger pins', () => {
     assert.deepEqual(PINNED_ELF_SHA256.arm64, {
       nanosp: 'be32e0d37ae85381bd5bbcf046e65e459abaf0962bb009989a76d5f6704a0801',
       flex: '4d012b9da309c4ed1b0462652674311a257c1444538935342ea025c2ddbb9524',
+      nanox: '04ef5dbf646a73158e5e2437e09ed0e8ba9b24f33c30eff9240c04e31682da78',
+      stax: '4eb85cc2d22ae039af85c4d4f16d8d78214af7af8185c5103c2ce9b1c7fc8122',
     })
     // The amd64 builder makes the same bytes.
     assert.deepEqual(PINNED_ELF_SHA256.amd64, PINNED_ELF_SHA256.arm64)

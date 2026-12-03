@@ -7,7 +7,7 @@ import { BRIDGE_MODES, bundleShim, startBridge } from './ledger-bridge'
 // The detached Ledger bridge process that `emulator start --bridge` and `launch --emulator ledger` start for a run.
 // Once both servers listen it writes ledger-bridge.json (its process group, ports and the control token, mode 0600)
 // into the run folder, which the starter waits for. SIGTERM, as from emulator stop or cleanup, tells pages the Ledger is gone and exits.
-// Usage: tsx tools/verify/emulators/ledger-bridge-daemon.ts --run <id> --model flex|nanosp --speculos <url>
+// Usage: tsx tools/verify/emulators/ledger-bridge-daemon.ts --run <id> --model <ledger model> --speculos <url>
 //          --target <sentinel url> --mode manual|auto
 
 const { values } = readArgs({
@@ -18,7 +18,9 @@ const { values } = readArgs({
   mode: { type: 'string' },
   'socks-proxy': { type: 'boolean' },
 })
-const model = LEDGER_MODELS.find((candidate) => candidate === values.model) ?? fail('--model flex|nanosp is required')
+const model =
+  LEDGER_MODELS.find((candidate) => candidate === values.model) ??
+  fail(`--model ${LEDGER_MODELS.join('|')} is required`)
 const mode = BRIDGE_MODES.find((candidate) => candidate === values.mode) ?? fail('--mode manual|auto is required')
 const paths = runPaths(checkId('Run', values.run ?? fail('--run is required')))
 const loopback = (url: string | undefined): string =>

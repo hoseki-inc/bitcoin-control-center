@@ -340,6 +340,8 @@ export function buildRoundPlan(prefix: string, mappedRecipes: readonly string[])
   const specs: Array<{ recipe: string; variant: string; phase: RoundPhaseKind }> = [
     { recipe: 'add-ledger', variant: 'flex', phase: 'touched' },
     { recipe: 'add-ledger', variant: 'nanosp', phase: 'touched' },
+    { recipe: 'add-ledger', variant: 'nanox', phase: 'touched' },
+    { recipe: 'add-ledger', variant: 'stax', phase: 'touched' },
     { recipe: 'hardware-test-page', variant: 'touched', phase: 'touched' },
     { recipe: 'lifecycle', variant: 'restart', phase: 'touched' },
     { recipe: 'manual-flex', variant: 'flex', phase: 'manual' },

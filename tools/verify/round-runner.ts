@@ -98,6 +98,7 @@ import { webBuildEnv } from './rules'
 import {
   EVIDENCE_ROOT,
   HelperStatRecordSchema,
+  LEDGER_MODELS,
   REPO_ROOT,
   type RecordedProcess,
   type RoundTreeStamp,
@@ -1810,7 +1811,7 @@ export const RECIPE_CEILING_MS = {
   'duplicate-launch': DEFAULT_JOURNEY_CEILING_MS,
   'hardware-test-page': DEFAULT_JOURNEY_CEILING_MS,
   'hardware-test-page-trezor': DEFAULT_JOURNEY_CEILING_MS,
-  'add-trezor': 240_000,
+  'add-trezor': 600_000,
   'help-link': DEFAULT_JOURNEY_CEILING_MS,
   'home-empty-states': DEFAULT_JOURNEY_CEILING_MS,
   'home-no-price': DEFAULT_JOURNEY_CEILING_MS,
@@ -2350,7 +2351,7 @@ async function executePlannedRun(
           recipe === 'quarantine-cleanup' ||
           LEDGER_MAPPED_RECIPES.has(recipe)
         ) {
-          const model = variant === 'nanosp' || recipe === 'manual-nanosp' ? 'nanosp' : 'flex'
+          const model = recipe === 'manual-nanosp' ? 'nanosp' : (LEDGER_MODELS.find((m) => m === variant) ?? 'flex')
           const launchFlags = ['launch', '--emulator', 'ledger', '--ledger-model', model, '--run', runId]
           if (recipe === 'manual-flex' || recipe === 'manual-nanosp') {
             launchFlags.push('--auto-approve')

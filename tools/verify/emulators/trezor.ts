@@ -16,6 +16,7 @@ import {
   REPO_ROOT,
   type RecordedProcess,
   type RunPaths,
+  TREZOR_MODELS,
   type TrezorAgentRecord,
   TrezorAgentRecordSchema,
   type TrezorModel,
@@ -760,12 +761,11 @@ export function probeTrezorHealth(
   health: TrezorHealth,
   deps: ProbeTrezorHealthDeps = {},
 ): TrezorHealthProbeResult {
-  const model: TrezorModel | null =
-    emulator.model === 'safe5' || emulator.model === 'safe3' || emulator.model === 'modelt' ? emulator.model : null
+  const model = TREZOR_MODELS.find((candidate) => candidate === emulator.model) ?? null
   if (model === null) {
     return {
       ok: false,
-      detail: `run.json records Trezor model ${JSON.stringify(emulator.model)}, not safe5, safe3 or modelt`,
+      detail: `run.json records Trezor model ${JSON.stringify(emulator.model)}, not ${TREZOR_MODELS.join(', ')}`,
     }
   }
   if (!health.ok) {

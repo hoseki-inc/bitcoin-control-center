@@ -14,15 +14,22 @@ import {
   runDocker,
 } from '../run'
 
-// Single pin table for the official Trezor core emulator binaries (firmware 2.13.1) and the local runtime image.
-// Binaries are cached per (arch, model) on the host, checked against their pinned SHA-256 on every download and
-// every cache hit, and copied into each container with `docker cp` (never bind-mounted).
+// Single pin table for the official Trezor emulator binaries (core firmware 2.13.1, and legacy firmware 1.12.1 for the
+// Trezor One) and the local runtime image. Binaries are cached per (arch, model) on the host, checked against their
+// pinned SHA-256 on every download and every cache hit, and copied into each container with `docker cp` (never
+// bind-mounted).
 
 export const TREZOR_FIRMWARE_VERSION = '2.13.1'
 export const TREZOR_FIRMWARE_TAG = `core/v${TREZOR_FIRMWARE_VERSION}`
 export const TREZOR_FIRMWARE_REPO = 'https://github.com/trezor/trezor-firmware.git'
 export const TREZOR_FIRMWARE_COMMIT = '4289e23b317e98ab6a5e8237723e0cd57f44934c'
 export const TREZOR_TREZORLIB_VERSION = '0.20.3'
+/** The Trezor One runs the separate legacy firmware; 1.12.1 is the newest published legacy emulator. */
+export const TREZOR_LEGACY_VERSION = '1.12.1'
+export const TREZOR_LEGACY_COMMIT = '1eb0eb9d91b092e571aac63db4ebff2a07fd8a1f'
+/** ts-tvl, the Tropic01 model the Safe 7 emulator needs, at the commit core/v2.13.1 pins as vendor/ts-tvl. */
+export const TROPIC_TVL_REPO = 'https://github.com/tropicsquare/ts-tvl.git'
+export const TROPIC_TVL_COMMIT = 'c28a7d8865866baf442d53e01559e6d3fa87b9e4'
 
 export const TREZOR_BASE_IMAGE =
   'debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0'
@@ -32,35 +39,66 @@ export const TREZOR_IMAGE_REPO = 'bcc-verify-trezor-runtime'
 export const TREZOR_ARCHES = ['arm64', 'amd64'] as const
 export type TrezorArch = (typeof TREZOR_ARCHES)[number]
 
-export const TREZOR_INTERNAL_MODELS: Readonly<Record<TrezorModel, 'T3T1' | 'T3B1' | 'T2T1'>> = {
+export type TrezorInternalModel = 'T3T1' | 'T3B1' | 'T2T1' | 'T2B1' | 'T3W1' | 'T1B1'
+
+export const TREZOR_INTERNAL_MODELS: Readonly<Record<TrezorModel, TrezorInternalModel>> = {
   safe5: 'T3T1',
   safe3: 'T3B1',
   modelt: 'T2T1',
+  'safe3-t2b1': 'T2B1',
+  safe7: 'T3W1',
+  one: 'T1B1',
 }
 
 export const TREZOR_EMU_BASE_URL = 'https://data.trezor.io/dev/firmware/releases/emulators-new'
+export const TREZOR_LEGACY_EMU_BASE_URL = 'https://data.trezor.io/dev/firmware/releases/emulators'
 
-/** Pinned SHA-256 of each unmodified official 2.13.1 Unix emulator ELF, per (arch, model). */
+export function isLegacyTrezor(model: TrezorModel): boolean {
+  return model === 'one'
+}
+
+export function trezorEmuVersion(model: TrezorModel): string {
+  return isLegacyTrezor(model) ? TREZOR_LEGACY_VERSION : TREZOR_FIRMWARE_VERSION
+}
+
+/** Pinned SHA-256 of each unmodified official Unix emulator ELF (core 2.13.1, legacy 1.12.1), per (arch, model). */
 export const PINNED_TREZOR_EMU_SHA256: Readonly<Record<TrezorArch, Readonly<Record<TrezorModel, string>>>> = {
   arm64: {
     safe5: '187acee1c3178f2509db9123d7663a31de3271dde871256be82b69de3d01c1b0',
     safe3: '9fff3256d26ac566abc928fdd51a5e0c04c3218808b5111ab36f393e63274792',
     modelt: '6068cd7b73e9d256e2695449f214516598dab99c9f21d6d7dae41fa0a8f54ad8',
+    'safe3-t2b1': '9683e78db87d45b2f07769cfc1d5364c082ca0b2ae72bb0409205020187a8eec',
+    safe7: '172d6f5d2b78f5d3a0fbe2954a717520e5e6365b009e2cc740aec182192b2fde',
+    one: '1819eba1869b97dc65faf57854933cf4d2e8abdd49262ac4fe8bc886919cef5b',
   },
   amd64: {
     safe5: 'd3354da1ba54ac018c2c86c2686598e403ef235fc052a233c101ef461692729f',
     safe3: '05f30ffdf553ef7c5f9293f9f3b062f2f42a11fb5d3e167d886f81f73ac4e9e8',
     modelt: 'b19a32726e42a39170e4cd10c60772c38a87d3ef69faff30e8b7e0bba5bd2623',
+    'safe3-t2b1': '7fdd10ff1451b4742f4ae9682f3c37120781531e253f9ab3650b0043519dc710',
+    safe7: '5e35f4697bf19c5fa09dd2ea8c28fe876a746b424bf2b21dbe7844fcbec1d57c',
+    one: '2038f417153bc07eafd51786910c5fac4019d086cc14d74f6e3489720553bd4e',
   },
 }
 
 export const TREZOR_IMAGE_CONTEXT_DIR = join(REPO_ROOT, 'tools', 'verify', 'emulators', 'trezor-image')
-const IMAGE_INPUT_FILES = ['Dockerfile', 'requirements.lock', 'agent.py'] as const
+const IMAGE_INPUT_FILES = [
+  'Dockerfile',
+  'requirements.lock',
+  'tropic-build.lock',
+  'tropic-requirements.lock',
+  'agent.py',
+] as const
 
 const CACHE_LOCK_TIMEOUT_MS = 10 * 60_000
 const IMAGE_BUILD_LOCK_TIMEOUT_MS = 20 * 60_000
 
 export function trezorEmuUrl(model: TrezorModel, arch: TrezorArch): string {
+  if (isLegacyTrezor(model)) {
+    return arch === 'arm64'
+      ? `${TREZOR_LEGACY_EMU_BASE_URL}/arm/trezor-emu-legacy-v${TREZOR_LEGACY_VERSION}-arm`
+      : `${TREZOR_LEGACY_EMU_BASE_URL}/trezor-emu-legacy-v${TREZOR_LEGACY_VERSION}`
+  }
   const internal = TREZOR_INTERNAL_MODELS[model]
   const suffix = arch === 'arm64' ? '-arm' : ''
   return `${TREZOR_EMU_BASE_URL}/${internal}/trezor-emu-core-${internal}-v${TREZOR_FIRMWARE_VERSION}${suffix}`
@@ -77,6 +115,8 @@ export function trezorRuntimeImageTag(contextDir: string = TREZOR_IMAGE_CONTEXT_
   hash.update(`snapshot=${TREZOR_APT_SNAPSHOT}\n`)
   hash.update(`repo=${TREZOR_FIRMWARE_REPO}\n`)
   hash.update(`commit=${TREZOR_FIRMWARE_COMMIT}\n`)
+  hash.update(`tropic-repo=${TROPIC_TVL_REPO}\n`)
+  hash.update(`tropic-commit=${TROPIC_TVL_COMMIT}\n`)
   for (const name of IMAGE_INPUT_FILES) {
     hash.update(`file=${name}\n`)
     hash.update(readFileSync(join(contextDir, name)))
@@ -90,7 +130,9 @@ export function trezorRuntimeImageRef(contextDir: string = TREZOR_IMAGE_CONTEXT_
 }
 
 export function trezorFirmwareLabel(model: TrezorModel): string {
-  return `trezor-core ${TREZOR_FIRMWARE_VERSION} (${TREZOR_INTERNAL_MODELS[model]}, ${TREZOR_FIRMWARE_COMMIT.slice(0, 8)})`
+  return isLegacyTrezor(model)
+    ? `trezor-legacy ${TREZOR_LEGACY_VERSION} (${TREZOR_INTERNAL_MODELS[model]}, ${TREZOR_LEGACY_COMMIT.slice(0, 8)})`
+    : `trezor-core ${TREZOR_FIRMWARE_VERSION} (${TREZOR_INTERNAL_MODELS[model]}, ${TREZOR_FIRMWARE_COMMIT.slice(0, 8)})`
 }
 
 const ManifestSchema = z.object({
@@ -114,7 +156,7 @@ export interface TrezorEmuCachePaths {
 }
 
 export function trezorEmuCachePaths(cacheDir: string, arch: TrezorArch, model: TrezorModel): TrezorEmuCachePaths {
-  const keyDir = join(cacheDir, `core-v${TREZOR_FIRMWARE_VERSION}`)
+  const keyDir = join(cacheDir, `${isLegacyTrezor(model) ? 'legacy' : 'core'}-v${trezorEmuVersion(model)}`)
   const dir = join(keyDir, `linux-${arch}`, model)
   return {
     dir,
@@ -201,7 +243,7 @@ export async function ensureTrezorEmu(
       rmSync(cache.manifest, { force: true })
     }
     const url = trezorEmuUrl(options.model, options.arch)
-    log(`Downloading Trezor emulator ${TREZOR_FIRMWARE_VERSION} (${options.model}) for linux/${options.arch}`)
+    log(`Downloading Trezor emulator ${trezorEmuVersion(options.model)} (${options.model}) for linux/${options.arch}`)
     const downloaded = await fetcher(url)
     if (downloaded.isErr()) {
       return Err(downloaded.unwrapErr())
@@ -214,7 +256,7 @@ export async function ensureTrezorEmu(
       )
     }
     const manifest: Manifest = {
-      version: TREZOR_FIRMWARE_VERSION,
+      version: trezorEmuVersion(options.model),
       arch: options.arch,
       model: options.model,
       internalModel: TREZOR_INTERNAL_MODELS[options.model],
@@ -286,6 +328,10 @@ export async function ensureTrezorRuntimeImage(
         `TREZOR_FIRMWARE_REPO=${TREZOR_FIRMWARE_REPO}`,
         '--build-arg',
         `TREZOR_FIRMWARE_COMMIT=${TREZOR_FIRMWARE_COMMIT}`,
+        '--build-arg',
+        `TROPIC_TVL_REPO=${TROPIC_TVL_REPO}`,
+        '--build-arg',
+        `TROPIC_TVL_COMMIT=${TROPIC_TVL_COMMIT}`,
         '-t',
         imageRef,
         contextDir,

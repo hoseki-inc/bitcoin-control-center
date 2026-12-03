@@ -228,12 +228,18 @@ function withPassingInput(
 }
 
 describe('round-parity', () => {
-  it('plans all mapped recipes plus 22 extra/repeated runs and passes parity when clean with packaged signing', () => {
+  it('plans all mapped recipes plus 24 extra/repeated runs and passes parity when clean with packaged signing', () => {
     const mapped = loadMappedRecipeIds()
     assert.ok(mapped.length > 0)
-    assert.equal(buildRoundPlan('test-round', mapped).length, mapped.length + 22)
+    assert.equal(buildRoundPlan('test-round', mapped).length, mapped.length + 24)
+    assert.deepEqual(
+      buildRoundPlan('test-round', mapped)
+        .filter((run) => run.recipe === 'add-ledger')
+        .map((run) => run.variant),
+      ['flex', 'nanosp', 'nanox', 'stax', 'regression'],
+    )
     withPassingInput(mapped, (input) => {
-      assert.equal(input.plannedRuns.length, mapped.length + 22 + IMPLEMENTED_EMULATOR_DEVICES.length)
+      assert.equal(input.plannedRuns.length, mapped.length + 24 + IMPLEMENTED_EMULATOR_DEVICES.length)
       const report = evaluateRoundParity(input)
       assert.equal(report.ok, true, report.failures.join('\n'))
       assert.equal(report.fullRound, true)

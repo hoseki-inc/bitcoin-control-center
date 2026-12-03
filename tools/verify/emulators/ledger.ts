@@ -64,11 +64,14 @@ export type LedgerArch = (typeof LEDGER_ARCHES)[number]
 const ELF_SHA256: Readonly<Record<LedgerModel, string>> = {
   nanosp: 'be32e0d37ae85381bd5bbcf046e65e459abaf0962bb009989a76d5f6704a0801',
   flex: '4d012b9da309c4ed1b0462652674311a257c1444538935342ea025c2ddbb9524',
+  nanox: '04ef5dbf646a73158e5e2437e09ed0e8ba9b24f33c30eff9240c04e31682da78',
+  stax: '4eb85cc2d22ae039af85c4d4f16d8d78214af7af8185c5103c2ce9b1c7fc8122',
 }
 
 /**
  * The SHA-256 of `bin/app.elf` that the pinned builder makes from the pinned commit, per builder platform. Both
- * platforms build the same bytes (measured 2026-11-25 on Docker Desktop, amd64 under emulation). A build for a model
+ * platforms build the same bytes (measured 2026-11-25 on Docker Desktop, amd64 under emulation; nanox and stax
+ * measured 2026-12-03 the same way). A build for a model
  * or platform missing here is refused, never trusted on first use.
  */
 export const PINNED_ELF_SHA256: Readonly<Record<LedgerArch, Readonly<Partial<Record<LedgerModel, string>>>>> = {
@@ -77,7 +80,12 @@ export const PINNED_ELF_SHA256: Readonly<Record<LedgerArch, Readonly<Partial<Rec
 }
 
 /** The builder image's SDK variable for each model. */
-export const LEDGER_SDK_VARS: Readonly<Record<LedgerModel, string>> = { nanosp: 'NANOSP_SDK', flex: 'FLEX_SDK' }
+export const LEDGER_SDK_VARS: Readonly<Record<LedgerModel, string>> = {
+  nanosp: 'NANOSP_SDK',
+  flex: 'FLEX_SDK',
+  nanox: 'NANOX_SDK',
+  stax: 'STAX_SDK',
+}
 
 const SPECULOS_PORT = '5000'
 const CONTAINER_ELF = '/speculos/app-bitcoin.elf'

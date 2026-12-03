@@ -7,6 +7,7 @@ import {
   type DriveOutcome,
   classifyScreen,
   drivePrompt,
+  ledgerModelOf,
   observedFromEvidence,
   pressOnce,
   speculosApi,
@@ -32,10 +33,12 @@ import {
   type EmulatorDevice,
   type EmulatorState,
   HELPER,
+  LEDGER_MODELS,
   type LedgerModel,
   type RecordedProcess,
   type RunPaths,
   type RunTracking,
+  TREZOR_MODELS,
   TrezorAgentRecordSchema,
   type TrezorModel,
   bridgeRecordFile,
@@ -75,10 +78,10 @@ const emulatorStatsStart = trackHelperStats('emulator')
 
 // Controls a run's hardware wallet emulators (Ledger via Speculos + bridge; Trezor via core emulator; Coldcard exits 1 until implemented).
 // Usage: helpers/verify emulator start|stop|status|press|reject|screenshot|disconnect|fault [--run <id>]
-//          --device ledger|trezor|coldcard [--seed primary|secondary|empty] [--model flex|nanosp|safe5|safe3|modelt] [--bridge]
+//          --device ledger|trezor|coldcard [--seed primary|secondary|empty] [--model <ledger or trezor model>] [--bridge]
 //          [--auto-approve] [--button <button>] [--recipe <id>] [--step <name>] [--mode <mode>]
 
-const USAGE = `Usage: ${HELPER} emulator ${EMULATOR_ACTIONS.join('|')} [--run <id>] [--device ${EMULATOR_DEVICES.join('|')}] [--seed primary|secondary|empty] [--model flex|nanosp|safe5|safe3|modelt] [--bridge] [--auto-approve] [--button <button>] [--account normal|segwit|legacy] [--index <n>] [--cancel] [--recipe <id>] [--step <name>] [--mode <mode>]`
+const USAGE = `Usage: ${HELPER} emulator ${EMULATOR_ACTIONS.join('|')} [--run <id>] [--device ${EMULATOR_DEVICES.join('|')}] [--seed primary|secondary|empty] [--model ${[...LEDGER_MODELS, ...TREZOR_MODELS].join('|')}] [--bridge] [--auto-approve] [--button <button>] [--account normal|segwit|legacy] [--index <n>] [--cancel] [--recipe <id>] [--step <name>] [--mode <mode>]`
 
 const DEVICE_LABELS: Readonly<Record<EmulatorDevice, string>> = {
   ledger: 'Ledger',
@@ -202,7 +205,12 @@ function recordedLedger(paths: RunPaths, needsBridge = false): EmulatorState & {
       `The Ledger emulator's container ${ledger.containerId} is ${formatContainerState(inspected)}; stop it and start it again.`,
     )
   }
-  return { ...ledger, model: ledger.model === 'nanosp' ? 'nanosp' : 'flex' }
+  return { ...ledger, model: ledgerModelOf(ledger.model) }
+}
+
+/** A recorded or requested Trezor model, or the Safe 5 (the default) when none is given. */
+function trezorModelOf(model: string | undefined): TrezorModel {
+  return TREZOR_MODELS.find((candidate) => candidate === model) ?? 'safe5'
 }
 
 interface RecordedTrezor {
@@ -234,7 +242,7 @@ function recordedTrezor(paths: RunPaths): RecordedTrezor {
   if (apiResult.isErr()) {
     fail(`Cannot connect to Trezor agent: ${apiResult.unwrapErr()}`)
   }
-  const model: TrezorModel = trezor.model === 'safe3' ? 'safe3' : trezor.model === 'modelt' ? 'modelt' : 'safe5'
+  const model = trezorModelOf(trezor.model)
   return { emulator: { ...trezor, model }, api: apiResult.unwrap() }
 }
 
@@ -467,7 +475,7 @@ switch (command.action) {
       const inspected = inspectTracked(emulator.containerId, tracked.get(emulator.containerId))
       let screen = ''
       if (emulator.device === 'ledger' && inspected.state === 'running') {
-        const model = emulator.model === 'nanosp' ? 'nanosp' : 'flex'
+        const model = ledgerModelOf(emulator.model)
         try {
           const shown = classifyScreen(model, await speculosApi(emulatorApiUrl(emulator)).screen())
           screen = ` screen=${shown.kind} ${JSON.stringify(shown.texts)}`
@@ -546,7 +554,7 @@ switch (command.action) {
 
   case 'start': {
     if (command.device === 'trezor') {
-      const model: TrezorModel = command.model === 'safe3' ? 'safe3' : command.model === 'modelt' ? 'modelt' : 'safe5'
+      const model = trezorModelOf(command.model)
       try {
         trezorEmuCacheDir()
       } catch (error) {
@@ -581,7 +589,7 @@ switch (command.action) {
         `${DEVICE_LABELS[command.device]} emulator runner is not implemented yet (seed: ${command.seed}${modelSuffix}).`,
       )
     }
-    const model: LedgerModel = command.model === 'nanosp' ? 'nanosp' : 'flex'
+    const model = ledgerModelOf(command.model)
     try {
       ledgerElfCacheDir()
     } catch (error) {

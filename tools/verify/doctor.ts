@@ -5,7 +5,7 @@ import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { readArgs } from './args'
 import { countAccounts, sentinelClient, signIn } from './client'
 import { SHIM_FILE, bridgeControl } from './emulators/ledger-bridge'
-import { classifyScreen, screenFromEvents } from './emulators/ledger-driver'
+import { classifyScreen, isTouchLedger, screenFromEvents } from './emulators/ledger-driver'
 import { probeTrezorHealth } from './emulators/trezor'
 import { TREZOR_SHIM_FILE, probeTrezorProxyNonce, trezorBridgeControl } from './emulators/trezor-bridge'
 import { TrezorHealthSchema } from './emulators/trezor-driver'
@@ -22,6 +22,7 @@ import {
   type DockerDaemon,
   type EmulatorState,
   HELPER,
+  LEDGER_MODELS,
   type RunState,
   TrezorAgentRecordSchema,
   bridgeRecordFile,
@@ -246,11 +247,11 @@ async function probeHealth(
     if (emulator.device !== 'ledger') {
       return { ok: response.ok, detail: `HTTP ${response.status}` }
     }
-    const model = emulator.model === 'nanosp' || emulator.model === 'flex' ? emulator.model : null
+    const model = LEDGER_MODELS.find((candidate) => candidate === emulator.model) ?? null
     if (model === null) {
       return {
         ok: false,
-        detail: `run.json records Ledger model ${JSON.stringify(emulator.model)}, not flex or nanosp`,
+        detail: `run.json records Ledger model ${JSON.stringify(emulator.model)}, not ${LEDGER_MODELS.join(', ')}`,
       }
     }
     const elements = screenFromEvents(await response.text())
@@ -262,7 +263,7 @@ async function probeHealth(
       return { ok: true, detail: 'HTTP 200', summary: 'screen idle' }
     }
     const hint =
-      screen.kind === 'result' && model === 'flex'
+      screen.kind === 'result' && isTouchLedger(model)
         ? `it returns to idle by itself in a few seconds; if it stays, dismiss it with ${HELPER} emulator press --device ledger --button dismiss`
         : screen.kind === 'result'
           ? 'it returns to idle by itself; run doctor again in a moment'

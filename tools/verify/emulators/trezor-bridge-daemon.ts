@@ -17,7 +17,8 @@ const { values } = readArgs({
   'record-file': { type: 'string' },
 })
 const model =
-  TREZOR_MODELS.find((candidate) => candidate === values.model) ?? fail('--model safe5|safe3|modelt is required')
+  TREZOR_MODELS.find((candidate) => candidate === values.model) ??
+  fail(`--model ${TREZOR_MODELS.join('|')} is required`)
 const mode = BRIDGE_MODES.find((candidate) => candidate === values.mode) ?? fail('--mode manual|auto is required')
 checkId('Run', values.run ?? fail('--run is required'))
 const loopback = (url: string | undefined): string =>

@@ -15,6 +15,8 @@ export const TrezorLayoutSchema = z.object({
   all_components: z.array(z.string()).default([]),
   page_count: z.number().int().nonnegative().default(1),
   button_request_code: z.string().nullable().optional(),
+  /** Trezor One only: ButtonRequest count and framebuffer hash, since its legacy firmware has no layout tokens. */
+  frame: z.string().optional(),
 })
 export type TrezorLayout = z.infer<typeof TrezorLayoutSchema>
 
@@ -345,6 +347,16 @@ export function classifyTrezorScreen(layout: TrezorLayout): TrezorScreen {
     return { ...base, kind: 'unknown' }
   }
 
+  // Safe 7: every public-key and message prompt is a TextScreen whose action bar confirms each page.
+  if (layout.layout_type === 'Eckhart') {
+    return mc === 'TextScreen' && comps.has('ActionBar') ? { ...base, kind: 'review' } : { ...base, kind: 'unknown' }
+  }
+
+  // Trezor One: the agent reports an unanswered ButtonRequest as LegacyPrompt, confirmed with the right button.
+  if (layout.layout_type === 'Legacy') {
+    return mc === 'LegacyPrompt' ? { ...base, kind: 'review' } : { ...base, kind: 'unknown' }
+  }
+
   return { ...base, kind: 'unknown' }
 }
 
@@ -454,6 +466,7 @@ function layoutFingerprint(layout: TrezorLayout): string {
     layout.text_content,
     layout.all_components,
     layout.page_count,
+    layout.frame ?? null,
   ])
 }
 

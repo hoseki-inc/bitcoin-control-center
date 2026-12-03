@@ -64,11 +64,11 @@ export type EmulatorDevice = (typeof EMULATOR_DEVICES)[number]
 export const EMULATOR_SEED_NAMES = ['primary', 'secondary', 'empty'] as const
 export type EmulatorSeedName = (typeof EMULATOR_SEED_NAMES)[number]
 
-export const LEDGER_MODELS = ['flex', 'nanosp'] as const
+export const LEDGER_MODELS = ['flex', 'nanosp', 'nanox', 'stax'] as const
 export type LedgerModel = (typeof LEDGER_MODELS)[number]
 export const DEFAULT_LEDGER_MODEL: LedgerModel = 'flex'
 
-export const TREZOR_MODELS = ['safe5', 'safe3', 'modelt'] as const
+export const TREZOR_MODELS = ['safe5', 'safe3', 'modelt', 'safe3-t2b1', 'safe7', 'one'] as const
 export type TrezorModel = (typeof TREZOR_MODELS)[number]
 export const DEFAULT_TREZOR_MODEL: TrezorModel = 'safe5'
 export const DEFAULT_TREZOR_SEED: EmulatorSeedName = 'secondary'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin HTTP RPC agent wrapping the official Trezor core emulator and trezorlib 0.20.3.
+"""Thin HTTP RPC agent wrapping the official Trezor core or legacy (Trezor One) emulator and trezorlib 0.20.3.
 
 Wire and DebugLink use separate UDP channels with independent locks so button presses
 and screen reads can arrive while a wire call (get_public_node, sign_message) blocks
@@ -17,6 +17,7 @@ import os
 import platform
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -26,9 +27,10 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from trezorlib import btc, debuglink, device, messages
+from trezorlib import btc, debuglink, device, messages, models
 from trezorlib.client import AppManifest, TrezorClient, get_client
 from trezorlib.debuglink import DebugLink
+from trezorlib.thp.pairing import default_pairing_flow
 from trezorlib.exceptions import Cancelled, TrezorFailure
 from trezorlib.tools import parse_path
 from trezorlib.transport.udp import UdpTransport
@@ -41,6 +43,14 @@ PROFILE_DIR = os.environ.get("TREZOR_PROFILE_DIR", "/tmp/trezor-profile")
 SCREEN_DIR = os.environ.get("TREZOR_SCREEN_DIR", "/tmp/trezor-screens")
 UDP_PORT = int(os.environ.get("TREZOR_UDP_PORT", "21324"))
 MODEL_HINT = os.environ.get("TREZOR_MODEL", "T3T1")
+# Trezor One runs the separate legacy emulator: no structured layouts, a 128x64 framebuffer instead.
+LEGACY = MODEL_HINT == "T1B1"
+# Caesar layout (Safe 3, both chips) has left/right buttons instead of swipes.
+CAESAR = MODEL_HINT in ("T3B1", "T2B1")
+TROPIC_DIR = "/opt/tropic"
+TROPIC_PYTHON = "/opt/tropic-venv/bin/python"
+TROPIC_PORT = UDP_PORT + 6
+TROPIC_WAIT_S = 20.0
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SCREENSHOT_TIMEOUT_S = 3.0
 
@@ -60,6 +70,30 @@ def dynamic_loader_path() -> str:
     if machine in ("x86_64", "amd64"):
         return "/lib64/ld-linux-x86-64.so.2"
     raise RuntimeError(f"Unsupported architecture for dynamic loader: {machine}")
+
+
+def internal_model_of(features: Any) -> str | None:
+    # Trezor One firmware reports model "1" and no internal_model; Trezor Connect fills in T1B1 the same way.
+    if features.internal_model is None and features.model == "1":
+        return "T1B1"
+    return features.internal_model
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+
+def legacy_png(frame: bytes) -> bytes:
+    """Renders the Trezor One 128x64 1-bit framebuffer as a grayscale PNG, the way trezorlib's own T1 screenshots do."""
+    pixels: list[int] = []
+    for byteline in range(64 // 8):
+        row = frame[byteline * 128 : byteline * 128 + 128]
+        for bit in range(8):
+            pixels.extend(255 if px & (1 << bit) else 0 for px in row)
+    pixels.reverse()
+    raw = b"".join(b"\x00" + bytes(pixels[y * 128 : (y + 1) * 128]) for y in range(64))
+    header = struct.pack(">IIBBBBB", 128, 64, 8, 0, 0, 0, 0)
+    return PNG_SIGNATURE + _png_chunk(b"IHDR", header) + _png_chunk(b"IDAT", zlib.compress(raw)) + _png_chunk(b"IEND", b"")
 
 
 def sha256_file(path: str) -> str:
@@ -206,6 +240,13 @@ class EmulatorRuntime:
         self.transport: UdpTransport | None = None
         self.debug_transport: UdpTransport | None = None
         self.last_button_request_code: str | None = None
+        # Trezor One: counts ButtonRequests and the last one a press answered, so a pressed screen reads as
+        # in transition until the device asks again or the call returns.
+        self.button_requests = 0
+        self.answered_button_requests = 0
+        self.tropic: subprocess.Popen[bytes] | None = None
+        if MODEL_HINT == "T3W1":
+            self._start_tropic_model()
         self._start_emulator()
 
     def _read_token(self) -> str:
@@ -214,6 +255,41 @@ class EmulatorRuntime:
         if not tok:
             raise RuntimeError("Empty agent token")
         return tok
+
+    def _start_tropic_model(self) -> None:
+        os.makedirs(PROFILE_DIR, exist_ok=True)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = TROPIC_DIR
+        self.tropic = subprocess.Popen(
+            [
+                TROPIC_PYTHON,
+                "-m",
+                "tvl.server.server",
+                "tcp",
+                "-c",
+                os.path.join(TROPIC_DIR, "model-config.yml"),
+                "-p",
+                str(TROPIC_PORT),
+                "-o",
+                os.path.join(PROFILE_DIR, "tropic-model-output.yml"),
+            ],
+            cwd=PROFILE_DIR,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=sys.stderr,
+        )
+        deadline = time.monotonic() + TROPIC_WAIT_S
+        while time.monotonic() < deadline:
+            if self.tropic.poll() is not None:
+                raise RuntimeError(f"Tropic01 model exited early with code {self.tropic.returncode}")
+            try:
+                with socket.create_connection(("127.0.0.1", TROPIC_PORT), timeout=1):
+                    # trezorlib's own launcher waits 2 s more: the model can accept before it answers.
+                    time.sleep(2)
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError(f"Tropic01 model did not listen on TCP {TROPIC_PORT} within {TROPIC_WAIT_S:.0f}s")
 
     def _start_emulator(self) -> None:
         os.makedirs(PROFILE_DIR, exist_ok=True)
@@ -227,9 +303,12 @@ class EmulatorRuntime:
         env["TREZOR_DISABLE_FADING"] = "1"
         env["TREZOR_AUTO_LOCK_DELAY_MS"] = "0"
         env["TREZOR_DEBUG_LINK"] = "1"
+        env["TROPIC_MODEL_PORT"] = str(TROPIC_PORT)
         self.proc = subprocess.Popen(
             [loader, ELF_PATH],
             env=env,
+            # The legacy emulator keeps its storage (emulator.img) in its working directory.
+            cwd=PROFILE_DIR,
             stdout=sys.stderr,
             stderr=sys.stderr,
         )
@@ -241,20 +320,24 @@ class EmulatorRuntime:
             try:
                 transport = UdpTransport(f"127.0.0.1:{UDP_PORT}")
                 transport.wait_until_ready(timeout=1.0)
+                debug_transport = UdpTransport(f"127.0.0.1:{UDP_PORT + 1}")
+                debug = DebugLink(debug_transport)
+                debug.open()
+                debug.model = models.by_internal_name(MODEL_HINT)
                 client = get_client(AppManifest("bcc-verify"), transport)
+                if not client.pairing.is_paired():
+                    # THP devices (Safe 7) refuse calls until paired. Debug firmware offers SkipPairing,
+                    # which still asks for an on-device confirmation that DebugLink gives.
+                    self._while_confirming(debug, lambda: default_pairing_flow(client.pairing, request_credential=False))
                 orig_cb = client._callback_button
 
                 def _record_button_request(session: Any, msg: Any) -> Any:
                     code = getattr(msg, "code", None)
+                    self.button_requests += 1
                     self.last_button_request_code = code.name if hasattr(code, "name") else (str(code) if code is not None else None)
                     return orig_cb(session, msg)
 
                 client._callback_button = _record_button_request  # type: ignore[method-assign]
-                debug_transport = UdpTransport(f"127.0.0.1:{UDP_PORT + 1}")
-                debug = DebugLink(debug_transport)
-                debug.open()
-                if getattr(debug, "model", None) is None and getattr(client, "model", None) is not None:
-                    debug.model = client.model
                 self.transport = transport
                 self.client = client
                 self.debug_transport = debug_transport
@@ -265,8 +348,29 @@ class EmulatorRuntime:
                 time.sleep(0.15)
         raise RuntimeError(f"Emulator did not become ready on UDP {UDP_PORT}: {last_err}")
 
+    def _while_confirming(self, debug: DebugLink, work: Any) -> None:
+        done = threading.Event()
+
+        def _confirm() -> None:
+            while not done.is_set():
+                time.sleep(0.12)
+                try:
+                    if debug.read_layout().main_component() not in ("Homescreen", "", "no main component"):
+                        debug.press_yes(wait=False)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        helper = threading.Thread(target=_confirm, daemon=True)
+        helper.start()
+        try:
+            work()
+        finally:
+            done.set()
+            helper.join(timeout=2)
+
     def is_running(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        emulator_up = self.proc is not None and self.proc.poll() is None
+        return emulator_up and (self.tropic is None or self.tropic.poll() is None)
 
     def _layout_dict(self, layout: Any) -> dict[str, Any]:
         raw = getattr(layout, "json_str", None)
@@ -300,15 +404,57 @@ class EmulatorRuntime:
             "raw": parsed_raw,
         }
 
+    def _legacy_framebuffer(self) -> bytes:
+        assert self.debug is not None
+        frame = self.debug.state().layout
+        if frame is None or len(frame) != 128 * 64 // 8:
+            raise RuntimeError(f"Trezor One DebugLink returned a {0 if frame is None else len(frame)}-byte framebuffer, expected 1024")
+        return bytes(frame)
+
+    def _legacy_layout(self) -> dict[str, Any]:
+        # The legacy firmware has no layout tokens. A wire call with an unanswered ButtonRequest is a prompt;
+        # one whose request a press answered is in transition; anything else is the home screen.
+        frame = self._legacy_framebuffer()
+        in_call = self.wire_lock.locked()
+        if in_call and self.button_requests > self.answered_button_requests:
+            main = "LegacyPrompt"
+        elif in_call and self.last_button_request_code is not None:
+            main = ""
+        else:
+            main = "Homescreen"
+        return {
+            "layout_type": "Legacy",
+            "main_component": main,
+            "title": "",
+            "subtitle": "",
+            "text_content": "",
+            "all_components": [main] if main else [],
+            "page_count": 1,
+            "button_request_code": self.last_button_request_code if main == "LegacyPrompt" else None,
+            "frame": f"{self.button_requests}:{hashlib.sha256(frame).hexdigest()[:16]}",
+            "raw": None,
+        }
+
     def read_screen(self) -> dict[str, Any]:
         assert self.debug is not None
         with self.debug_lock:
+            if LEGACY:
+                return self._legacy_layout()
             layout = self.debug.read_layout()
             return self._layout_dict(layout)
 
     def press(self, button: str, wait_change: bool = False) -> dict[str, Any]:
         assert self.debug is not None
         with self.debug_lock:
+            if LEGACY:
+                if button not in ("yes", "no"):
+                    raise ValueError(f"Trezor One has only yes and no, not {button}")
+                self.answered_button_requests = self.button_requests
+                if button == "yes":
+                    self.debug.press_yes(wait=False)
+                else:
+                    self.debug.press_no(wait=False)
+                return self._legacy_layout()
             if button == "yes":
                 cur_comps = set(self.debug.read_layout().all_components())
                 if MODEL_HINT == "T3T1" and "VerticalMenu" in cur_comps:
@@ -323,12 +469,12 @@ class EmulatorRuntime:
                 else:
                     self.debug.press_info(wait=wait_change)
             elif button == "next":
-                if MODEL_HINT == "T3B1":
+                if CAESAR:
                     self.debug.press_right(wait=wait_change)
                 else:
                     self.debug.swipe_up(wait=wait_change)
             elif button == "back":
-                if MODEL_HINT == "T3B1":
+                if CAESAR:
                     self.debug.press_left(wait=wait_change)
                 else:
                     self.debug.swipe_down(wait=wait_change)
@@ -342,6 +488,8 @@ class EmulatorRuntime:
     def screenshot(self) -> bytes:
         assert self.debug is not None
         with self.debug_lock:
+            if LEGACY:
+                return legacy_png(self._legacy_framebuffer())
             shot_dir = os.path.join(SCREEN_DIR, f"shot-{time.time_ns()}")
             os.makedirs(shot_dir, exist_ok=True)
             try:
@@ -388,7 +536,7 @@ class EmulatorRuntime:
                 "pin_protection": f.pin_protection,
                 "passphrase_protection": f.passphrase_protection,
                 "model": f.model,
-                "internal_model": f.internal_model,
+                "internal_model": internal_model_of(f),
                 "fw_vendor": f.fw_vendor,
                 "unlocked": f.unlocked,
                 "session_id": f.session_id.hex() if f.session_id else None,
@@ -447,7 +595,7 @@ class EmulatorRuntime:
                 "label": f.label,
                 "initialized": f.initialized,
                 "model": f.model,
-                "internal_model": f.internal_model,
+                "internal_model": internal_model_of(f),
             }
 
     def public_key(
@@ -560,6 +708,18 @@ class EmulatorRuntime:
 
     def cancel(self) -> dict[str, Any]:
         assert self.debug is not None
+        if LEGACY:
+            with self.debug_lock:
+                before = self._legacy_layout()
+                if before["main_component"] == "LegacyPrompt":
+                    self.answered_button_requests = self.button_requests
+                    self.debug.press_no(wait=False)
+            deadline = time.monotonic() + 3.0
+            after = self.read_screen()
+            while after["main_component"] != "Homescreen" and time.monotonic() < deadline:
+                time.sleep(0.05)
+                after = self.read_screen()
+            return {"ok": after["main_component"] == "Homescreen", "screen": after}
         with self.debug_lock:
             before = self._layout_dict(self.debug.read_layout())
             if before.get("main_component") == "Homescreen":
@@ -582,12 +742,13 @@ class EmulatorRuntime:
             return {"ok": cleared, "screen": after}
 
     def shutdown(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        for proc in (self.proc, self.tropic):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
 
 def make_handler(rt: EmulatorRuntime) -> type[BaseHTTPRequestHandler]:

@@ -67,6 +67,8 @@ export type BridgeMode = (typeof BRIDGE_MODES)[number]
 const PRODUCTS: Readonly<Record<LedgerModel, { productId: number; productName: string }>> = {
   flex: { productId: 0x7011, productName: 'Ledger Flex' },
   nanosp: { productId: 0x5011, productName: 'Nano S Plus' },
+  nanox: { productId: 0x4011, productName: 'Nano X' },
+  stax: { productId: 0x6011, productName: 'Stax' },
 }
 
 /** A page's hold on the device, and the device generation it was opened on. */

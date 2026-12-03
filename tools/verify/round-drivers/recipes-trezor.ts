@@ -71,6 +71,85 @@ function isTrezorIoHost(urlString: string): boolean {
 const SECONDARY_NATIVE_SEGWIT_ADDRESS = 'bc1qannfxke2tfd4l7vhepehpvt05y83v3qsf6nfkk'
 const PRIMARY_NATIVE_SEGWIT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
 
+const PRIMARY_NESTED_SEGWIT_ADDRESS = '37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf'
+const SECONDARY_NESTED_SEGWIT_ADDRESS = '3L6TyTisPBmrDAj6RoKmDzNnj4eQi54gD2'
+const PRIMARY_LEGACY_ADDRESS = '1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA'
+const SECONDARY_LEGACY_ADDRESS = '1JAd7XCBzGudGpJQSDSfpmJhiygtLQWaGL'
+
+/**
+ * The models add-trezor connects and signs with after Safe 5, each on its own funded account because the app
+ * refuses a second account with the same descriptor. The photo and name come from `features.model` and the
+ * stored model from `internal_model` (trezor-utils.ts), so Safe 7, which neither maps, shows the Trezor 1 photo
+ * and stores no model.
+ */
+const ADD_TREZOR_MODELS = [
+  {
+    model: 'safe3',
+    seed: 'primary',
+    account: 'normal',
+    balance: '0.20000000',
+    imageAlt: 'Trezor Safe 3',
+    imageFile: 'trezor-safe-3.png',
+    displayName: 'Trezor Safe 3 (Verify Trezor)',
+    storedModel: 'Safe 3',
+    derivationPath: 'm/84h/0h/0h',
+    address: PRIMARY_NATIVE_SEGWIT_ADDRESS,
+    otherKeyAddress: SECONDARY_NATIVE_SEGWIT_ADDRESS,
+  },
+  {
+    model: 'modelt',
+    seed: 'primary',
+    account: 'segwit',
+    balance: '0.15000000',
+    imageAlt: 'Trezor Model T',
+    imageFile: 'trezor-model-t.png',
+    displayName: 'Trezor T (Verify Trezor)',
+    storedModel: 'T',
+    derivationPath: 'm/49h/0h/0h',
+    address: PRIMARY_NESTED_SEGWIT_ADDRESS,
+    otherKeyAddress: SECONDARY_NESTED_SEGWIT_ADDRESS,
+  },
+  {
+    model: 'safe3-t2b1',
+    seed: 'primary',
+    account: 'legacy',
+    balance: '0.05000000',
+    imageAlt: 'Trezor Safe 3',
+    imageFile: 'trezor-safe-3.png',
+    displayName: 'Trezor Safe 3 (Verify Trezor)',
+    storedModel: 'Safe 3 (Bitcoin-only)',
+    derivationPath: 'm/44h/0h/0h',
+    address: PRIMARY_LEGACY_ADDRESS,
+    otherKeyAddress: SECONDARY_LEGACY_ADDRESS,
+  },
+  {
+    model: 'safe7',
+    seed: 'secondary',
+    account: 'segwit',
+    balance: '0.07000000',
+    imageAlt: 'Trezor 1',
+    imageFile: 'trezor-one.png',
+    displayName: 'Trezor Safe 7 (Verify Trezor)',
+    storedModel: null,
+    derivationPath: 'm/49h/0h/0h',
+    address: SECONDARY_NESTED_SEGWIT_ADDRESS,
+    otherKeyAddress: PRIMARY_NESTED_SEGWIT_ADDRESS,
+  },
+  {
+    model: 'one',
+    seed: 'secondary',
+    account: 'legacy',
+    balance: '0.03000000',
+    imageAlt: 'Trezor 1',
+    imageFile: 'trezor-one.png',
+    displayName: 'Trezor 1 (Verify Trezor)',
+    storedModel: 'One',
+    derivationPath: 'm/44h/0h/0h',
+    address: SECONDARY_LEGACY_ADDRESS,
+    otherKeyAddress: PRIMARY_LEGACY_ADDRESS,
+  },
+] as const
+
 async function assertTrezorMarker(page: Page, driveUrl: string): Promise<z.infer<typeof TrezorMarkerSchema>> {
   const markerJson = await page.evaluate((): string => {
     const desc = Object.getOwnPropertyDescriptor(window, '__bccVerifyTrezor')
@@ -602,96 +681,110 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     )
     log(`Safe 5 add-trezor complete: claim=${safe5ClaimId} calls=+${safe5CallsAfter.length}`)
 
-    await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
-    const safe3StartOut = await runHelperChecked(
-      ['emulator', 'start', '--device', 'trezor', '--model', 'safe3', '--seed', 'primary', '--bridge', '--run', runId],
-      helperOpts,
-    )
-    const safe3DriveUrl = parseOpenUrl(safe3StartOut)
-    const safe3Control = readTrezorControl(runId)
+    const added: string[] = []
+    for (const spec of ADD_TREZOR_MODELS) {
+      await runHelperChecked(['emulator', 'stop', '--device', 'trezor', '--run', runId], helperOpts)
+      const startOut = await runHelperChecked(
+        [
+          'emulator',
+          'start',
+          '--device',
+          'trezor',
+          '--model',
+          spec.model,
+          '--seed',
+          spec.seed,
+          '--bridge',
+          '--run',
+          runId,
+        ],
+        helperOpts,
+      )
+      const modelDriveUrl = parseOpenUrl(startOut)
+      const control = readTrezorControl(runId)
 
-    await page.goto(`${safe3DriveUrl}/accounts/verify/trezor`, { waitUntil: 'networkidle', timeout: 30_000 })
-    const safe3Marker = await assertTrezorMarker(page, safe3DriveUrl)
-    await page
-      .getByText('Verifying Ownership With Your Trezor', { exact: true })
-      .waitFor({ state: 'visible', timeout: 15_000 })
+      await page.goto(`${modelDriveUrl}/accounts/verify/trezor`, { waitUntil: 'networkidle', timeout: 30_000 })
+      const marker = await assertTrezorMarker(page, modelDriveUrl)
+      await page
+        .getByText('Verifying Ownership With Your Trezor', { exact: true })
+        .waitFor({ state: 'visible', timeout: 15_000 })
 
-    await page.getByRole('button', { name: 'Next', exact: true }).click()
-    await page.getByText('Choose Your Trezor Account', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
+      await page.getByRole('button', { name: 'Next', exact: true }).click()
+      await page.getByText('Choose Your Trezor Account', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
 
-    await page.getByRole('button', { name: 'Next', exact: true }).click()
-    await waitForAwaitingPick(safe3Control)
-    await runHelperChecked(
-      ['emulator', 'pick', '--device', 'trezor', '--account', 'normal', '--run', runId],
-      helperOpts,
-    )
-    await waitForTrezorPrompt(runId, helperOpts)
-    await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+      await page.getByRole('button', { name: 'Next', exact: true }).click()
+      await waitForAwaitingPick(control)
+      await runHelperChecked(
+        ['emulator', 'pick', '--device', 'trezor', '--account', spec.account, '--run', runId],
+        helperOpts,
+      )
+      await waitForTrezorPrompt(runId, helperOpts)
+      await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
 
-    await page.getByText('Account Connected', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
-    await page.getByText('0.20000000 BTC').waitFor({ state: 'visible', timeout: 15_000 })
-    const safe3Img = page.locator('img[alt="Trezor Safe 3"]').first()
-    await safe3Img.waitFor({ state: 'visible', timeout: 10_000 })
-    const safe3ImgSrc = await safe3Img.getAttribute('src')
-    assert.ok(
-      safe3ImgSrc?.includes('trezor-safe-3.png') === true,
-      `Expected Safe 3 image src, got ${String(safe3ImgSrc)}`,
-    )
-    await page.getByRole('button', { name: 'Expand wallet details', exact: true }).click()
-    const safe3NameInput = page.locator('input').first()
-    await safe3NameInput.waitFor({ state: 'visible', timeout: 10_000 })
-    assert.equal(await safe3NameInput.inputValue(), 'Trezor Safe 3 (Verify Trezor)')
-    await snap('safe3-connected')
+      await page.getByText('Account Connected', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
+      await page.getByText(`${spec.balance} BTC`).waitFor({ state: 'visible', timeout: 15_000 })
+      const img = page.locator(`img[alt="${spec.imageAlt}"]`).first()
+      await img.waitFor({ state: 'visible', timeout: 10_000 })
+      const imgSrc = await img.getAttribute('src')
+      assert.ok(
+        imgSrc?.includes(spec.imageFile) === true,
+        `Expected ${spec.model} image ${spec.imageFile}, got ${String(imgSrc)}`,
+      )
+      await page.getByRole('button', { name: 'Expand wallet details', exact: true }).click()
+      const nameInput = page.locator('input').first()
+      await nameInput.waitFor({ state: 'visible', timeout: 10_000 })
+      assert.equal(await nameInput.inputValue(), spec.displayName)
+      await snap(`${spec.model}-connected`)
 
-    await page.getByRole('button', { name: 'Yes, Continue', exact: true }).click()
-    await page.waitForURL(/\/accounts\/[^/]+\/signing/, { timeout: 20_000 })
-    const safe3ClaimMatch = /\/accounts\/([^/]+)\/signing/.exec(page.url())
-    assert.ok(safe3ClaimMatch?.[1] !== undefined, `Expected Safe 3 claim ID in URL ${page.url()}`)
-    const safe3ClaimId = safe3ClaimMatch[1]
-    assert.notEqual(safe3ClaimId, safe5ClaimId)
+      await page.getByRole('button', { name: 'Yes, Continue', exact: true }).click()
+      await page.waitForURL(/\/accounts\/[^/]+\/signing/, { timeout: 20_000 })
+      const claimMatch = /\/accounts\/([^/]+)\/signing/.exec(page.url())
+      assert.ok(claimMatch?.[1] !== undefined, `Expected ${spec.model} claim ID in URL ${page.url()}`)
+      const claimId = claimMatch[1]
+      assert.notEqual(claimId, safe5ClaimId)
 
-    await advanceSigningToProveControl(page)
-    await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
-    await waitForTrezorPrompt(runId, helperOpts)
-    await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+      await advanceSigningToProveControl(page)
+      await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
+      await waitForTrezorPrompt(runId, helperOpts)
+      await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
 
-    await page.waitForURL(new RegExp(`/accounts/verify/receipt/${safe3ClaimId}`), { timeout: 30_000 })
-    await page.getByText('Trezor Verified!', { exact: true }).waitFor({ state: 'visible', timeout: 20_000 })
-    await page.getByText('0.20000000').waitFor({ state: 'visible', timeout: 10_000 })
-    await snap('safe3-verified')
+      await page.waitForURL(new RegExp(`/accounts/verify/receipt/${claimId}`), { timeout: 30_000 })
+      await page.getByText('Trezor Verified!', { exact: true }).waitFor({ state: 'visible', timeout: 20_000 })
+      await page.getByText(spec.balance).waitFor({ state: 'visible', timeout: 10_000 })
+      await snap(`${spec.model}-verified`)
 
-    const storedSafe3 = queryTrezorClaim(runId, safe3ClaimId, attemptDir, 'stored-safe3-verified.json')
-    assert.equal(storedSafe3.status, 'verified')
-    assert.equal(storedSafe3.model, 'Safe 3')
-    assert.equal(storedSafe3.derivation_path, 'm/84h/0h/0h')
-    assert.equal(storedSafe3.address, PRIMARY_NATIVE_SEGWIT_ADDRESS)
-    assert.equal(storedSafe3.is_satisfied, 1)
-    assert.ok(storedSafe3.signed_at !== null && storedSafe3.signed_at.length > 0)
-    assert.ok(storedSafe3.signature !== null && storedSafe3.signature.length > 0)
-    verifyStoredSignatureOracle({
-      address: PRIMARY_NATIVE_SEGWIT_ADDRESS,
-      message: formatSentinelSignedMessage(storedSafe3.message_id, storedSafe3.message_text),
-      signature: storedSafe3.signature,
-      otherKeyAddress: SECONDARY_NATIVE_SEGWIT_ADDRESS,
-    })
+      const stored = queryTrezorClaim(runId, claimId, attemptDir, `stored-${spec.model}-verified.json`)
+      assert.equal(stored.status, 'verified')
+      assert.equal(stored.model, spec.storedModel)
+      assert.equal(stored.derivation_path, spec.derivationPath)
+      assert.equal(stored.address, spec.address)
+      assert.equal(stored.is_satisfied, 1)
+      assert.ok(stored.signed_at !== null && stored.signed_at.length > 0)
+      assert.ok(stored.signature !== null && stored.signature.length > 0)
+      verifyStoredSignatureOracle({
+        address: spec.address,
+        message: formatSentinelSignedMessage(stored.message_id, stored.message_text),
+        signature: stored.signature,
+        otherKeyAddress: spec.otherKeyAddress,
+      })
 
-    await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
-    await page.getByText('Trezor Verified!', { exact: true }).waitFor({ state: 'visible', timeout: 15_000 })
-    await page.getByText('0.20000000').waitFor({ state: 'visible', timeout: 10_000 })
+      await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
+      await page.getByText('Trezor Verified!', { exact: true }).waitFor({ state: 'visible', timeout: 15_000 })
+      await page.getByText(spec.balance).waitFor({ state: 'visible', timeout: 10_000 })
 
-    const safe3Calls = (await safe3Control.status()).calls
-    assert.equal(
-      safe3Calls.some((c) => c.method === 'getFeatures' && c.success === true),
-      true,
-    )
-    assert.equal(
-      safe3Calls.some((c) => c.method === 'selectAccount' && c.success === true),
-      true,
-    )
-    assert.equal(
-      safe3Calls.some((c) => c.method === 'signMessage' && c.success === true),
-      true,
-    )
+      const calls = (await control.status()).calls
+      for (const method of ['getFeatures', 'selectAccount', 'signMessage']) {
+        assert.equal(
+          calls.some((c) => c.method === method && c.success === true),
+          true,
+          `${spec.model}: no successful ${method}`,
+        )
+      }
+      log(`${spec.model} add-trezor complete: claim=${claimId}`)
+      added.push(
+        `- ${spec.model} drive URL: \`${modelDriveUrl}\` (marker \`wsRoute=${marker.wsRoute}\`), claim \`${claimId}\` (stored model \`${String(stored.model)}\`, name \`${spec.displayName}\`, image \`${imgSrc}\`, path \`${spec.derivationPath}\`, balance \`${spec.balance} BTC\`, oracle + reload verified)`,
+      )
+    }
     assert.deepEqual(trezorIoRequests, [], `Unexpected network requests to trezor.io: ${trezorIoRequests.join(', ')}`)
 
     const traceLines = [
@@ -700,8 +793,7 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
       `- Run: \`${runId}\``,
       `- Safe 5 drive URL: \`${driveUrl}\` (marker \`wsRoute=${safe5Marker.wsRoute}\`)`,
       `- Safe 5 claim: \`${safe5ClaimId}\` (model \`Safe 5\`, image \`${safe5ImgSrc}\`, balance \`0.12000000 BTC\`, user-reject verified, re-sign + oracle + reload verified)`,
-      `- Safe 3 drive URL: \`${safe3DriveUrl}\` (marker \`wsRoute=${safe3Marker.wsRoute}\`)`,
-      `- Safe 3 claim: \`${safe3ClaimId}\` (model \`Safe 3\`, image \`${safe3ImgSrc}\`, balance \`0.20000000 BTC\`, oracle + reload verified)`,
+      ...added,
       `- Requests to \`*.trezor.io\`: 0`,
       '',
     ]
