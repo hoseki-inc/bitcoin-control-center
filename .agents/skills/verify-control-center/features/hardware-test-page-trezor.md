@@ -4,7 +4,7 @@ A developer page reads the connected hardware wallet's details and prints them a
 
 ## Sub-features
 
-Proves: `trezor-details`
+Proves: `trezor-details`, `trezor-error`
 
 ## How to get to it (user POV)
 

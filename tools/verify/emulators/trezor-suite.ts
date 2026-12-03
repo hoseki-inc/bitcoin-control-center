@@ -5,6 +5,13 @@ import bs58check from 'bs58check'
 import { z } from 'zod'
 import type { BridgeMode } from './ledger-bridge'
 import { type TrezorAgentApi, TrezorAgentError, type TrezorFeatures } from './trezor-driver'
+import {
+  type TrezorFault,
+  type TrezorQuarantineReason,
+  type TrezorQuarantineState,
+  corruptSignatureBase64,
+  faultErrorForCall,
+} from './trezor-fault'
 
 export const TREZOR_PICK_ACCOUNT_TYPES = ['normal', 'segwit', 'legacy'] as const
 export type TrezorPickAccountType = (typeof TREZOR_PICK_ACCOUNT_TYPES)[number]
@@ -54,6 +61,13 @@ export interface TrezorSuite {
   awaitingPick: () => boolean
   inFlightMethod: () => string | null
   callLog: () => readonly SuiteCallLogEntry[]
+  fault: () => TrezorFault
+  attached: () => boolean
+  generation: () => number
+  quarantine: () => TrezorQuarantineState | null
+  setFault: (mode: TrezorFault) => { ok: true } | { ok: false; status: number; detail: string }
+  disconnect: () => Promise<{ ok: true } | { ok: false; status: number; detail: string }>
+  setQuarantine: (reason: TrezorQuarantineReason, detail: string) => void
 }
 
 const XPUB_VERSION_PLAIN = Buffer.from([0x04, 0x88, 0xb2, 0x1e])
@@ -215,9 +229,14 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
     method: string
     socketId: string
     cancelled: boolean
+    disconnected: boolean
     reachedDevice: boolean
   } | null = null
 
+  let fault: TrezorFault = 'ok'
+  let attached = true
+  let generation = 1
+  let quarantine: TrezorQuarantineState | null = null
   let pendingPickResolver: ((decision: TrezorPickDecision) => void) | null = null
   let cachedDeviceMeta: SuiteReply['device']
 
@@ -313,12 +332,14 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
         })
         const formatted = formatConnectXpubs(key.xpub, spec.scriptType, false)
         const device = await ensureDeviceMeta()
+        const outPath = fault === 'missing-path' ? '' : fault === 'invalid-path' ? 'not/a/valid/path' : serializedPath
+        const outXpub = fault === 'no-xpub' ? '' : (formatted.xpubSegwit ?? formatted.xpub)
         return {
           payload: [
             {
               symbol: 'btc',
-              path: serializedPath,
-              xpub: formatted.xpubSegwit ?? formatted.xpub,
+              path: outPath,
+              xpub: outXpub,
               accountType,
             },
           ],
@@ -441,10 +462,11 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
           no_script_type: params.noScriptType === true,
         })
         const device = await ensureDeviceMeta()
+        const signature = fault === 'bad-sig' ? corruptSignatureBase64(signed.signature) : signed.signature
         return {
           payload: {
             address: signed.address,
-            signature: signed.signature,
+            signature,
           },
           device,
         }
@@ -516,6 +538,47 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
       const callPayload = callParsed.unwrap()
       const { method } = callPayload
 
+      if (quarantine !== null) {
+        return {
+          id: msg.id,
+          success: false,
+          error: { code: 'Device_CallInProgress', message: `Trezor bridge quarantined: ${quarantine.detail}` },
+        }
+      }
+
+      if (!attached) {
+        return {
+          id: msg.id,
+          success: false,
+          error: { code: 'Device_Disconnect', message: 'Device disconnected' },
+        }
+      }
+
+      const preCallFault = faultErrorForCall(fault)
+      if (preCallFault !== null) {
+        const entry: SuiteCallLogEntry = {
+          id: msg.id,
+          method,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          success: false,
+        }
+        if (preCallFault.code !== undefined) {
+          entry.errorCode = preCallFault.code
+        }
+        logEntries.push(entry)
+        log(`suite call ${method} injected fault ${fault} (${preCallFault.code ?? 'error'}): ${preCallFault.error}`)
+        const faultErrPayload: SerializedConnectError = { message: preCallFault.error }
+        if (preCallFault.code !== undefined) {
+          faultErrPayload.code = preCallFault.code
+        }
+        return {
+          id: msg.id,
+          success: false,
+          error: faultErrPayload,
+        }
+      }
+
       if (activeCall !== null) {
         return {
           id: msg.id,
@@ -541,10 +604,14 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
         method,
         socketId,
         cancelled: false,
+        disconnected: false,
         reachedDevice: false,
       }
       try {
         const result = await executeMethod(method, callPayload)
+        if (activeCall.disconnected) {
+          throw new TrezorAgentError(500, 'Device disconnected', 'Device_Disconnect')
+        }
         if (activeCall.cancelled) {
           throw ERRORS.TypedError('Method_Cancel', 'Call cancelled')
         }
@@ -557,11 +624,13 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
           device: result.device,
         }
       } catch (err) {
-        const effectiveErr = activeCall.cancelled
-          ? ERRORS.TypedError('Method_Cancel', 'Call cancelled')
-          : err instanceof Error
-            ? err
-            : new Error(String(err))
+        const effectiveErr = activeCall.disconnected
+          ? new TrezorAgentError(500, 'Device disconnected', 'Device_Disconnect')
+          : activeCall.cancelled
+            ? ERRORS.TypedError('Method_Cancel', 'Call cancelled')
+            : err instanceof Error
+              ? err
+              : new Error(String(err))
         const error = serializeConnectError(effectiveErr)
         entry.finishedAt = new Date().toISOString()
         entry.success = false
@@ -601,5 +670,39 @@ export function createTrezorSuite(options: TrezorSuiteOptions): TrezorSuite {
     awaitingPick: () => pendingPickResolver !== null,
     inFlightMethod: () => activeCall?.method ?? null,
     callLog: () => logEntries,
+    fault: () => fault,
+    attached: () => attached,
+    generation: () => generation,
+    quarantine: () => quarantine,
+    setFault: (nextFault: TrezorFault) => {
+      if (quarantine !== null) {
+        return {
+          ok: false,
+          status: 409,
+          detail: `Trezor bridge is quarantined (${quarantine.reason}, generation ${quarantine.generation}); stop and restart the Trezor emulator`,
+        }
+      }
+      fault = nextFault
+      if (nextFault === 'ok' && !attached) {
+        attached = true
+        generation += 1
+      }
+      return { ok: true }
+    },
+    disconnect: async () => {
+      attached = false
+      generation += 1
+      if (activeCall !== null) {
+        activeCall.disconnected = true
+        const cancelErr = await cancelActiveCall()
+        if (cancelErr !== null) {
+          quarantine = { generation, reason: 'cancel-failed', detail: cancelErr.message }
+        }
+      }
+      return { ok: true }
+    },
+    setQuarantine: (reason: TrezorQuarantineReason, detail: string) => {
+      quarantine = { generation, reason, detail }
+    },
   }
 }

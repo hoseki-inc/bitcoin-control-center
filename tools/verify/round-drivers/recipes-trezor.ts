@@ -17,7 +17,13 @@ import {
   trezorBridgeRecordFile,
   wait,
 } from '../run'
-import { CHROME_EXECUTABLE, type HelperCallOptions, queryRunDatabase, runHelperChecked } from './context'
+import {
+  CHROME_EXECUTABLE,
+  type HelperCallOptions,
+  queryRunDatabase,
+  runHelperAsync,
+  runHelperChecked,
+} from './context'
 import { type JourneyBudget, advanceToProveControlStep } from './recipes-ledger'
 import { formatSentinelSignedMessage, verifyStoredSignatureOracle } from './signature-oracle'
 
@@ -277,6 +283,38 @@ export async function runHardwareTestPageTrezorRecipe(ctx: TrezorExerciseContext
     const screenshotPath = join(attemptDir, 'trezor-details.png')
     await page.screenshot({ path: screenshotPath, fullPage: true })
 
+    await runHelperChecked(
+      ['emulator', 'fault', '--device', 'trezor', '--mode', 'suite-cancel', '--run', runId],
+      helperOptsFor(ctx),
+    )
+    const docFail = await runHelperAsync(['doctor', '--run', runId], helperOptsFor(ctx))
+    assert.notEqual(docFail.code, 0, 'Expected doctor to fail while Trezor fault suite-cancel is active')
+    await trezorBtn.click()
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('textarea')
+        return el?.value.includes('Unable to read Trezor device details. Please try again.') === true
+      },
+      undefined,
+      { timeout: 20_000 },
+    )
+    await page.screenshot({ path: join(attemptDir, 'trezor-error.png'), fullPage: true })
+
+    await runHelperChecked(
+      ['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId],
+      helperOptsFor(ctx),
+    )
+    await runHelperChecked(['doctor', '--run', runId], helperOptsFor(ctx))
+    await trezorBtn.click()
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('textarea')
+        return el !== null && el.value.includes('Verify Trezor') && el.value.includes('T3T1')
+      },
+      undefined,
+      { timeout: 30_000 },
+    )
+
     const traceLines = [
       '# hardware-test-page-trezor',
       '',
@@ -446,6 +484,61 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     assert.equal(storedRejected.is_satisfied, 0)
     assert.equal(storedRejected.signature, null)
     assert.equal(storedRejected.signed_at, null)
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await page.waitForLoadState('load')
+    await assertTrezorMarker(page, driveUrl)
+    await advanceSigningToProveControl(page)
+
+    await runHelperChecked(
+      ['emulator', 'fault', '--device', 'trezor', '--mode', 'suite-cancel', '--run', runId],
+      helperOpts,
+    )
+    const docFaultCancel = await runHelperAsync(['doctor', '--run', runId], helperOpts)
+    assert.notEqual(docFaultCancel.code, 0, 'Expected doctor to fail while suite-cancel fault is active')
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
+    await page.getByText('The user cancelled the action.').waitFor({ state: 'visible', timeout: 20_000 })
+    await snap('safe5-suite-cancel')
+    assert.equal(queryTrezorClaim(runId, safe5ClaimId, attemptDir, 'stored-safe5-suite-cancel.json').status, 'pending')
+    await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId], helperOpts)
+    await runHelperChecked(['doctor', '--run', runId], helperOpts)
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await page.waitForLoadState('load')
+    await advanceSigningToProveControl(page)
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
+    await waitForTrezorPrompt(runId, helperOpts)
+    await runHelperChecked(['emulator', 'disconnect', '--device', 'trezor', '--run', runId], helperOpts)
+    await page
+      .getByText(/Device disconnected/i)
+      .first()
+      .waitFor({ state: 'visible', timeout: 20_000 })
+    await snap('safe5-disconnect')
+    assert.equal(queryTrezorClaim(runId, safe5ClaimId, attemptDir, 'stored-safe5-disconnect.json').status, 'pending')
+    const docDetached = await runHelperAsync(['doctor', '--run', runId], helperOpts)
+    assert.notEqual(docDetached.code, 0, 'Expected doctor to fail while Trezor is disconnected')
+    await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId], helperOpts)
+    await runHelperChecked(['doctor', '--run', runId], helperOpts)
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await page.waitForLoadState('load')
+    await advanceSigningToProveControl(page)
+    await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'bad-sig', '--run', runId], helperOpts)
+    const docBadSig = await runHelperAsync(['doctor', '--run', runId], helperOpts)
+    assert.notEqual(docBadSig.code, 0, 'Expected doctor to fail while bad-sig fault is active')
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
+    await waitForTrezorPrompt(runId, helperOpts)
+    await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
+    await page
+      .getByText(/Invalid signature/i)
+      .first()
+      .waitFor({ state: 'visible', timeout: 20_000 })
+    await snap('safe5-bad-sig')
+    const storedBadSig = queryTrezorClaim(runId, safe5ClaimId, attemptDir, 'stored-safe5-bad-sig.json')
+    assert.equal(storedBadSig.status, 'pending')
+    assert.equal(storedBadSig.is_satisfied, 0)
+    await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId], helperOpts)
+    await runHelperChecked(['doctor', '--run', runId], helperOpts)
 
     await page.getByRole('button', { name: 'Retry', exact: true }).click()
     await page.waitForLoadState('load')

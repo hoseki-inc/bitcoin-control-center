@@ -25,11 +25,13 @@ import {
   type TrezorAgentApi,
   type TrezorDriveOptions,
   type TrezorDriveOutcome,
+  type TrezorPromptMethod,
   classifyTrezorScreen,
   driveTrezorPrompt,
   pressTrezorOnce,
   trezorAgentApi,
 } from './trezor-driver'
+import { TREZOR_FAULTS, TREZOR_QUARANTINE_REASONS, type TrezorFault } from './trezor-fault'
 import { TREZOR_PICK_ACCOUNT_TYPES, type TrezorPickDecision, type TrezorSuite, createTrezorSuite } from './trezor-suite'
 
 export { TREZOR_SHIM_FILE, TREZOR_WS_ROUTE }
@@ -42,6 +44,7 @@ const ProxyNonceResponseSchema = z.object({ nonce: z.string().regex(/^[0-9a-f]{3
 const RESTART_HINT = `restart it with ${HELPER} emulator stop --device trezor, then ${HELPER} emulator start --device trezor --bridge`
 
 const TrezorButtonBodySchema = z.object({ button: z.enum(TREZOR_BUTTONS).optional() }).strict()
+const TrezorFaultBodySchema = z.object({ mode: z.enum(TREZOR_FAULTS) }).strict()
 const TrezorPickBodySchema = z.union([
   z.object({ cancel: z.literal(true) }).strict(),
   z
@@ -68,6 +71,12 @@ const TrezorBridgeStatusSchema = z.object({
   inFlight: z.string().nullable(),
   awaitingPick: z.boolean(),
   calls: z.array(SuiteCallLogEntrySchema),
+  fault: z.enum(TREZOR_FAULTS),
+  attached: z.boolean(),
+  generation: z.number(),
+  quarantine: z
+    .object({ generation: z.number(), reason: z.enum(TREZOR_QUARANTINE_REASONS), detail: z.string() })
+    .nullable(),
 })
 export type TrezorBridgeStatus = z.infer<typeof TrezorBridgeStatusSchema>
 
@@ -198,6 +207,7 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
                 const yieldState = { toManual: false }
                 const outcome = await driveTrezorPrompt(api, 'approve', {
                   ...options.driveOptions,
+                  expectedMethod: expectedPromptMethod(),
                   shouldContinue: () => {
                     if (
                       manualInFlight.size > 0 &&
@@ -253,12 +263,21 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
     log,
   })
 
+  const expectedPromptMethod = (): TrezorPromptMethod | undefined => {
+    const active = suite.inFlightMethod()
+    return active === 'getPublicKey' || active === 'selectAccount' || active === 'signMessage' ? active : undefined
+  }
+
   const statusPayload = (): TrezorBridgeStatus => ({
     model,
     mode: reportedMode(),
     inFlight: suite.inFlightMethod(),
     awaitingPick: suite.awaitingPick(),
     calls: [...suite.callLog()],
+    fault: suite.fault(),
+    attached: suite.attached(),
+    generation: suite.generation(),
+    quarantine: suite.quarantine(),
   })
 
   let allowedOrigin: string | null = options.allowedOrigin ?? null
@@ -362,6 +381,31 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
       reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
       return
     }
+    if (path === '/fault' && req.method === 'POST') {
+      const parsed = parseStrictJson(TrezorFaultBodySchema, await readBody(req))
+      if (parsed === null) {
+        reply(res, 400, `expected {"mode":"${TREZOR_FAULTS.join('|')}"}`)
+        return
+      }
+      const changed = suite.setFault(parsed.mode)
+      if (!changed.ok) {
+        reply(res, changed.status, changed.detail)
+        return
+      }
+      log(`Trezor fault set to ${suite.fault()} (attached=${suite.attached()}, generation=${suite.generation()})`)
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
+    if (path === '/disconnect' && req.method === 'POST') {
+      const disconnected = await suite.disconnect()
+      if (!disconnected.ok) {
+        reply(res, disconnected.status, disconnected.detail)
+        return
+      }
+      log(`Trezor disconnected (generation=${suite.generation()}, quarantine=${suite.quarantine()?.reason ?? 'none'})`)
+      reply(res, 200, JSON.stringify(statusPayload()), 'application/json')
+      return
+    }
     if (path === '/allowed-origin' && req.method === 'POST') {
       const parsed = parseStrictJson(AllowedOriginBodySchema, await readBody(req))
       if (parsed === null) {
@@ -413,7 +457,11 @@ export async function startTrezorBridge(options: TrezorBridgeOptions): Promise<T
               }
             }
           }
-          const driveOpts: TrezorDriveOptions = { ...options.driveOptions, beforePress }
+          const driveOpts: TrezorDriveOptions = {
+            ...options.driveOptions,
+            expectedMethod: expectedPromptMethod(),
+            beforePress,
+          }
           if (path === '/reject') {
             return driveTrezorPrompt(api, 'reject', driveOpts)
           }
@@ -497,6 +545,8 @@ export interface TrezorBridgeControl {
   pick: (decision: TrezorPickDecision) => Promise<TrezorBridgeStatus>
   takeover: () => Promise<TrezorBridgeStatus>
   setAllowedOrigin: (origin: string) => Promise<TrezorBridgeStatus>
+  fault: (mode: TrezorFault) => Promise<TrezorBridgeStatus>
+  disconnect: () => Promise<TrezorBridgeStatus>
   screenshot: () => Promise<Buffer>
 }
 
@@ -546,6 +596,9 @@ export function trezorBridgeControl(record: BridgeRecord, timeoutMs = 120_000): 
         await call('/allowed-origin', { method: 'POST', body: JSON.stringify({ origin }) }),
         '/allowed-origin',
       ),
+    fault: async (mode) =>
+      parseStatus(await call('/fault', { method: 'POST', body: JSON.stringify({ mode }) }), '/fault'),
+    disconnect: async () => parseStatus(await call('/disconnect', { method: 'POST', body: '{}' }), '/disconnect'),
     screenshot: async () => Buffer.from(await (await call('/screenshot')).arrayBuffer()),
   }
 }

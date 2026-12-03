@@ -883,4 +883,24 @@ print(json.dumps({"held": held["ok"], "released": released["ok"]}))
     const parsed: unknown = JSON.parse(res.stdout.trim())
     assert.deepEqual(parsed, { held: false, released: true })
   })
+
+  it('fails closed when a prompt buttonRequestCode mismatches expectedMethod', async () => {
+    const publicKeyScreen = layout({
+      layout_type: 'Delizia',
+      main_component: 'Frame',
+      title: 'XPUB',
+      all_components: ['Frame', 'SwipeContent', 'Paragraphs'],
+      button_request_code: 'PublicKey',
+    })
+    const { api, presses } = fakeApi([publicKeyScreen])
+    const outcome = await driveTrezorPrompt(api, 'approve', {
+      expectedMethod: 'signMessage',
+      waitPromptMs: 100,
+      stepTimeoutMs: 100,
+      pollMs: 10,
+    })
+    assert.equal(outcome.kind, 'stopped')
+    assert.match(outcome.detail, /unexpected Trezor screen for signMessage/)
+    assert.deepEqual(presses, [])
+  })
 })

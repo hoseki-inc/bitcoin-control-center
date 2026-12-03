@@ -927,10 +927,11 @@ describe('parseEmulatorCommand', () => {
     })
     assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'press', device: 'trezor', button: 'bogus' }).ok, false)
     assert.equal(nextShotName(['01-trezor-idle.png'], 'sign', 'trezor'), '02-trezor-sign.png')
-    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'anything' }), {
+    assert.deepEqual(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'suite-cancel' }), {
       ok: true,
-      command: { action: 'fault', device: 'trezor', mode: 'anything' },
+      command: { action: 'fault', device: 'trezor', mode: 'suite-cancel' },
     })
+    assert.equal(parseEmulatorCommand({ ...emptyInput, action: 'fault', device: 'trezor', mode: 'anything' }).ok, false)
   })
 
   it('parses screenshot with its recipe and step, and only the Ledger buttons press knows', () => {

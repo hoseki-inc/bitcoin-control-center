@@ -25,7 +25,7 @@ import {
   type TrezorPublicKeyRequest,
   type TrezorSignMessageRequest,
 } from './trezor-driver'
-import { createTrezorSuite } from './trezor-suite'
+import { type SuiteReply, createTrezorSuite } from './trezor-suite'
 
 const VER_YPUB = Buffer.from([0x04, 0x9d, 0x7c, 0xb2])
 const VER_ZPUB = Buffer.from([0x04, 0xb2, 0x47, 0x46])
@@ -760,5 +760,75 @@ describe('trezor-suite stand-in', () => {
       await closeServers([originRelay, sentinel])
       await bridge.close()
     }
+  })
+
+  it('enforces all fault modes, disconnect/replug, and quarantine on cancel failure', async () => {
+    const { api } = makeFakeTrezorApi('secondary')
+    const suite = createTrezorSuite({ api, mode: () => 'auto' })
+    type SuiteCallPayload =
+      | { method: 'getFeatures' }
+      | { method: 'selectAccount'; coin: string }
+      | { method: 'signMessage'; path: string; message: string }
+    const call = async (id: string, payload: SuiteCallPayload): Promise<SuiteReply | null> =>
+      suite.handleMessage(JSON.stringify({ id, type: CORE_CALL, payload }), 's1')
+
+    assert.equal(suite.setFault('suite-cancel').ok, true)
+    assert.equal((await call('f1', { method: 'getFeatures' }))?.error?.code, 'Method_Cancel')
+
+    assert.equal(suite.setFault('suite-deny').ok, true)
+    assert.equal((await call('f2', { method: 'getFeatures' }))?.error?.code, 'Method_PermissionsNotGranted')
+
+    assert.equal(suite.setFault('suite-down').ok, true)
+    const down = await call('f3', { method: 'getFeatures' })
+    assert.ok(down?.error !== undefined)
+    assert.equal(down.error.code, 'Handshake_Error')
+    assert.equal(down.error.message, 'popup-blocked')
+
+    assert.equal(suite.setFault('bad-sig').ok, true)
+    const badSig = await call('f4', { method: 'signMessage', path: "m/84'/0'/0'/0/0", message: 'hello' })
+    assert.ok(badSig !== null)
+    assert.equal(badSig.success, true)
+    const badSigPayload = parseUnknown(z.object({ signature: z.string() }), badSig.payload)
+    assert.ok(badSigPayload.isOk())
+    assert.notEqual(badSigPayload.unwrap().signature, Buffer.from('sig').toString('base64'))
+
+    assert.equal(suite.setFault('no-xpub').ok, true)
+    const noXpub = await call('f5', { method: 'selectAccount', coin: 'btc' })
+    const noXpubPayload = parseUnknown(z.array(z.object({ xpub: z.string(), path: z.string() })), noXpub?.payload)
+    assert.ok(noXpubPayload.isOk())
+    assert.equal(noXpubPayload.unwrap()[0]?.xpub, '')
+
+    assert.equal(suite.setFault('missing-path').ok, true)
+    const missingPath = await call('f6', { method: 'selectAccount', coin: 'btc' })
+    const missingPathPayload = parseUnknown(
+      z.array(z.object({ xpub: z.string(), path: z.string() })),
+      missingPath?.payload,
+    )
+    assert.ok(missingPathPayload.isOk())
+    assert.equal(missingPathPayload.unwrap()[0]?.path, '')
+
+    assert.equal(suite.setFault('invalid-path').ok, true)
+    const invalidPath = await call('f7', { method: 'selectAccount', coin: 'btc' })
+    const invalidPathPayload = parseUnknown(
+      z.array(z.object({ xpub: z.string(), path: z.string() })),
+      invalidPath?.payload,
+    )
+    assert.ok(invalidPathPayload.isOk())
+    assert.equal(invalidPathPayload.unwrap()[0]?.path, 'not/a/valid/path')
+
+    assert.equal(suite.setFault('ok').ok, true)
+    await suite.disconnect()
+    assert.equal(suite.attached(), false)
+    assert.equal((await call('f8', { method: 'getFeatures' }))?.error?.code, 'Device_Disconnect')
+
+    assert.equal(suite.setFault('ok').ok, true)
+    assert.equal(suite.attached(), true)
+    assert.equal((await call('f9', { method: 'getFeatures' }))?.success, true)
+
+    suite.setQuarantine('cancel-failed', 'device stayed stuck')
+    assert.equal(suite.quarantine()?.reason, 'cancel-failed')
+    const refused = suite.setFault('ok')
+    assert.equal(refused.ok, false)
+    assert.equal((await call('f10', { method: 'getFeatures' }))?.success, false)
   })
 })

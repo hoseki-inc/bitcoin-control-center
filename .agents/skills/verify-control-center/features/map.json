@@ -167,7 +167,11 @@
           ],
           "recipes": [
             { "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] },
-            { "file": "hardware-test-page-trezor.md", "proves": ["trezor-details"], "driver": "scripted" },
+            {
+              "file": "hardware-test-page-trezor.md",
+              "proves": ["trezor-details", "trezor-error"],
+              "driver": "scripted"
+            },
             { "file": "trezor-manual-prompt.md", "proves": ["trezor-manual-prompt"], "driver": "agent" },
             { "file": "trezor-auto-approve-parity.md", "proves": ["trezor-auto-approve-parity"], "driver": "agent" }
           ]
@@ -1172,12 +1176,17 @@
           "recipes": [
             {
               "file": "add-trezor.md",
-              "proves": ["connect", "sign", "user-reject"],
+              "proves": ["connect", "sign", "user-reject", "suite-cancel", "disconnect", "bad-signature"],
               "driver": "scripted"
             },
             {
               "file": "add-trezor-account-type.md",
               "proves": ["account-type"],
+              "driver": "agent"
+            },
+            {
+              "file": "trezor-faults-and-lifecycle.md",
+              "proves": ["suite-deny", "missing-xpub", "invalid-path"],
               "driver": "agent"
             }
           ]

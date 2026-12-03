@@ -409,11 +409,25 @@ export type TrezorDriveOutcome =
   | { kind: 'stepped'; button: TrezorButton; ended: TrezorScreen; trace: string[] }
   | { kind: 'stopped'; detail: string; ended: TrezorScreen | null; trace: string[]; screenshot: string | null }
 
+export type TrezorPromptMethod = 'getPublicKey' | 'selectAccount' | 'signMessage'
+
+export function isScreenAllowedForMethod(screen: TrezorScreen, method: TrezorPromptMethod): boolean {
+  const code = screen.buttonRequestCode
+  if (code === null || code === undefined || code === '') {
+    return true
+  }
+  if (method === 'signMessage') {
+    return code !== 'PublicKey'
+  }
+  return code !== 'SignMessage'
+}
+
 export interface TrezorDriveOptions {
   waitPromptMs?: number
   stepTimeoutMs?: number
   pollMs?: number
   maxSteps?: number
+  expectedMethod?: TrezorPromptMethod
   shouldContinue?: () => boolean
   beforePress?: () => void
 }
@@ -592,6 +606,15 @@ export async function driveTrezorPrompt(
     return {
       kind: 'stopped',
       detail: `unknown Trezor screen (${screen.mainComponent || 'empty'}, components=${JSON.stringify(screen.components)})`,
+      ended: screen,
+      trace,
+      screenshot: await safeScreenshotBase64(api),
+    }
+  }
+  if (options.expectedMethod !== undefined && !isScreenAllowedForMethod(screen, options.expectedMethod)) {
+    return {
+      kind: 'stopped',
+      detail: `unexpected Trezor screen for ${options.expectedMethod} (buttonRequestCode=${String(screen.buttonRequestCode)}, mainComponent=${screen.mainComponent || 'empty'})`,
       ended: screen,
       trace,
       screenshot: await safeScreenshotBase64(api),

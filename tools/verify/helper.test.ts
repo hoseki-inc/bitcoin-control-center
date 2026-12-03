@@ -351,13 +351,13 @@ describe.concurrent('helpers/verify', () => {
 
         await Promise.all([
           ...(['disconnect', 'fault'] as const).map(async (action) => {
-            const trezorStub = await helperIn(
+            const coldcardStub = await helperIn(
               dir,
-              ['emulator', action, '--device', 'trezor', ...(action === 'fault' ? ['--mode', 'ok'] : [])],
+              ['emulator', action, '--device', 'coldcard', ...(action === 'fault' ? ['--mode', 'ok'] : [])],
               env,
             )
-            assert.equal(trezorStub.failed, true)
-            assert.match(trezorStub.output, new RegExp(`cannot run '${action}'`))
+            assert.equal(coldcardStub.failed, true)
+            assert.match(coldcardStub.output, new RegExp(`cannot run '${action}'`))
           }),
           ...(['bogus', 'disconnect'] as const).map(async (badMode) => {
             const badFault = await runAsync(

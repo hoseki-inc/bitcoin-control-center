@@ -496,7 +496,9 @@ switch (command.action) {
           if (emulator.device === 'trezor') {
             const status = await trezorControlOf(paths, emulator.bridge).status()
             mode = `${status.mode}${status.inFlight === null ? '' : `, call=${status.inFlight}`}`
-            extra = ` awaiting-pick=${status.awaitingPick ? 'yes' : 'no'} calls=${status.calls.length}`
+            const q =
+              status.quarantine === null ? 'none' : `${status.quarantine.reason}(gen ${status.quarantine.generation})`
+            extra = ` awaiting-pick=${status.awaitingPick ? 'yes' : 'no'} calls=${status.calls.length} fault=${status.fault} attached=${status.attached ? 'yes' : 'no'} generation=${status.generation} quarantine=${q}`
           } else {
             const status = await controlOf(paths, emulator.bridge).status()
             mode = `${status.mode}${status.inFlight === null ? '' : `, APDU waiting ${status.inFlight.seconds} s`}`
@@ -761,6 +763,30 @@ switch (command.action) {
   }
 
   case 'disconnect': {
+    if (command.device === 'trezor') {
+      const paths = runPaths(selectRunId(values.run))
+      const { emulator } = recordedTrezor(paths)
+      if (emulator.bridge === undefined) {
+        fail(
+          `Trezor disconnect needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+        )
+      }
+      try {
+        const status = await trezorControlOf(paths, emulator.bridge).disconnect()
+        if (status.quarantine !== null) {
+          console.log(
+            `Trezor disconnected and quarantined (${status.quarantine.reason}, generation ${status.quarantine.generation}). Restart it with ${HELPER} emulator stop --device trezor, then ${HELPER} emulator start --device trezor --bridge.`,
+          )
+        } else {
+          console.log(
+            `Trezor disconnected: fault=${status.fault}, attached=${status.attached ? 'yes' : 'no'}, generation=${status.generation}. Plug it back in with ${HELPER} emulator fault --device trezor --mode ok.`,
+          )
+        }
+        process.exit(0)
+      } catch (error) {
+        fail(`Trezor disconnect failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     if (command.device !== 'ledger') {
       notYet(command.device, command.action)
     }
@@ -794,6 +820,24 @@ switch (command.action) {
   }
 
   case 'fault': {
+    if (command.device === 'trezor') {
+      const paths = runPaths(selectRunId(values.run))
+      const { emulator } = recordedTrezor(paths)
+      if (emulator.bridge === undefined) {
+        fail(
+          `Trezor fault needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+        )
+      }
+      try {
+        const status = await trezorControlOf(paths, emulator.bridge).fault(command.mode)
+        console.log(
+          `Trezor fault=${status.fault}, attached=${status.attached ? 'yes' : 'no'}, generation=${status.generation}.`,
+        )
+        process.exit(0)
+      } catch (error) {
+        fail(`Trezor fault failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     if (command.device !== 'ledger') {
       notYet(command.device, command.action)
     }

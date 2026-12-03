@@ -374,6 +374,22 @@ async function probeTrezorBridge(
           `a Trezor Suite call (${status.inFlight}) is in flight; inspect with ${HELPER} emulator status --device trezor`,
         )
       }
+      if (status.quarantine !== null) {
+        problems.push(
+          `the Trezor bridge is quarantined (${status.quarantine.reason}, generation ${status.quarantine.generation}); restart with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge`,
+        )
+      } else {
+        if (!status.attached) {
+          problems.push(
+            `the Trezor bridge is detached; plug it back in with ${HELPER} emulator fault --device trezor --mode ok`,
+          )
+        }
+        if (status.fault !== 'ok') {
+          problems.push(
+            `Trezor fault "${status.fault}" is active; clear it with ${HELPER} emulator fault --device trezor --mode ok`,
+          )
+        }
+      }
     } catch (error) {
       problems.push(`Trezor bridge control API: ${error instanceof Error ? error.message : String(error)}`)
     }

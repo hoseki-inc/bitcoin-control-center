@@ -4,7 +4,7 @@ A user connects a Trezor, confirms the account xpub on the device, and proves co
 
 ## Sub-features
 
-Proves: `connect`, `sign`, `user-reject`
+Proves: `connect`, `sign`, `user-reject`, `suite-cancel`, `disconnect`, `bad-signature`
 
 ## How to get to it (user POV)
 

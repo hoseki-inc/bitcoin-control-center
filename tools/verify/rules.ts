@@ -5,6 +5,7 @@ import type { BridgeMode } from './emulators/ledger-bridge'
 import { LEDGER_BUTTONS, type LedgerButton } from './emulators/ledger-driver'
 import { LEDGER_FAULTS, type LedgerFault, isLedgerFault } from './emulators/ledger-fault'
 import { TREZOR_BUTTONS, type TrezorButton } from './emulators/trezor-driver'
+import { TREZOR_FAULTS, type TrezorFault, isTrezorFault } from './emulators/trezor-fault'
 import { TREZOR_PICK_ACCOUNT_TYPES, type TrezorPickAccountType } from './emulators/trezor-suite'
 import { ChildEnv } from './process'
 import {
@@ -693,7 +694,8 @@ export type EmulatorCommand =
   | { action: 'screenshot'; device: EmulatorDevice; recipe: string | undefined; step: string }
   | { action: 'disconnect'; device: EmulatorDevice }
   | { action: 'fault'; device: 'ledger'; mode: LedgerFault }
-  | { action: 'fault'; device: Exclude<EmulatorDevice, 'ledger'>; mode: string }
+  | { action: 'fault'; device: 'trezor'; mode: TrezorFault }
+  | { action: 'fault'; device: Exclude<EmulatorDevice, 'ledger' | 'trezor'>; mode: string }
 
 export type ParsedEmulatorCommand = { ok: true; command: EmulatorCommand } | { ok: false; error: string }
 
@@ -874,6 +876,15 @@ export function parseEmulatorCommand(input: EmulatorCommandInput): ParsedEmulato
           }
         }
         return { ok: true, command: { action: 'fault', device: 'ledger', mode: input.mode } }
+      }
+      if (input.device === 'trezor') {
+        if (!isTrezorFault(input.mode)) {
+          return {
+            ok: false,
+            error: `Unknown Trezor --mode ${input.mode}. Expected: ${TREZOR_FAULTS.join('|')}`,
+          }
+        }
+        return { ok: true, command: { action: 'fault', device: 'trezor', mode: input.mode } }
       }
       return { ok: true, command: { action: 'fault', device: input.device, mode: input.mode } }
     }
