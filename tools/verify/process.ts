@@ -46,6 +46,34 @@ export function verifyCacheDirOverride(): string | undefined {
   return value !== undefined && value !== '' ? value : undefined
 }
 
+/** Optional repo root override (`BCC_VERIFY_REPO_ROOT`) provided by `helpers/verify` so bundled helpers never derive REPO_ROOT from the bundle path. */
+export function verifyRepoRootOverride(): string | undefined {
+  const value = process.env['BCC_VERIFY_REPO_ROOT']?.trim()
+  return value !== undefined && value !== '' ? value : undefined
+}
+
+export interface HelperBundleSelection {
+  dir: string
+  stamp: string
+}
+
+let activeHelperBundle: HelperBundleSelection | undefined
+
+export function setActiveHelperBundle(selection: HelperBundleSelection | undefined): void {
+  activeHelperBundle = selection
+}
+
+export function activeHelperBundleSelection(): HelperBundleSelection | undefined {
+  if (activeHelperBundle !== undefined) {
+    const dir = activeHelperBundle.dir.trim()
+    const stamp = activeHelperBundle.stamp.trim()
+    return dir !== '' && stamp !== '' ? { dir, stamp } : undefined
+  }
+  const dir = process.env['BCC_VERIFY_HELPER_BUNDLE_DIR']?.trim()
+  const stamp = process.env['BCC_VERIFY_HELPER_BUNDLE_STAMP']?.trim()
+  return dir !== undefined && dir !== '' && stamp !== undefined && stamp !== '' ? { dir, stamp } : undefined
+}
+
 /** True when the caller opted into the live Docker emulator tests with `BCC_VERIFY_EMULATOR_TESTS=1`. */
 export function emulatorTestsEnabled(): boolean {
   return process.env['BCC_VERIFY_EMULATOR_TESTS'] === '1'
@@ -122,23 +150,84 @@ export function dockerChildEnvFor(target: DockerTarget): ChildEnv {
  * selection, which the helper forwards only to its own Docker calls. Sentinel, fakes and apps still get `ChildEnv.with`.
  */
 export function verifyHelperEnv(extra: Readonly<Record<string, string>> = {}): ChildEnv {
-  return ChildEnv.with({ ...callerVars(['BCC_VERIFY_CACHE_DIR', ...DOCKER_INHERITED]), ...extra })
+  return ChildEnv.with({
+    ...callerVars(['BCC_VERIFY_CACHE_DIR', ...DOCKER_INHERITED]),
+    ...extra,
+  })
 }
 
-interface CommandOptions {
+export function verifyCliHelperEnv(extra: Readonly<Record<string, string>> = {}): ChildEnv {
+  const selection = activeHelperBundleSelection()
+  if (
+    selection !== undefined &&
+    extra['BCC_VERIFY_HELPER_BUNDLE_DIR'] === undefined &&
+    extra['BCC_VERIFY_HELPER_BUNDLE_STAMP'] === undefined
+  ) {
+    return verifyHelperEnv({
+      BCC_VERIFY_HELPER_BUNDLE_DIR: selection.dir,
+      BCC_VERIFY_HELPER_BUNDLE_STAMP: selection.stamp,
+      ...extra,
+    })
+  }
+  return verifyHelperEnv(extra)
+}
+
+export const PROBE_COMMAND_TIMEOUT_MS = 15_000
+export const AUDIT_COMMAND_TIMEOUT_MS = 30_000
+
+let spawnCounter = 0
+
+export function processSpawnCount(): number {
+  return spawnCounter
+}
+
+export function resetProcessSpawnCount(): void {
+  spawnCounter = 0
+}
+
+function recordSpawn(): void {
+  spawnCounter += 1
+}
+
+function formatTimeoutMessage(command: string, args: readonly string[], elapsedMs: number, timeoutMs: number): string {
+  const preview = args.slice(0, 4).join(' ')
+  const cmdLabel = preview === '' ? command : `${command} ${preview}`
+  return `${cmdLabel} timed out after ${elapsedMs}ms (limit ${timeoutMs}ms)`
+}
+
+function isTimeoutError(error: Error): boolean {
+  return ('code' in error && error.code === 'ETIMEDOUT') || error.message.includes('ETIMEDOUT')
+}
+
+interface BaseProcessOptions {
   env: ChildEnv
   cwd?: string
 }
 
+interface CommandOptions extends BaseProcessOptions {
+  timeoutMs: number
+}
+
 /** Runs a program to completion and returns its output. Its error output is dropped; a failure still throws. */
-export function runCommand(command: string, args: string[], { env, cwd }: CommandOptions): string {
-  return execFileSync(command, args, {
-    cwd,
-    env: env.vars,
-    encoding: 'utf8',
-    maxBuffer: 256 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  })
+export function runCommand(command: string, args: string[], { env, cwd, timeoutMs }: CommandOptions): string {
+  recordSpawn()
+  const t0 = Date.now()
+  try {
+    return execFileSync(command, args, {
+      cwd,
+      env: env.vars,
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    })
+  } catch (error) {
+    if (error instanceof Error && isTimeoutError(error)) {
+      throw new Error(formatTimeoutMessage(command, args, Date.now() - t0, timeoutMs))
+    }
+    throw error
+  }
 }
 
 export interface CommandResult {
@@ -149,33 +238,65 @@ export interface CommandResult {
 }
 
 /** Runs a program to completion without throwing, capturing stdout, stderr, exit status, and spawn errors. */
-export function runCommandResult(command: string, args: string[], { env, cwd }: CommandOptions): CommandResult {
+export function runCommandResult(
+  command: string,
+  args: string[],
+  { env, cwd, timeoutMs }: CommandOptions,
+): CommandResult {
+  recordSpawn()
+  const t0 = Date.now()
   const result = spawnSync(command, args, {
     cwd,
     env: env.vars,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
   })
+  const errorMessage =
+    result.error !== undefined && isTimeoutError(result.error)
+      ? formatTimeoutMessage(command, args, Date.now() - t0, timeoutMs)
+      : (result.error?.message ?? null)
   return {
     status: result.status,
     stdout: result.stdout || '',
     stderr: result.stderr || '',
-    error: result.error?.message ?? null,
+    error: errorMessage,
   }
 }
 
 /** Runs a program to completion with all its output in a log file. Throws when it fails. */
-export function runToLog(command: string, args: string[], { env, cwd, log }: CommandOptions & { log: number }): void {
-  execFileSync(command, args, { cwd, env: env.vars, stdio: ['ignore', log, log] })
+export function runToLog(
+  command: string,
+  args: string[],
+  { env, cwd, log, timeoutMs }: CommandOptions & { log: number },
+): void {
+  recordSpawn()
+  const t0 = Date.now()
+  try {
+    execFileSync(command, args, {
+      cwd,
+      env: env.vars,
+      stdio: ['ignore', log, log],
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    })
+  } catch (error) {
+    if (error instanceof Error && isTimeoutError(error)) {
+      throw new Error(formatTimeoutMessage(command, args, Date.now() - t0, timeoutMs))
+    }
+    throw error
+  }
 }
 
 /** Starts a program as its own process group, writing to a log file, and lets it outlive the caller. */
 export function startGroup(
   command: string,
   args: string[],
-  { env, cwd, log }: CommandOptions & { log: number },
+  { env, cwd, log }: BaseProcessOptions & { log: number },
 ): ChildProcess {
+  recordSpawn()
   const child = spawn(command, args, { cwd, env: env.vars, detached: true, stdio: ['ignore', log, log] })
   child.unref()
   return child
@@ -184,8 +305,9 @@ export function startGroup(
 export function spawnDetached(
   command: string,
   args: string[],
-  { env, cwd, stdio }: CommandOptions & { stdio?: StdioOptions },
+  { env, cwd, stdio }: BaseProcessOptions & { stdio?: StdioOptions },
 ): ChildProcess {
+  recordSpawn()
   return spawn(command, args, {
     cwd,
     env: env.vars,
@@ -209,10 +331,11 @@ export async function runToFileAsync(
     logFile,
     timeoutMs,
     onSpawn,
-  }: CommandOptions & { logFile: string; timeoutMs?: number; onSpawn?: (child: ChildProcess) => void },
+  }: BaseProcessOptions & { logFile: string; timeoutMs?: number; onSpawn?: (child: ChildProcess) => void },
 ): Promise<FileCommandResult> {
   const fd = openSync(logFile, 'a')
   return new Promise((done) => {
+    recordSpawn()
     const child = spawn(command, args, {
       cwd,
       env: env.vars,
@@ -286,9 +409,16 @@ export async function runAsync(
     timeoutMs,
     detached = true,
     onSpawn,
-  }: CommandOptions & { timeoutMs?: number; detached?: boolean; onSpawn?: (child: ChildProcess) => void },
+    onBeforeTimeoutKill,
+  }: BaseProcessOptions & {
+    timeoutMs?: number
+    detached?: boolean
+    onSpawn?: (child: ChildProcess) => void
+    onBeforeTimeoutKill?: (pid: number) => void
+  },
 ): Promise<AsyncCommandResult> {
   return new Promise((done) => {
+    recordSpawn()
     const child = spawn(command, args, {
       cwd,
       env: env.vars,
@@ -323,6 +453,13 @@ export async function runAsync(
         ? null
         : setTimeout(() => {
             timedOut = true
+            if (child.pid !== undefined) {
+              try {
+                onBeforeTimeoutKill?.(child.pid)
+              } catch {
+                void child.pid
+              }
+            }
             try {
               if (child.pid !== undefined) {
                 process.kill(-child.pid, 'SIGKILL')

@@ -48,21 +48,16 @@ import {
   requireJsonFile,
   runPaths,
   selectRunId,
+  trackHelperStats,
 } from './run'
 
-// Keeps verify-output/<run-id>/evidence.json and report.md. A recipe is the unit of evidence. `begin` saves an open
-// attempt with a snapshot of what the recipe proves and makes its empty folder; the agent saves that attempt's proof
-// there; `record` closes the open attempt with an outcome built from the snapshot alone, and rewrites the report.
-// Usage: helpers/verify evidence start [--run <id>]
-//        helpers/verify evidence begin <recipe> [--run <id>]
-//        helpers/verify evidence record <recipe> --status verified|failed|unreachable [--reason "<text>"] [--run <id>]
-//        helpers/verify evidence abandon <recipe> [--run <id>]
-
+const recordHelperStats = trackHelperStats('evidence')
 const { values, positionals } = readArgs(
   { run: { type: 'string' }, status: { type: 'string' }, reason: { type: 'string' } },
   2,
 )
 const paths = runPaths(selectRunId(values.run))
+recordHelperStats(paths.runId)
 const folder = join(EVIDENCE_ROOT, paths.runId)
 const recordFile = join(folder, 'evidence.json')
 
@@ -129,6 +124,7 @@ if (command === 'start') {
       versions: {
         'Control Center': runCommand(process.execPath, [join(REPO_ROOT, 'start9/scripts/version.mjs'), 'umbrel'], {
           env: ChildEnv.with(),
+          timeoutMs: 15_000,
         }).trim(),
         Node: process.version,
         ...electronVersions,

@@ -7,6 +7,8 @@ import {
   dockerChildEnv,
   dockerChildEnvFor,
   runCommandResult,
+  setActiveHelperBundle,
+  verifyCliHelperEnv,
   verifyHelperEnv,
 } from './process'
 
@@ -131,6 +133,40 @@ describe('Docker environments', () => {
       vi.unstubAllEnvs()
     }
   })
+
+  it('keeps helper bundle env vars out of verifyHelperEnv, ignores stamp-less shell dir, and propagates paired round selection', () => {
+    try {
+      vi.stubEnv('BCC_VERIFY_HELPER_BUNDLE_DIR', '/stale/caller/bundle')
+      vi.stubEnv('BCC_VERIFY_HELPER_BUNDLE_STAMP', '')
+      vi.stubEnv('BCC_VERIFY_REPO_ROOT', '/stale/caller/root')
+      setActiveHelperBundle(undefined)
+
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_DIR' in verifyHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_STAMP' in verifyHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_REPO_ROOT' in verifyHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_DIR' in verifyCliHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_STAMP' in verifyCliHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_REPO_ROOT' in verifyCliHelperEnv().vars, false)
+
+      vi.stubEnv('BCC_VERIFY_HELPER_BUNDLE_STAMP', 'nested-stamp')
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_DIR' in verifyHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_STAMP' in verifyHelperEnv().vars, false)
+      assert.equal(verifyCliHelperEnv().vars['BCC_VERIFY_HELPER_BUNDLE_DIR'], '/stale/caller/bundle')
+      assert.equal(verifyCliHelperEnv().vars['BCC_VERIFY_HELPER_BUNDLE_STAMP'], 'nested-stamp')
+
+      setActiveHelperBundle({ dir: '/active/round/stamp-1', stamp: 'stamp-1' })
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_DIR' in verifyHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_HELPER_BUNDLE_STAMP' in verifyHelperEnv().vars, false)
+      assert.equal('BCC_VERIFY_REPO_ROOT' in verifyHelperEnv().vars, false)
+      assert.equal(verifyCliHelperEnv().vars['BCC_VERIFY_HELPER_BUNDLE_DIR'], '/active/round/stamp-1')
+      assert.equal(verifyCliHelperEnv().vars['BCC_VERIFY_HELPER_BUNDLE_STAMP'], 'stamp-1')
+      assert.equal('BCC_VERIFY_REPO_ROOT' in verifyCliHelperEnv().vars, false)
+      assert.equal(verifyCliHelperEnv({ BCC_VERIFY_HELPER_BUNDLE_DIR: '' }).vars['BCC_VERIFY_HELPER_BUNDLE_DIR'], '')
+    } finally {
+      setActiveHelperBundle(undefined)
+      vi.unstubAllEnvs()
+    }
+  })
 })
 
 describe('ChildEnv type', () => {
@@ -150,11 +186,28 @@ describe('runCommandResult', () => {
     const result = runCommandResult(
       process.execPath,
       ['-e', 'process.stdout.write("out"); process.stderr.write("err-detail"); process.exit(7)'],
-      { env: ChildEnv.with() },
+      { env: ChildEnv.with(), timeoutMs: 10_000 },
     )
     assert.equal(result.status, 7)
     assert.equal(result.stdout, 'out')
     assert.equal(result.stderr, 'err-detail')
     assert.equal(result.error, null)
+  })
+
+  it('kills a child past its bound with a named timeout error and increments processSpawnCount per spawn', async () => {
+    const { processSpawnCount, resetProcessSpawnCount, runCommand } = await import('./process')
+    resetProcessSpawnCount()
+    assert.equal(processSpawnCount(), 0)
+
+    const timed = runCommandResult('sleep', ['5'], { env: ChildEnv.with(), timeoutMs: 120 })
+    assert.equal(processSpawnCount(), 1)
+    assert.ok(timed.error !== null)
+    assert.match(timed.error, /sleep 5 timed out after \d+ms \(limit 120ms\)/)
+
+    assert.throws(
+      () => runCommand('sleep', ['5'], { env: ChildEnv.with(), timeoutMs: 120 }),
+      /sleep 5 timed out after \d+ms \(limit 120ms\)/,
+    )
+    assert.equal(processSpawnCount(), 2)
   })
 })

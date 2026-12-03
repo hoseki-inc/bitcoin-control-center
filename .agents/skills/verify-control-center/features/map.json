@@ -9,7 +9,8 @@
     "electron": "Needs helpers/verify launch --electron: the packaged macOS Electron app with its own scratch data folder, driven over CDP (or helpers/verify smoke).",
     "packaged": "Needs helpers/verify launch --electron: a packaged macOS desktop build (use --release-tag <tag> for release-notice flows).",
     "ledger-emulator": "Needs helpers/verify launch --emulator ledger: a Speculos Ledger and its bridge (with emulator fault and disconnect for failures), driven from the bridge's drive URL.",
-    "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Trezor, Coldcard, multisig signing, or a Ledger in the packaged app.",
+    "trezor-emulator": "Needs helpers/verify launch --emulator trezor: a Trezor core emulator and its local Suite stand-in bridge, driven from the bridge's drive URL.",
+    "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Coldcard, multisig signing, or hardware wallets in the packaged app.",
     "camera": "Needs QR camera input.",
     "exchange-fake": "Needs a local fake of the exchange APIs; Sentinel calls the real hosts today.",
     "outside": "Reaches a real outside service. Check the link or request, never load it.",
@@ -142,15 +143,38 @@
             {
               "id": "trezor-details",
               "kind": "happy",
-              "does": "Show Trezor Device Details prints the Trezor's label and model as JSON"
+              "does": "Show Trezor Device Details prints the Trezor's label and model as JSON",
+              "needs": "trezor-emulator"
             },
             {
               "id": "trezor-error",
               "kind": "failure",
-              "does": "Prints an error when the Trezor cannot be read"
+              "does": "Prints an error when the Trezor cannot be read",
+              "needs": "trezor-emulator"
+            },
+            {
+              "id": "trezor-manual-prompt",
+              "kind": "happy",
+              "does": "Manual-mode Trezor bridge prompt walk via pick, press, and reject on Safe 5 and Safe 3",
+              "needs": "trezor-emulator"
+            },
+            {
+              "id": "trezor-auto-approve-parity",
+              "kind": "edge",
+              "does": "Trezor auto-approve completes prompting calls and latches to manual on first manual press/reject, matching Ledger parity",
+              "needs": "trezor-emulator"
             }
           ],
-          "recipes": [{ "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] }]
+          "recipes": [
+            { "file": "hardware-test-page.md", "proves": ["ledger-details", "ledger-error"] },
+            {
+              "file": "hardware-test-page-trezor.md",
+              "proves": ["trezor-details", "trezor-error"],
+              "driver": "scripted"
+            },
+            { "file": "trezor-manual-prompt.md", "proves": ["trezor-manual-prompt"], "driver": "agent" },
+            { "file": "trezor-auto-approve-parity.md", "proves": ["trezor-auto-approve-parity"], "driver": "agent" }
+          ]
         }
       ]
     },
@@ -623,11 +647,12 @@
               "id": "rename-key",
               "kind": "happy",
               "does": "Rename a multisig key from Key Details; only identified or signed keys",
-              "needs": "emulator"
+              "needs": "trezor-emulator"
             }
           ],
           "recipes": [
-            { "file": "accounts-rename.md", "proves": ["rename-account", "rename-validation", "rename-cancel"] }
+            { "file": "accounts-rename.md", "proves": ["rename-account", "rename-validation", "rename-cancel"] },
+            { "file": "accounts-rename-key-trezor.md", "proves": ["rename-key"], "driver": "agent" }
           ]
         },
         {
@@ -1096,22 +1121,114 @@
           "id": "add-trezor",
           "does": "Connects a Trezor, picks an account, and signs on the device",
           "routes": ["/accounts/verify/trezor", "/accounts/:claimId/signing"],
-          "needs": "emulator",
+          "needs": "trezor-emulator",
           "subFeatures": [
             {
               "id": "connect",
               "kind": "happy",
-              "does": "Trezor Connect returns an account; Account Connected with an editable name"
+              "does": "Trezor Connect returns an account after on-device xpub check; Account Connected with balance and editable name"
+            },
+            {
+              "id": "account-type",
+              "kind": "happy",
+              "does": "Picks nested SegWit (m/49', 0.15 BTC) and legacy (m/44') accounts on the primary seed and edits the name before save"
             },
             {
               "id": "sign",
               "kind": "happy",
-              "does": "Prove Control, confirm on the device, then the receipt"
+              "does": "Prove Control, confirm on the device, signature oracle passes against the receive address, and receipt survives reload (Safe 5 and Safe 3)"
             },
             {
-              "id": "errors",
+              "id": "user-reject",
               "kind": "failure",
-              "does": "Missing or invalid derivation path, device errors, Invalid signature"
+              "does": "Rejecting on the device shows cancelled the action on the device, keeps the claim pending, and re-signing succeeds"
+            },
+            {
+              "id": "suite-cancel",
+              "kind": "failure",
+              "does": "Cancelling in Trezor Suite shows the user cancelled the action and keeps the claim pending"
+            },
+            {
+              "id": "suite-deny",
+              "kind": "failure",
+              "does": "Declining permissions in Trezor Suite shows the request was declined"
+            },
+            {
+              "id": "suite-down",
+              "kind": "failure",
+              "does": "When Trezor Suite is unavailable or popup-blocked, shows Allow pop-ups for this site to open Trezor Suite."
+            },
+            {
+              "id": "disconnect",
+              "kind": "failure",
+              "does": "Unplugging mid-sign keeps the claim pending; replug and re-sign succeeds"
+            },
+            {
+              "id": "bad-signature",
+              "kind": "failure",
+              "does": "A signature that fails verification shows Invalid signature and keeps the claim pending"
+            },
+            {
+              "id": "missing-xpub",
+              "kind": "failure",
+              "does": "Missing extended public key from Suite shows Trezor Suite did not return the account's extended public key."
+            },
+            {
+              "id": "missing-path",
+              "kind": "failure",
+              "does": "Missing derivation path from Suite shows Derivation path was missing"
+            },
+            {
+              "id": "invalid-path",
+              "kind": "failure",
+              "does": "Invalid derivation path shows Invalid derivation path: not/a/valid/path"
+            },
+            {
+              "id": "quarantine",
+              "kind": "failure",
+              "does": "Quarantined Trezor bridge fails doctor, refuses fault --mode ok, and recovers only via emulator stop + start"
+            },
+            {
+              "id": "manual-trezor",
+              "kind": "edge",
+              "does": "Manual Trezor prompt approve and reject via emulator status, press, and reject"
+            },
+            {
+              "id": "killed-trezor-bridge",
+              "kind": "edge",
+              "does": "Terminated Trezor bridge is reported by status and doctor and cleaned up cleanly"
+            },
+            {
+              "id": "trezor-quarantine-cleanup",
+              "kind": "edge",
+              "does": "Quarantined Trezor bridge is torn down cleanly by emulator stop or cleanup"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "add-trezor.md",
+              "proves": ["connect", "sign", "user-reject", "suite-cancel", "disconnect", "bad-signature"],
+              "driver": "scripted"
+            },
+            {
+              "file": "add-trezor-account-type.md",
+              "proves": ["account-type"],
+              "driver": "agent"
+            },
+            {
+              "file": "trezor-faults-and-lifecycle.md",
+              "proves": [
+                "suite-deny",
+                "suite-down",
+                "missing-xpub",
+                "missing-path",
+                "invalid-path",
+                "quarantine",
+                "manual-trezor",
+                "killed-trezor-bridge",
+                "trezor-quarantine-cleanup"
+              ],
+              "driver": "agent"
             }
           ]
         },
@@ -1400,7 +1517,7 @@
             {
               "id": "check-device",
               "kind": "happy",
-              "does": "Check Now; Wallet Identified or Not a match"
+              "does": "Check Now; Wallet Identified, or No trezor account found matching any keystore xpub"
             },
             {
               "id": "coldcard-mk-files",
@@ -1424,10 +1541,27 @@
               "does": "Continue Verification? or replace the device"
             },
             {
+              "id": "forbidden-path",
+              "kind": "failure",
+              "does": "A forbidden derivation origin (m/0'/0'/0') surfaces the firmware forbidden-key-path error in the UI"
+            },
+            {
               "id": "qr-devices",
               "kind": "happy",
               "does": "Keystone and COLDCARD Q by QR",
               "needs": "camera"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "multisig-verify-trezor.md",
+              "proves": ["pick-device", "check-device", "key-receipt", "final-receipt"],
+              "driver": "scripted"
+            },
+            {
+              "file": "multisig-verify-trezor-agent.md",
+              "proves": ["resume-identified", "forbidden-path"],
+              "driver": "agent"
             }
           ]
         }
@@ -2343,6 +2477,76 @@
               "kind": "happy",
               "does": "Connect Trezor window lists wallets with Cancel and Connect",
               "needs": "outside"
+            }
+          ]
+        },
+        {
+          "id": "desktop-trezor",
+          "does": "Connects and signs with a Trezor in the packaged macOS app through the per-run SOCKS5 proxy",
+          "routes": ["/test/hardware-wallets", "/accounts/verify/trezor", "/accounts/:claimId/signing"],
+          "needs": "trezor-emulator",
+          "subFeatures": [
+            {
+              "id": "connect-and-sign",
+              "kind": "happy",
+              "does": "Packaged app gets Trezor details, connects, signs on-device, passes the BIP-322 oracle, and survives reload"
+            },
+            {
+              "id": "forced-fallback",
+              "kind": "failure",
+              "does": "Killing the SOCKS5 proxy produces a clean error with no direct 21335 retry and no successful trezor.io fallback"
+            },
+            {
+              "id": "parallel-21335-holder",
+              "kind": "edge",
+              "does": "Two parallel packaged Trezor runs with distinct seeds stay isolated while a real 21335 listener stays untouched"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "packaged-sign-trezor.md",
+              "proves": ["connect-and-sign", "forced-fallback"],
+              "driver": "scripted"
+            },
+            {
+              "file": "desktop-trezor.md",
+              "proves": ["parallel-21335-holder"],
+              "driver": "agent"
+            }
+          ]
+        },
+        {
+          "id": "desktop-ledger",
+          "does": "Connects, rejects, and signs with a Ledger in the packaged macOS app through the per-run SOCKS5 proxy and WebHID shim",
+          "routes": ["/accounts/verify/ledger", "/accounts/:claimId/signing"],
+          "needs": "ledger-emulator",
+          "subFeatures": [
+            {
+              "id": "connect-and-sign",
+              "kind": "happy",
+              "does": "Packaged app discovers the Flex account, signs on-device, passes the BIP-322 oracle, and survives reload"
+            },
+            {
+              "id": "user-reject",
+              "kind": "failure",
+              "does": "Rejecting on the Flex keeps the claim pending and allows retrying to sign"
+            },
+            {
+              "id": "nanosp-and-disconnect",
+              "kind": "edge",
+              "does": "Nano S Plus connects, survives a mid-sign disconnect with replug, and signs in the packaged app"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "packaged-sign-ledger.md",
+              "proves": ["connect-and-sign", "user-reject"],
+              "driver": "scripted"
+            },
+            {
+              "file": "desktop-ledger.md",
+              "proves": ["nanosp-and-disconnect"],
+              "driver": "agent"
             }
           ]
         }

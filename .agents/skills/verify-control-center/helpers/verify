@@ -17,8 +17,14 @@ cd "$root"
 # - TMP and TEMP: Node falls back to them for its temp folder when TMPDIR isn't set.
 # - BCC_VERIFY_CACHE_DIR: overrides the shared emulator cache root (absolute path).
 # - DOCKER_HOST, DOCKER_CONTEXT, DOCKER_CONFIG: forwarded explicitly to Docker CLI invocations.
-keep=(NODE_NO_WARNINGS=1 "TSX_TSCONFIG_PATH=$root/tools/verify/tsconfig.json")
+keep=(NODE_NO_WARNINGS=1 "TSX_TSCONFIG_PATH=$root/tools/verify/tsconfig.json" "BCC_VERIFY_REPO_ROOT=$root")
 for name in PATH HOME USER LOGNAME SHELL LANG TMPDIR TMP TEMP BCC_VERIFY_CACHE_DIR BCC_VERIFY_ALLOW_INJECT DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG; do
   if [ -n "${!name:-}" ]; then keep+=("$name=${!name}"); fi
 done
+bundle_dir="${BCC_VERIFY_HELPER_BUNDLE_DIR:-}"
+bundle_stamp="${BCC_VERIFY_HELPER_BUNDLE_STAMP:-}"
+if [ -n "$bundle_dir" ] && [ -n "$bundle_stamp" ] && [ "$(basename "$bundle_dir")" = "$bundle_stamp" ] && [ -f "$bundle_dir/$command.mjs" ] && [ -f "$bundle_dir/.ready.json" ] && grep -Fq "\"stamp\": \"$bundle_stamp\"" "$bundle_dir/.ready.json"; then
+  keep+=("BCC_VERIFY_HELPER_BUNDLE_DIR=$bundle_dir" "BCC_VERIFY_HELPER_BUNDLE_STAMP=$bundle_stamp")
+  exec env -i "${keep[@]}" node "$bundle_dir/$command.mjs" "$@" </dev/null
+fi
 exec env -i "${keep[@]}" node --import "$root/node_modules/tsx/dist/esm/index.mjs" "tools/verify/$command.ts" "$@" </dev/null

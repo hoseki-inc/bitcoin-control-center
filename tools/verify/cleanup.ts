@@ -1,11 +1,9 @@
 import { readArgs } from './args'
-import { type CleanupSummary, cleanupRunResources, fail, runPaths, selectRunId } from './run'
+import { type CleanupSummary, cleanupRunResources, fail, runPaths, selectRunId, trackHelperStats } from './run'
 
-// Stops the processes and Docker containers this run started, keeps its logs as evidence, and removes its scratch
-// folder. Never kills by name or port: only the process groups and container IDs recorded for this run.
-// Usage: helpers/verify cleanup [--run <id>]
-
+const recordHelperStats = trackHelperStats('cleanup')
 const paths = runPaths(selectRunId(readArgs({ run: { type: 'string' } }).values.run))
+recordHelperStats(paths.runId)
 let summary: CleanupSummary
 try {
   summary = await cleanupRunResources(paths)

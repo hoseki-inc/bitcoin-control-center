@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict'
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { describe, it } from 'vitest'
 import { z } from 'zod'
-import { ChildEnv, runToLog, startGroup } from './process'
+import { ChildEnv, runAsync, startGroup } from './process'
 import { FakesRecordSchema, HELPER, REPO_ROOT, readJsonFile, wait } from './run'
-
-// Starts the real fakes in a temp folder and drives `helpers/verify fault` against them, as a recipe would.
 
 const RUN = 'fault-test'
 
@@ -17,15 +16,45 @@ const AnswerSchema = z.object({ result: z.unknown().optional(), error: z.unknown
 type Answer = z.infer<typeof AnswerSchema>
 
 const ReleasePayloadSchema = z.object({ tag: z.string() })
+const ErrnoSchema = z.object({ code: z.string() })
 
 interface Fakes {
-  fault: (target: string, mode: string) => string
-  /** One Electrum request on a new connection: the answer, or the connection error's code. */
+  fault: (target: string, mode: string) => Promise<string>
   electrum: (method: string, params?: readonly unknown[]) => Promise<Answer | string>
-  /** The HTTP status, or the connection error's code. */
   mempool: (path: string, headers?: Readonly<Record<string, string>>) => Promise<number | string>
   mempoolJson: (path: string, headers?: Readonly<Record<string, string>>) => Promise<{ status: number; body: unknown }>
   requestLog: () => string
+}
+
+async function mempoolRequest(
+  port: number,
+  path: string,
+  headers?: Readonly<Record<string, string>>,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'GET',
+        headers,
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => {
+          chunks.push(chunk)
+        })
+        res.on('end', () => {
+          resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') })
+        })
+        res.on('error', reject)
+      },
+    )
+    req.on('error', reject)
+    req.end()
+  })
 }
 
 async function withFakes(test: (fakes: Fakes) => Promise<void>, extraArgs: readonly string[] = []): Promise<void> {
@@ -52,19 +81,18 @@ async function withFakes(test: (fakes: Fakes) => Promise<void>, extraArgs: reado
       await wait(100)
     }
     await test({
-      fault: (target, mode) => {
-        const out = join(dir, 'fault.log')
-        const faultLog = openSync(out, 'w')
-        try {
-          runToLog(join(REPO_ROOT, HELPER), ['fault', '--run', RUN, target, mode], {
-            cwd: REPO_ROOT,
-            env,
-            log: faultLog,
-          })
-        } finally {
-          closeSync(faultLog)
+      fault: async (target, mode) => {
+        const res = await runAsync(join(REPO_ROOT, HELPER), ['fault', '--run', RUN, target, mode], {
+          cwd: REPO_ROOT,
+          env,
+          timeoutMs: 30_000,
+        })
+        if (res.timedOut || res.code !== 0) {
+          throw new Error(
+            `fault ${target} ${mode} failed (code=${String(res.code)} timedOut=${String(res.timedOut)}): ${res.stdout}${res.stderr}`,
+          )
         }
-        return readFileSync(out, 'utf8')
+        return `${res.stdout}${res.stderr}`
       },
       electrum: async (method, params = []) =>
         new Promise((done) => {
@@ -84,16 +112,16 @@ async function withFakes(test: (fakes: Fakes) => Promise<void>, extraArgs: reado
         }),
       mempool: async (path, headers) => {
         try {
-          return (await fetch(`http://127.0.0.1:${ports.mempoolPort}${path}`, { headers })).status
+          return (await mempoolRequest(ports.mempoolPort, path, headers)).status
         } catch (error) {
-          return error instanceof Error && error.cause instanceof Error && 'code' in error.cause
-            ? String(error.cause.code)
-            : 'failed'
+          return parseUnknown(ErrnoSchema, error)
+            .map((parsed) => parsed.code)
+            .unwrapOr('failed')
         }
       },
       mempoolJson: async (path, headers) => {
-        const response = await fetch(`http://127.0.0.1:${ports.mempoolPort}${path}`, { headers })
-        return { status: response.status, body: await response.json() }
+        const response = await mempoolRequest(ports.mempoolPort, path, headers)
+        return { status: response.status, body: JSON.parse(response.text) }
       },
       requestLog: () => readFileSync(join(runDir(), 'logs', 'fake-requests.log'), 'utf8'),
     })
@@ -108,11 +136,10 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
   it('fails mempool requests with a server error, then restores them', async () => {
     await withFakes(async ({ fault, mempool, requestLog }) => {
       assert.equal(await mempool('/api/v1/prices'), 200)
-      assert.match(fault('mempool', 'error'), /Faults now: mempool error\./)
+      assert.match(await fault('mempool', 'error'), /Faults now: mempool error\./)
       assert.equal(await mempool('/api/v1/prices'), 500)
-      assert.match(fault('mempool', 'ok'), /The fakes behave normally\./)
+      assert.match(await fault('mempool', 'ok'), /The fakes behave normally\./)
       assert.equal(await mempool('/api/v1/prices'), 200)
-      // FAULT, not ERROR: the doctor's fake coverage check counts only requests the fakes couldn't serve.
       assert.match(requestLog(), /mempool GET \/api\/v1\/prices 500 FAULT error/)
       assert.doesNotMatch(requestLog(), / ERROR|UNHANDLED/)
     })
@@ -121,14 +148,13 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
   it('refuses connections while a fake is down, and listens again on the same port', async () => {
     await withFakes(async ({ fault, electrum, mempool }) => {
       assert.equal(await mempool('/api/v1/prices'), 200)
-      fault('mempool', 'down')
-      // A client's pooled keep-alive connection is dropped (ECONNRESET); new ones are refused.
+      await fault('mempool', 'down')
       assert.match(String(await mempool('/api/v1/prices')), /^ECONN(RESET|REFUSED)$/)
       assert.equal(await mempool('/api/v1/prices'), 'ECONNREFUSED')
-      fault('electrum', 'down')
+      await fault('electrum', 'down')
       assert.equal(await electrum('server.ping'), 'ECONNREFUSED')
-      fault('electrum', 'ok')
-      fault('mempool', 'ok')
+      await fault('electrum', 'ok')
+      await fault('mempool', 'ok')
       assert.deepEqual(await electrum('server.ping'), { result: null })
       assert.equal(await mempool('/api/v1/prices'), 200)
     })
@@ -137,12 +163,12 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
   it("keeps Electrum's keepalives answering while every data request fails", async () => {
     await withFakes(async ({ fault, electrum, requestLog }) => {
       const history = ['blockchain.scripthash.get_history', ['00'.repeat(32)]] as const
-      fault('electrum', 'error')
+      await fault('electrum', 'error')
       assert.deepEqual(await electrum('server.ping'), { result: null })
       assert.deepEqual(await electrum(...history), {
         error: { code: -32603, message: 'Verify fault: the server failed this request' },
       })
-      fault('electrum', 'ok')
+      await fault('electrum', 'ok')
       assert.deepEqual(await electrum(...history), { result: [] })
       assert.match(requestLog(), /electrum blockchain\.scripthash\.get_history FAULT error/)
     })
@@ -150,8 +176,8 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
 
   it('refuses an unknown target or mode', async () => {
     await withFakes(async ({ fault }) => {
-      assert.throws(() => fault('price', 'down'))
-      assert.throws(() => fault('electrum', 'broken'))
+      await assert.rejects(async () => fault('price', 'down'))
+      await assert.rejects(async () => fault('electrum', 'broken'))
     })
   })
 
@@ -172,9 +198,9 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
         await mempoolJson('/latest.json', { 'user-agent': 'BitcoinControlCenter/1.4.5_1 (start9)' })
         await mempoolJson('/latest.json', { 'user-agent': 'BitcoinControlCenter' })
         await mempoolJson('/latest.json?v=secret-query', { 'user-agent': 'RogueAgent/9.9 secret-ua' })
-        fault('mempool', 'error')
+        await fault('mempool', 'error')
         assert.equal(await mempool('/latest.json?fault-secret=1', { 'user-agent': 'FaultSecretUA/1.0' }), 500)
-        fault('mempool', 'ok')
+        await fault('mempool', 'ok')
 
         const log = requestLog()
         assert.match(log, /mempool GET \/latest\.json 200 ua=tagged:1\.4\.5:mac/)
