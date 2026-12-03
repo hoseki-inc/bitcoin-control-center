@@ -57,7 +57,7 @@ import {
   runStaleProcessExercise,
   runUnconfirmedStopExercise,
 } from './round-drivers/recipes-ledger'
-import { runHardwareTestPageTrezorRecipe } from './round-drivers/recipes-trezor'
+import { runAddTrezorRecipe, runHardwareTestPageTrezorRecipe } from './round-drivers/recipes-trezor'
 import {
   LEDGER_MAPPED_RECIPES,
   TREZOR_MAPPED_RECIPES,
@@ -301,6 +301,8 @@ export interface LowHeadroomJourney {
   headroomMs: number
   headroomPct: number
 }
+
+export const DEFAULT_TREZOR_CONCURRENCY = 3
 
 export interface RoundOptions {
   prefix: string
@@ -1796,6 +1798,7 @@ export const RECIPE_CEILING_MS = {
   'duplicate-launch': DEFAULT_JOURNEY_CEILING_MS,
   'hardware-test-page': DEFAULT_JOURNEY_CEILING_MS,
   'hardware-test-page-trezor': DEFAULT_JOURNEY_CEILING_MS,
+  'add-trezor': 240_000,
   'help-link': DEFAULT_JOURNEY_CEILING_MS,
   'home-empty-states': DEFAULT_JOURNEY_CEILING_MS,
   'home-no-price': DEFAULT_JOURNEY_CEILING_MS,
@@ -2419,6 +2422,8 @@ async function executePlannedRun(
           }
           if (recipe === 'hardware-test-page-trezor') {
             await runHardwareTestPageTrezorRecipe(exCtx)
+          } else if (recipe === 'add-trezor') {
+            await runAddTrezorRecipe(exCtx)
           } else {
             throw new Error(`Unhandled Trezor mapped recipe: ${recipe}`)
           }
@@ -3128,11 +3133,11 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   if (hasInjection) {
     partialReasons.push('diagnostic --inject-* active')
   }
-  const trezorConcurrency = options.trezorConcurrency ?? 3
+  const trezorConcurrency = options.trezorConcurrency ?? DEFAULT_TREZOR_CONCURRENCY
   if (
     options.webConcurrency > 6 ||
     options.ledgerConcurrency > 3 ||
-    trezorConcurrency > 3 ||
+    trezorConcurrency > DEFAULT_TREZOR_CONCURRENCY ||
     options.electronConcurrency > 2
   ) {
     partialReasons.push(

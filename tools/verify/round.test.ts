@@ -617,7 +617,9 @@ describe('round-runner helpers', () => {
         'const fs = require("node:fs");',
         'const { spawn } = require("node:child_process");',
         'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: "ignore" });',
-        'fs.writeFileSync(process.argv[1], String(child.pid));',
+        'const tmp = process.argv[1] + ".tmp";',
+        'fs.writeFileSync(tmp, String(child.pid));',
+        'fs.renameSync(tmp, process.argv[1]);',
         'setTimeout(() => {}, 60000);',
       ].join(' ')
       const leader = spawnDetached(process.execPath, ['-e', leaderScript, childPidFile], {
@@ -630,12 +632,18 @@ describe('round-runner helpers', () => {
       leaderRec = { name: 'live-leader', pid: leader.pid, startedAt: leaderStartedAt }
 
       const deadline = Date.now() + 5_000
-      while (Date.now() < deadline && !existsSync(childPidFile)) {
+      let detachedChildPid = Number.NaN
+      while (Date.now() < deadline) {
+        if (existsSync(childPidFile)) {
+          const parsedPid = Number(readFileSync(childPidFile, 'utf8').trim())
+          if (Number.isInteger(parsedPid) && parsedPid > 0) {
+            detachedChildPid = parsedPid
+            break
+          }
+        }
         await wait(25)
       }
-      assert.equal(existsSync(childPidFile), true, 'Detached child PID file was not written')
-      const detachedChildPid = Number(readFileSync(childPidFile, 'utf8').trim())
-      assert.ok(Number.isInteger(detachedChildPid) && detachedChildPid > 0)
+      assert.ok(Number.isInteger(detachedChildPid) && detachedChildPid > 0, 'Detached child PID file was not written')
       const detachedChildStartedAt = processStartTime(detachedChildPid)
       assert.ok(detachedChildStartedAt !== null)
       detachedChildRec = { name: 'detached-child', pid: detachedChildPid, startedAt: detachedChildStartedAt }
@@ -1123,7 +1131,7 @@ describe('round-runner helpers', () => {
   it('defines a journey ceiling in RECIPE_CEILING_MS for every planned recipe', () => {
     const plan = buildRoundPlan('c8-check', loadMappedRecipeIds())
     const ceilingEntries = new Map<string, number>(Object.entries(RECIPE_CEILING_MS))
-    assert.equal(plan.length, 83)
+    assert.equal(plan.length, 84)
     for (const item of plan) {
       const ceiling = ceilingEntries.get(item.recipe)
       assert.ok(

@@ -1116,22 +1116,69 @@
           "id": "add-trezor",
           "does": "Connects a Trezor, picks an account, and signs on the device",
           "routes": ["/accounts/verify/trezor", "/accounts/:claimId/signing"],
-          "needs": "emulator",
+          "needs": "trezor-emulator",
           "subFeatures": [
             {
               "id": "connect",
               "kind": "happy",
-              "does": "Trezor Connect returns an account; Account Connected with an editable name"
+              "does": "Trezor Connect returns an account after on-device xpub check; Account Connected with balance and editable name"
+            },
+            {
+              "id": "account-type",
+              "kind": "happy",
+              "does": "Picks nested SegWit (m/49', 0.15 BTC) and legacy (m/44') accounts on the primary seed and edits the name before save"
             },
             {
               "id": "sign",
               "kind": "happy",
-              "does": "Prove Control, confirm on the device, then the receipt"
+              "does": "Prove Control, confirm on the device, signature oracle passes against the receive address, and receipt survives reload (Safe 5 and Safe 3)"
             },
             {
-              "id": "errors",
+              "id": "user-reject",
               "kind": "failure",
-              "does": "Missing or invalid derivation path, device errors, Invalid signature"
+              "does": "Rejecting on the device shows cancelled the action on the device, keeps the claim pending, and re-signing succeeds"
+            },
+            {
+              "id": "suite-cancel",
+              "kind": "failure",
+              "does": "Cancelling in Trezor Suite shows the user cancelled the action and keeps the claim pending"
+            },
+            {
+              "id": "suite-deny",
+              "kind": "failure",
+              "does": "Declining permissions in Trezor Suite shows the request was declined"
+            },
+            {
+              "id": "disconnect",
+              "kind": "failure",
+              "does": "Unplugging mid-sign keeps the claim pending; replug and re-sign succeeds"
+            },
+            {
+              "id": "bad-signature",
+              "kind": "failure",
+              "does": "A signature that fails verification shows Invalid signature and keeps the claim pending"
+            },
+            {
+              "id": "missing-xpub",
+              "kind": "failure",
+              "does": "Missing extended public key from Suite shows an error"
+            },
+            {
+              "id": "invalid-path",
+              "kind": "failure",
+              "does": "Invalid or missing derivation path shows an error"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "add-trezor.md",
+              "proves": ["connect", "sign", "user-reject"],
+              "driver": "scripted"
+            },
+            {
+              "file": "add-trezor-account-type.md",
+              "proves": ["account-type"],
+              "driver": "agent"
             }
           ]
         },

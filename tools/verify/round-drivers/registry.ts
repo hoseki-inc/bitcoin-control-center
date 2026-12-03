@@ -19,7 +19,7 @@ const STANDARD_RECIPE_MAP = new Map<string, RecipeDriverFn>(Object.entries(STAND
 
 export const LEDGER_MAPPED_RECIPES = new Set(['add-ledger', 'hardware-test-page'])
 
-export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor'])
+export const TREZOR_MAPPED_RECIPES = new Set(['hardware-test-page-trezor', 'add-trezor'])
 
 const DESKTOP_WEB_RECIPES = new Set([
   'settings-electrum',
@@ -95,7 +95,10 @@ export function launchSpecForMappedRecipe(recipeId: string, appBundle?: string):
     flags.push('--emulator', 'ledger', '--ledger-model', 'flex')
   }
   if (TREZOR_MAPPED_RECIPES.has(recipeId)) {
-    flags.push('--emulator', 'trezor', '--trezor-model', 'safe5', '--auto-approve')
+    flags.push('--emulator', 'trezor', '--trezor-model', 'safe5')
+    if (recipeId === 'hardware-test-page-trezor') {
+      flags.push('--auto-approve')
+    }
   }
   return {
     flags,

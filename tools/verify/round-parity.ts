@@ -275,6 +275,7 @@ const PRIORITY_WEIGHTS = {
   'portfolio-monthly': 43,
   'hardware-test-page': 42,
   'hardware-test-page-trezor': 42,
+  'add-trezor': 95,
   'notices-release': 41,
   'settings-electrum-tor': 41,
   'statement-pdf-download': 40,
