@@ -2474,6 +2474,8 @@ describe('bridge driving', { timeout: 30_000 }, () => {
         shotHold.release()
         await shot
         await decideHold.reached
+        // A is still waiting for its reply, and the bridge has already logged it as received.
+        assert.equal(logs.filter((line) => line === 'control /press received, reply pending').length >= 1, true)
         assert.equal(bridge.mode(), 'manual')
         assert.equal((await control.status()).mode, 'manual')
         const pC = control.press()

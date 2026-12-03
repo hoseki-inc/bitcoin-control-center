@@ -53,6 +53,7 @@ import {
   DESKTOP_WINDOW_POLL_TIMEOUT_MS,
   DESKTOP_WINDOW_PROBE_TIMEOUT_MS,
   enterDesktopPin,
+  enterFirstSetupPin,
   pollOnScreenWindows,
 } from './round-drivers/recipes-desktop'
 import { advanceToProveControlStep, formatJourneyPhaseBudget, waitForDeviceState } from './round-drivers/recipes-ledger'
@@ -1563,6 +1564,68 @@ describe('round-runner helpers', () => {
       /PIN input did not hold the full PIN after fill \(observed "46813"\)/,
     )
     assert.equal(badFills, 1)
+  })
+
+  it('enterFirstSetupPin succeeds once Confirm your PIN shows, without reading the renamed field back', async () => {
+    const calls: string[] = []
+    await enterFirstSetupPin(
+      {
+        waitFor: async () => {
+          calls.push('field visible')
+        },
+        inputValue: async () => {
+          calls.push('readback')
+          throw new Error('locator.inputValue: Timeout exceeded')
+        },
+        fill: async (next) => {
+          calls.push(`fill:${next}`)
+        },
+      },
+      '246813',
+      {
+        waitFor: async (options) => {
+          calls.push(`confirm visible:${String(options?.timeout)}`)
+        },
+      },
+    )
+    assert.deepEqual(calls, ['field visible', 'fill:246813', 'confirm visible:15000'])
+
+    const neverAdvances = { waitFor: async () => Promise.reject(new Error('Timeout 15000ms exceeded')) }
+    await assert.rejects(
+      async () =>
+        enterFirstSetupPin(
+          { waitFor: async () => {}, inputValue: async () => '46813', fill: async () => {} },
+          '246813',
+          neverAdvances,
+        ),
+      /first PIN entry never reached "Confirm your PIN" \(the field held "46813"\): Timeout 15000ms exceeded/,
+    )
+    await assert.rejects(
+      async () =>
+        enterFirstSetupPin(
+          {
+            waitFor: async () => {},
+            inputValue: async () => Promise.reject(new Error('detached')),
+            fill: async () => {},
+          },
+          '246813',
+          neverAdvances,
+        ),
+      /first PIN entry never reached "Confirm your PIN" \(the field was gone\)/,
+    )
+    await assert.rejects(
+      async () =>
+        enterFirstSetupPin(
+          {
+            waitFor: async () => {},
+            inputValue: async () => '',
+            fill: async () => Promise.reject(new Error('fill timed out')),
+          },
+          '246813',
+          { waitFor: async () => {} },
+        ),
+      /fill timed out/,
+    )
   })
 
   it('pollOnScreenWindows keeps a fixed probe timeout and stays within ceiling on delayed window match', async () => {

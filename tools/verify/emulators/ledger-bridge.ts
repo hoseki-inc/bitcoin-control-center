@@ -1000,6 +1000,8 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       }
       const token = Symbol('manual-drive')
       inFlight.add(token)
+      // The killed-bridge exercise waits for this line: the request has arrived and its reply is still pending.
+      log(`control ${path} received, reply pending`)
       let outcome: DriveOutcome
       try {
         outcome = await drive(async (): Promise<DriveOutcome> => {

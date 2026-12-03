@@ -993,6 +993,40 @@ export async function runQuarantineExercise(ctx: LedgerExerciseContext, restart:
   }
 }
 
+const PRESS_RECEIVED_LINE = 'control /press received, reply pending'
+
+function countPressReceived(logFile: string): number {
+  if (!existsSync(logFile)) {
+    return 0
+  }
+  return readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.endsWith(` ${PRESS_RECEIVED_LINE}`)).length
+}
+
+/**
+ * Waits until the bridge logs that it has a new press whose reply is still pending. A TCP connection on the control
+ * port is not enough: under load the press can still be checking port ownership when one shows up.
+ */
+async function waitForPressReceived(
+  logFile: string,
+  before: number,
+  isDone: () => boolean,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (countPressReceived(logFile) > before) {
+      return
+    }
+    if (isDone()) {
+      throw new Error(`emulator press finished before the bridge logged "${PRESS_RECEIVED_LINE}" in ${logFile}`)
+    }
+    await wait(50)
+  }
+  throw new Error(`The bridge did not log "${PRESS_RECEIVED_LINE}" in ${logFile} within ${timeoutMs} ms`)
+}
+
 async function waitForControlConnection(runId: string, isDone?: () => boolean, timeoutMs = 15_000): Promise<void> {
   const state = readJsonOrThrow(readRunState(runPaths(runId)))
   const controlPort = state?.emulators?.[0]?.bridge?.controlPort
@@ -1331,8 +1365,13 @@ export async function runKilledBridgeExercise(ctx: LedgerExerciseContext): Promi
   assert.ok(targetPid !== undefined)
   verifyBridgeListenerIdentity(bridge, targetPid, runId)
   log(`Verified control listener PID ${targetPid} (PGID ${bridge.pid}) for run ${runId}`)
-  const pressPromise = runHelperAsync(['emulator', 'press', '--device', 'ledger', '--run', runId], opts)
-  await waitForControlConnection(runId)
+  const bridgeLog = join(runPaths(runId).logsDir, 'ledger-bridge.log')
+  const receivedBefore = countPressReceived(bridgeLog)
+  let pressDone = false
+  const pressPromise = runHelperAsync(['emulator', 'press', '--device', 'ledger', '--run', runId], opts).finally(() => {
+    pressDone = true
+  })
+  await waitForPressReceived(bridgeLog, receivedBefore, () => pressDone)
   verifyBridgeListenerIdentity(bridge, targetPid, runId)
   process.kill(targetPid, 'SIGKILL')
   const pressOut = await pressPromise

@@ -39,9 +39,39 @@ export async function enterDesktopPin(
   input: DesktopPinInput,
   pin: string,
   timeoutMs = DESKTOP_PIN_ENTRY_TIMEOUT_MS,
-  allowClearedOnComplete = false,
 ): Promise<void> {
-  await fillPinInput(input, pin, { timeoutMs, allowClearedOnComplete })
+  await fillPinInput(input, pin, { timeoutMs })
+}
+
+export interface DesktopPinStep {
+  waitFor: (options?: { state?: 'visible'; timeout?: number }) => Promise<void>
+}
+
+/**
+ * Enters the first PIN of desktop setup. Six digits complete the step, so the app may move to "Confirm your PIN" and
+ * rename the field before a readback can run. Reaching that screen is the proof the PIN landed; an entry that never
+ * gets there fails and reports what the field still held.
+ */
+export async function enterFirstSetupPin(
+  input: PinFillInput,
+  pin: string,
+  confirmScreen: DesktopPinStep,
+  timeoutMs = DESKTOP_PIN_ENTRY_TIMEOUT_MS,
+  advanceTimeoutMs = 15_000,
+): Promise<void> {
+  await input.waitFor({ state: 'visible', timeout: timeoutMs })
+  await input.fill(pin, { timeout: timeoutMs })
+  try {
+    await confirmScreen.waitFor({ state: 'visible', timeout: advanceTimeoutMs })
+  } catch (error) {
+    const observed = await input.inputValue({ timeout: 1_000 }).then(
+      (value) => `the field held ${JSON.stringify(value)}`,
+      () => 'the field was gone',
+    )
+    throw new Error(
+      `The first PIN entry never reached "Confirm your PIN" (${observed}): ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
 }
 
 async function desktopIntro(a: RecipeDriverApi): Promise<void> {
@@ -811,11 +841,13 @@ export const DESKTOP_RECIPES = {
     await a.page.getByText('Set up your PIN', { exact: true }).waitFor({ timeout: 30_000 })
     await a.snap('set-up-pin')
     const typePin = async (label: string): Promise<void> => {
-      const input = a.page.locator(`input[aria-label="${label}"]`)
-      await enterDesktopPin(input, VERIFY_PIN, DESKTOP_PIN_ENTRY_TIMEOUT_MS, label === 'New PIN, 6 digits')
+      await enterDesktopPin(a.page.locator(`input[aria-label="${label}"]`), VERIFY_PIN)
     }
-    await typePin('New PIN, 6 digits')
-    await a.page.getByText('Confirm your PIN', { exact: true }).waitFor({ timeout: 15_000 })
+    await enterFirstSetupPin(
+      a.page.locator('input[aria-label="New PIN, 6 digits"]'),
+      VERIFY_PIN,
+      a.page.getByText('Confirm your PIN', { exact: true }),
+    )
     await typePin('Confirm your PIN')
     await a.page.getByText('Your PIN is set', { exact: true }).waitFor({ timeout: 15_000 })
     await a.snap('pin-set')
