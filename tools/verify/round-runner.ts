@@ -258,9 +258,15 @@ export interface HostLaneCapsInfo {
 }
 
 export const DEFAULT_DOCKER_EMULATOR_SLOTS = 3
+export const DEFAULT_GLOBAL_JOURNEY_SLOTS = 6
 
 export function dockerEmulatorSlotsFor(dockerCpus: number): number {
   return Math.min(DEFAULT_DOCKER_EMULATOR_SLOTS, Math.max(1, Math.floor(dockerCpus / 3)))
+}
+
+/** Caps total concurrent Phase 4 journeys across all four lanes so host load stays bounded. */
+export function globalJourneySlotsFor(cpus: number): number {
+  return Math.min(DEFAULT_GLOBAL_JOURNEY_SLOTS, Math.max(2, Math.floor(cpus / 2)))
 }
 
 export function laneCaps({ cpus, dockerCpus }: LaneCapsInputs): LaneCaps {
@@ -869,6 +875,131 @@ interface ChildTracker {
   track: (child: ChildProcess, name: string) => void
   onBrowser: (browser: Browser, handle?: CloseableBrowser) => void
   onBrowserClosed: (browser: Browser) => void
+}
+
+export const PACKAGING_DEP_PREFIXES = ['desktop', 'start9', 'start9/runtime'] as const
+export type PackagingDepPrefix = (typeof PACKAGING_DEP_PREFIXES)[number]
+export const PACKAGING_LOCK_STAMP_NAME = '.bcc-lock-sha256'
+
+export interface PackagingDepCommandResult {
+  code: number | null
+  timedOut: boolean
+}
+
+export interface EnsurePackagingDepsOptions {
+  repoRoot?: string
+  outDir: string
+  prefixes?: readonly string[]
+  tracker?: ChildTracker
+  isAborted?: () => boolean
+  runInstall?: (prefix: string, logFile: string) => Promise<PackagingDepCommandResult>
+}
+
+export interface EnsurePackagingDepsOutcome {
+  installed: string[]
+  reused: string[]
+  logFile: string
+}
+
+function sha256FileHex(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+export async function ensurePackagingDependencies(
+  options: EnsurePackagingDepsOptions,
+): Promise<EnsurePackagingDepsOutcome> {
+  const repoRoot = options.repoRoot ?? REPO_ROOT
+  const prefixes = options.prefixes ?? PACKAGING_DEP_PREFIXES
+  const logFile = join(options.outDir, 'packaging-deps.log')
+  const installed: string[] = []
+  const reused: string[] = []
+  mkdirSync(options.outDir, { recursive: true })
+  writeFileSync(logFile, `${utcNow()} ensurePackagingDependencies (${prefixes.join(', ')})\n`)
+
+  for (const prefix of prefixes) {
+    if (options.isAborted?.() === true) {
+      appendFileSync(logFile, `${utcNow()} aborted before ${prefix}\n`)
+      break
+    }
+    const prefixDir = join(repoRoot, prefix)
+    const lockFile = join(prefixDir, 'package-lock.json')
+    if (!existsSync(lockFile)) {
+      const msg = `Packaging dependency install failed for ${prefix}: missing ${lockFile}`
+      appendFileSync(logFile, `${utcNow()} ${msg}\n`)
+      throw new Error(msg)
+    }
+    const lockHash = sha256FileHex(lockFile)
+    const nodeModulesDir = join(prefixDir, 'node_modules')
+    const stampFile = join(nodeModulesDir, PACKAGING_LOCK_STAMP_NAME)
+    const canReuse =
+      existsSync(nodeModulesDir) &&
+      statSync(nodeModulesDir).isDirectory() &&
+      existsSync(stampFile) &&
+      readFileSync(stampFile, 'utf8').trim() === lockHash
+
+    if (canReuse) {
+      reused.push(prefix)
+      appendFileSync(logFile, `${utcNow()} Reusing ${prefix}/node_modules (matches package-lock.json)\n`)
+      continue
+    }
+
+    appendFileSync(logFile, `${utcNow()} npm ci --prefix ${prefix} --ignore-scripts\n`)
+    const res =
+      options.runInstall !== undefined
+        ? await options.runInstall(prefix, logFile)
+        : await runToFileAsync('npm', ['ci', '--prefix', prefix, '--ignore-scripts'], {
+            cwd: repoRoot,
+            env: verifyHelperEnv({ NO_COLOR: '1', CI: '1' }),
+            logFile,
+            timeoutMs: 300_000,
+            onSpawn: (child) => {
+              options.tracker?.track(child, `packaging-deps-${prefix.replace(/\//g, '-')}`)
+            },
+          })
+    appendFileSync(logFile, `${utcNow()} ${prefix} exit ${String(res.code)} timedOut=${String(res.timedOut)}\n`)
+    if (res.timedOut || res.code !== 0) {
+      const detail = res.timedOut ? 'timed out' : `exit ${String(res.code)}`
+      throw new Error(`Packaging dependency install failed for ${prefix} (${detail}; see ${logFile})`)
+    }
+    if (!existsSync(nodeModulesDir) || !statSync(nodeModulesDir).isDirectory()) {
+      throw new Error(`Packaging dependency install failed for ${prefix}: ${nodeModulesDir} missing after npm ci`)
+    }
+    writeFileSync(stampFile, lockHash)
+    installed.push(prefix)
+  }
+
+  return { installed, reused, logFile }
+}
+
+export interface Phase1aGatesCallbacks {
+  ensureDeps: () => Promise<void>
+  isAborted?: () => boolean
+  runFormat: () => Promise<GateOutcome>
+  runOxlint: () => Promise<GateOutcome>
+  runLint: () => Promise<GateOutcome>
+  runCheck: () => Promise<GateOutcome>
+  runRoutes: () => Promise<GateOutcome>
+  warmWebCache: () => Promise<void>
+  prepareHelpers: () => Promise<void>
+}
+
+export async function runPhase1aGates(
+  callbacks: Phase1aGatesCallbacks,
+): Promise<[GateOutcome, GateOutcome, GateOutcome, GateOutcome, GateOutcome] | null> {
+  await callbacks.ensureDeps()
+  if (callbacks.isAborted?.() === true) {
+    return null
+  }
+  const [format, oxlint, lint, check, routes] = await Promise.all([
+    callbacks.runFormat(),
+    callbacks.runOxlint(),
+    callbacks.runLint(),
+    callbacks.runCheck(),
+    callbacks.runRoutes(),
+    callbacks.warmWebCache(),
+    callbacks.prepareHelpers(),
+  ])
+  return [format, oxlint, lint, check, routes]
 }
 
 async function runGate(
@@ -2773,6 +2904,7 @@ async function runLanePool(
   mappedSet: ReadonlySet<string>,
   stallProbe?: StallProbe,
   dockerSemaphore?: SlotSemaphore,
+  journeySemaphore?: SlotSemaphore,
 ): Promise<RunLedgerEntry[]> {
   const queue = [...items].sort((a, b) => b.priority - a.priority || a.index - b.index)
   const results: RunLedgerEntry[] = []
@@ -2812,9 +2944,17 @@ async function runLanePool(
           return
         }
         let releaseDockerSlot: (() => void) | null = null
+        let releaseJourneySlot: (() => void) | null = null
         if (dockerSemaphore !== undefined && usesDockerEmulator(item)) {
           releaseDockerSlot = await dockerSemaphore.acquire(isWorkerAborted)
           if (releaseDockerSlot === null) {
+            return
+          }
+        }
+        if (journeySemaphore !== undefined) {
+          releaseJourneySlot = await journeySemaphore.acquire(isWorkerAborted)
+          if (releaseJourneySlot === null) {
+            releaseDockerSlot?.()
             return
           }
         }
@@ -2859,6 +2999,7 @@ async function runLanePool(
           appendFileSync(join(options.outDir, 'results.jsonl'), `${JSON.stringify(failedEntry)}\n`)
           results.push(failedEntry)
         } finally {
+          releaseJourneySlot?.()
           releaseDockerSlot?.()
         }
       }
@@ -3315,6 +3456,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   const activeSignalShutdown = (): Promise<never> | null => signalState.promise
   const liveStage: LiveStageState = createLiveStageState()
   let activeDockerSemaphore: SlotSemaphore | null = null
+  let activeJourneySemaphore: SlotSemaphore | null = null
 
   const tracker: ChildTracker = {
     track: (child, name) => {
@@ -3435,6 +3577,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     signalHandled = true
     abortRef.aborted = true
     activeDockerSemaphore?.cancelWaiters()
+    activeJourneySemaphore?.cancelWaiters()
     console.error(`Round interrupted (${signal}); stopping active children and cleaning up started runs...`)
     signalState.promise = (async (): Promise<never> => {
       try {
@@ -3601,36 +3744,60 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     }
 
     if (options.skipGates !== true && !isAborted()) {
-      const s1aStart = utcNow()
-      const s1aT0 = Date.now()
-      const [format, oxlint, lint, check, routes] = await Promise.all([
-        runGate('format', 'corepack', ['pnpm', 'format:check'], options.outDir, tracker),
-        runGate(
-          'oxlint',
-          'corepack',
-          ['pnpm', 'exec', 'oxlint', '--deny-warnings', 'tools/verify'],
-          options.outDir,
-          tracker,
-        ),
-        runGate('lint', 'corepack', ['pnpm', 'lint'], options.outDir, tracker, { TURBO_FORCE: 'true' }),
-        runGate('check', 'corepack', ['pnpm', 'check'], options.outDir, tracker),
-        runGate(
-          'routes',
-          'corepack',
-          ['pnpm', 'exec', 'vitest', 'run', '--root', 'apps/control-center', 'src/routes.test.tsx'],
-          options.outDir,
-          tracker,
-        ),
-        warmWebBuildCache(options.outDir, startCodeBuild, tracker),
-        prepareHelperBundles(),
-      ])
-      gates.push(format, oxlint, lint, check, routes)
-      phaseTimings.push({
-        phase: '1a. Parallel gates + web cache warm',
-        durationMs: Date.now() - s1aT0,
-        startedAt: s1aStart,
-        finishedAt: utcNow(),
+      let s1aStart = utcNow()
+      let s1aT0 = Date.now()
+      const phase1a = await runPhase1aGates({
+        ensureDeps: async () => {
+          const depsStart = utcNow()
+          const depsT0 = Date.now()
+          await ensurePackagingDependencies({
+            outDir: options.outDir,
+            tracker,
+            isAborted,
+          })
+          phaseTimings.push({
+            phase: '1a-0. Ensure packaging dependencies',
+            durationMs: Date.now() - depsT0,
+            startedAt: depsStart,
+            finishedAt: utcNow(),
+          })
+          s1aStart = utcNow()
+          s1aT0 = Date.now()
+        },
+        isAborted,
+        runFormat: async () => runGate('format', 'corepack', ['pnpm', 'format:check'], options.outDir, tracker),
+        runOxlint: async () =>
+          runGate(
+            'oxlint',
+            'corepack',
+            ['pnpm', 'exec', 'oxlint', '--deny-warnings', 'tools/verify'],
+            options.outDir,
+            tracker,
+          ),
+        runLint: async () =>
+          runGate('lint', 'corepack', ['pnpm', 'lint'], options.outDir, tracker, { TURBO_FORCE: 'true' }),
+        runCheck: async () => runGate('check', 'corepack', ['pnpm', 'check'], options.outDir, tracker),
+        runRoutes: async () =>
+          runGate(
+            'routes',
+            'corepack',
+            ['pnpm', 'exec', 'vitest', 'run', '--root', 'apps/control-center', 'src/routes.test.tsx'],
+            options.outDir,
+            tracker,
+          ),
+        warmWebCache: async () => warmWebBuildCache(options.outDir, startCodeBuild, tracker),
+        prepareHelpers: async () => prepareHelperBundles(),
       })
+      if (phase1a !== null) {
+        const [format, oxlint, lint, check, routes] = phase1a
+        gates.push(format, oxlint, lint, check, routes)
+        phaseTimings.push({
+          phase: '1a. Parallel gates + web cache warm',
+          durationMs: Date.now() - s1aT0,
+          startedAt: s1aStart,
+          finishedAt: utcNow(),
+        })
+      }
 
       if (!isAborted()) {
         const s1bStart = utcNow()
@@ -3700,10 +3867,14 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
       let smokePhaseTiming: PhaseTiming | undefined
 
-      const dockerCpusForSlots = options.laneCapsInfo?.inputs.dockerCpus ?? Math.max(1, osCpus().length)
+      const hostCpusForSlots = options.laneCapsInfo?.inputs.cpus ?? Math.max(1, osCpus().length)
+      const dockerCpusForSlots = options.laneCapsInfo?.inputs.dockerCpus ?? hostCpusForSlots
       const dockerSlots = dockerEmulatorSlotsFor(dockerCpusForSlots)
+      const journeySlots = globalJourneySlotsFor(hostCpusForSlots)
       const dockerSemaphore = createSlotSemaphore(dockerSlots)
+      const journeySemaphore = createSlotSemaphore(journeySlots)
       activeDockerSemaphore = dockerSemaphore
+      activeJourneySemaphore = journeySemaphore
 
       stallProbe.start()
       try {
@@ -3723,6 +3894,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             mappedSet,
             stallProbe,
             dockerSemaphore,
+            journeySemaphore,
           ),
           runLanePool(
             'ledger',
@@ -3739,6 +3911,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             mappedSet,
             stallProbe,
             dockerSemaphore,
+            journeySemaphore,
           ),
           runLanePool(
             'trezor',
@@ -3755,6 +3928,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             mappedSet,
             stallProbe,
             dockerSemaphore,
+            journeySemaphore,
           ),
           runElectronLaneWithTrailingSmokes({
             otherItems: otherElectronItems,
@@ -3777,6 +3951,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
                 mappedSet,
                 stallProbe,
                 dockerSemaphore,
+                journeySemaphore,
               ),
             onSmokesEnd: (durationMs, startedAt, finishedAt) => {
               smokePhaseTiming = {
@@ -3789,7 +3964,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           }),
         ])
         phaseTimings.push({
-          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + trezorItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency}, dockerSlots=${dockerSlots})`,
+          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + trezorItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency}, dockerSlots=${dockerSlots}, journeySlots=${journeySlots})`,
           durationMs: Date.now() - s4T0,
           startedAt: s4Start,
           finishedAt: utcNow(),
@@ -3798,6 +3973,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
           phaseTimings.push(smokePhaseTiming)
         }
       } finally {
+        journeySemaphore.cancelWaiters()
+        activeJourneySemaphore = null
         dockerSemaphore.cancelWaiters()
         activeDockerSemaphore = null
         stallProbe.stop()

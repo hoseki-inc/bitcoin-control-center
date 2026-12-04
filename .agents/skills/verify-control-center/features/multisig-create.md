@@ -21,7 +21,7 @@ Preconditions: the baseline. The descriptor is the public 2-of-3 `multisigNative
 
 - **Intro**: on `/accounts/add`, click the `Multisig` tile. The URL is `/multisig/create` with `Connect Your Multisig Wallet`, link `Back` to `/accounts` and button `Next`.
 - **Upload step**: click `Next`. `Upload Your Multisig Descriptor` shows a drop zone and the toggle `Paste Your Multisig Descriptor`. Open the toggle.
-- **Invalid**: type `not-a-descriptor`. `Invalid descriptor: Empty multi script type` shows and `Verify Descriptor` is disabled.
+- **Invalid**: type `not-a-descriptor`. `Invalid descriptor: Empty multi script type` shows and `Verify Descriptor` is disabled. Then paste the fixture with the checksum dropped and one key changed to `/2/*`. `Invalid descriptor: Unsupported key path. Each key in the descriptor must end in /<0;1>/*, /0/* or /1/*.` shows and `Verify Descriptor` stays disabled.
 - **Paste**: replace it with the descriptor and click `Verify Descriptor`. `We've detected a 2 of 3 Multisig Wallet` shows with an empty `Name` (placeholder `Multisig claim name`) and `Next` disabled.
 - **Name validation**: an empty name keeps `Next` disabled. 255 characters enable it; 256 show `Name exceeds limit of 255 characters` and disable it.
 - **Hub**: name it `Verify Multisig` and click `Next`. The URL becomes `/multisig/<id>` with `Verify Multisig`, `2 of 3 multisig wallet`, three key badges (the first `Pending`), `Select a Signing Device` with `Trezor`, `Ledger`, `COLDCARD` and `Keystone`, and `You only need to sign with 2 of your 3 keys to complete verification.`

@@ -100,7 +100,9 @@ export const CORE_RECIPES = {
     await a.ck('Generate on a new install', 'First, Connect an Account.', a.L('Connect Wallet'))
     await a.att(a.L('Connect Wallet'), 'href', '/accounts/add')
     assert.equal(await a.B('Generate Statement').count(), 0)
-    assert.equal(await a.I('Start Date').count(), 0)
+    // The date fields are type=date inputs, which have no textbox role, so look them up by label.
+    assert.equal(await a.page.getByLabel('Start Date', { exact: true }).count(), 0)
+    assert.equal(await a.page.getByLabel('End Date', { exact: true }).count(), 0)
     const rows = await a.q()
     assert.equal(rows[0]?.['accounts'], 0)
   },
@@ -206,7 +208,7 @@ export const CORE_RECIPES = {
       'Open Savings and read details',
       'Verify Savings',
       'First Connected',
-      /Verified/i,
+      /^verified$/i,
       'Native SegWit (P2WPKH)',
       'Date Added',
       '0.74999000 BTC',
@@ -395,7 +397,13 @@ export const CORE_RECIPES = {
     await a.has('1.79999000 BTC', fakeUsdForBtc(1.79999), 'Last 30 Days', '+0.00000000 BTC', '$0.00', '3 tracked')
     const fig = a.R('figure', /Bitcoin balance/)
     await fig.getByRole('application').hover()
-    await a.ck('Hover flat balance chart', '1.79999000 BTC')
+    await a.ck(
+      'Hover flat balance chart',
+      fig.getByText(
+        /^(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}$/,
+      ),
+      fig.getByText('1.79999000 BTC'),
+    )
     await a.l('View Portfolio')
     await a.url('/portfolio')
     await a.snap('View Portfolio')

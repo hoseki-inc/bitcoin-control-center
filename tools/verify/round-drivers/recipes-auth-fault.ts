@@ -223,9 +223,14 @@ export const AUTH_FAULT_RECIPES = {
     await a.reload()
     await a.ck('Reload retains session', '1 Verified')
     const secondTab = await a.ctx.newPage()
-    await secondTab.goto(`${a.state.url}/home`)
-    await secondTab.getByRole('heading', { name: 'Enter your PIN' }).waitFor()
-    a.store('second tab', await secondTab.locator('body').ariaSnapshot())
+    try {
+      await secondTab.goto(`${a.state.url}/home`)
+      await secondTab.getByRole('heading', { name: 'Enter your PIN' }).waitFor()
+      a.store('second tab', await secondTab.locator('body').ariaSnapshot())
+    } finally {
+      await secondTab.close().catch(() => {})
+    }
+    await a.page.bringToFront()
     await a.l('Portfolio')
     await a.c('Lock')
     await a.ck('Lock covers Portfolio', 'Enter your PIN')

@@ -17,6 +17,7 @@ interface Key {
   /** The key as a descriptor writes it, with its origin when it has one, and no range. */
   publicKey: string
   privateKey: string
+  hasOriginPath: boolean
 }
 
 /** An account key from a random seed, with or without a key origin, as wallets export them. */
@@ -24,23 +25,41 @@ const keyArbitrary = (network: NetworkName): fc.Arbitrary<Key> =>
   fc
     .record({
       seed: fc.uint8Array({ minLength: 16, maxLength: 64 }),
-      path: fc.array(fc.integer({ min: 0, max: 2 ** 31 - 1 }), { maxLength: 4 }),
+      path: fc.array(
+        fc.record({
+          index: fc.integer({ min: 0, max: 2 ** 31 - 1 }),
+          marker: fc.constantFrom('h', "'"),
+        }),
+        { maxLength: 4 },
+      ),
       withOrigin: fc.boolean(),
     })
     .map(({ seed, path, withOrigin }) => {
       const master = bip32.fromSeed(Buffer.from(seed), networks[network])
-      const node = path.reduce((parent, index) => parent.deriveHardened(index), master)
+      const node = path.reduce((parent, step) => parent.deriveHardened(step.index), master)
       const fingerprint = Buffer.from(master.fingerprint).toString('hex')
-      const origin = withOrigin ? `[${[fingerprint, ...path.map((index) => `${index}h`)].join('/')}]` : ''
-      return { node, publicKey: `${origin}${node.neutered().toBase58()}`, privateKey: `${origin}${node.toBase58()}` }
+      const origin = withOrigin
+        ? `[${[fingerprint, ...path.map((step) => `${step.index}${step.marker}`)].join('/')}]`
+        : ''
+      return {
+        node,
+        publicKey: `${origin}${node.neutered().toBase58()}`,
+        privateKey: `${origin}${node.toBase58()}`,
+        hasOriginPath: withOrigin && path.length > 0,
+      }
     })
 
 const networkArbitrary = fc.constantFrom<NetworkName>('mainnet', 'testnet')
-// Wallets export either one receive path or both receive and change paths.
-const rangeArbitrary = fc.constantFrom('/<0;1>/*', '/0/*')
+const rangeArbitrary = fc.constantFrom('/<0;1>/*', '/**', '/0/*', '/1/*')
 
 function changes(range: string): (0 | 1)[] {
-  return range === '/0/*' ? [0] : [0, 1]
+  if (range === '/0/*') {
+    return [0]
+  }
+  if (range === '/1/*') {
+    return [1]
+  }
+  return [0, 1]
 }
 
 function withChecksum(descriptor: string, add: boolean): string {
@@ -105,14 +124,16 @@ function multisigAddress(
 }
 
 const singlesigArbitrary = networkArbitrary.chain((network) =>
-  fc.record({
-    network: fc.constant(network),
-    key: keyArbitrary(network),
-    script: fc.constantFrom(...singlesigScripts),
-    range: rangeArbitrary,
-    checksummed: fc.boolean(),
-    index: fc.integer({ min: 0, max: 1000 }),
-  }),
+  keyArbitrary(network).chain((key) =>
+    fc.record({
+      network: fc.constant(network),
+      key: fc.constant(key),
+      script: fc.constantFrom(...singlesigScripts),
+      range: key.hasOriginPath ? fc.constantFrom('/<0;1>/*', '/**', '/0/*', '/1/*', '') : rangeArbitrary,
+      checksummed: fc.boolean(),
+      index: fc.integer({ min: 0, max: 1000 }),
+    }),
+  ),
 )
 
 const multisigArbitrary = networkArbitrary.chain((network) =>
@@ -204,5 +225,63 @@ describe('private keys in descriptors', () => {
       ),
     )
     // Key derivation is slow, and other suites run alongside.
+  }, 60_000)
+})
+
+const invalidPathArbitrary = fc.oneof(
+  fc.integer({ min: 2, max: 99 }).map((n) => `/${n}/*`),
+  fc.tuple(fc.integer({ min: 0, max: 9 }), fc.integer({ min: 0, max: 9 })).map(([a, b]) => `/${a}/${b}/*`),
+  fc.constantFrom("/0'/*", '/0h/*', '/0H/*', '/0/*h', '/<0;1>/*h', '/0/1', '/*', '/', '/<1;0>/*', '/<0;1;2>/*', ''),
+)
+
+const mixedKindRangesArbitrary = fc.constantFrom<readonly [string, string]>(
+  ['/0/*', '/1/*'],
+  ['/0/*', '/<0;1>/*'],
+  ['/0/*', '/**'],
+  ['/1/*', '/<0;1>/*'],
+  ['/1/*', '/**'],
+)
+
+describe('invalid and mixed descriptor key paths', () => {
+  it('rejects generated invalid key paths in singlesig descriptors', () => {
+    fc.assert(
+      fc.property(singlesigArbitrary, invalidPathArbitrary, ({ key, script, checksummed }, invalidPath) => {
+        fc.pre(!(key.hasOriginPath && invalidPath === ''))
+        const descriptor = withChecksum(singlesigDescriptor(script, `${key.publicKey}${invalidPath}`), checksummed)
+        expect(SingleSigAccount.fromDescriptor(descriptor).isErr()).toBe(true)
+      }),
+    )
+  }, 60_000)
+
+  it('rejects a generated invalid key path on any cosigner in multisig descriptors', () => {
+    fc.assert(
+      fc.property(
+        multisigArbitrary,
+        invalidPathArbitrary,
+        fc.nat(),
+        ({ keys, script, sorted, threshold, range, checksummed }, invalidPath, position) => {
+          const at = position % keys.length
+          const keyExpressions = keys.map((key, index) => `${key.publicKey}${index === at ? invalidPath : range}`)
+          const descriptor = withChecksum(multisigDescriptor(script, sorted, threshold, keyExpressions), checksummed)
+          expect(MultiSigAccount.fromDescriptor(descriptor).isErr()).toBe(true)
+        },
+      ),
+    )
+  }, 60_000)
+
+  it('rejects multisig descriptors mixing key path kinds across cosigners', () => {
+    fc.assert(
+      fc.property(
+        multisigArbitrary.filter(({ keys }) => keys.length >= 2),
+        mixedKindRangesArbitrary,
+        fc.nat(),
+        ({ keys, script, sorted, threshold, checksummed }, [firstRange, otherRange], position) => {
+          const at = position % keys.length
+          const keyExpressions = keys.map((key, index) => `${key.publicKey}${index === at ? firstRange : otherRange}`)
+          const descriptor = withChecksum(multisigDescriptor(script, sorted, threshold, keyExpressions), checksummed)
+          expect(MultiSigAccount.fromDescriptor(descriptor).isErr()).toBe(true)
+        },
+      ),
+    )
   }, 60_000)
 })

@@ -143,7 +143,9 @@ export const ACCOUNTS_RECIPES = {
     await a.ck('Archive remaining claim', /Archived \(1\)/)
     await a.c(/Archived \(1\)/)
     await a.ck('See archived pending claim', 'Verify Pending Archive')
-    assert.deepEqual(await a.q(), [{ display_name: 'Verify Pending Archive', status: 'pending', archived: 1 }])
+    // add-track-xpub's Verify Pending Track may share the run; the recipe allows it.
+    const rows = (await a.q()).filter((row) => row['display_name'] !== 'Verify Pending Track')
+    assert.deepEqual(rows, [{ display_name: 'Verify Pending Archive', status: 'pending', archived: 1 }])
   },
 
   'add-track-xpub': async (a) => {
@@ -184,7 +186,13 @@ export const ACCOUNTS_RECIPES = {
     await openAddGroup(a, 'Manually Sign')
     const pendingKey = extractRecipeKey(a, 'Make a pending account')
     await a.I(/Display name/i).fill('Verify Pending Track')
-    await a.I(/Account descriptor or extended public key/i).fill(pendingKey)
+    const keyInput = a.I(/Account descriptor or extended public key/i)
+    await keyInput.fill(`wpkh(${pendingKey}/2/*)`)
+    await a.ck('Reject unsupported single-sig key path', /Invalid input, please enter a valid xPub\/yPub\/zPub key/)
+    await a.disabled(a.B('Add Account'))
+    await keyInput.fill(`wpkh(${pendingKey}/<0;1>/*)`)
+    await a.disabled(a.B('Add Account'), false)
+    await keyInput.fill(pendingKey)
     await a.t('Nested SegWit (P2SH)')
     await a.c('Add Account')
     await a.url(/\/signing$/)
@@ -201,11 +209,63 @@ export const ACCOUNTS_RECIPES = {
     await a.ck('Track existing pending wallet', 'Verify Pending Track', '0.10000000 BTC')
     await a.l('Accounts')
     await a.ck('Check distinct cards', a.L(/unverified Verify Track Legacy/i), a.L(/unverified Verify Pending Track/i))
+    await a.nav('/accounts/verify/track')
+    await a.I('Display Name').fill('Verify Branchless Reject')
+    const branchlessRejectInputs = [
+      `wpkh([73c5da0a/84'/0'/0']${extractRecipeKey(a, 'Private key', /xprv[A-Za-z0-9]{95,}/)})`,
+      `wpkh([73c5da0a/84'/0'/0']${extractRecipeKey(a, 'Track an existing wallet')}/`,
+    ]
+    for (const badBranchless of branchlessRejectInputs) {
+      await a.I('xpub or Descriptor').fill(badBranchless)
+      await a.ck('Reject invalid branchless descriptor', /Enter an xpub, or a single-sig or multisig descriptor/)
+      await a.disabled(a.B('Track Wallet'))
+    }
+    const existingBranchlessChecks: ReadonlyArray<readonly [string, string, string]> = [
+      [`pkh([73c5da0a/44'/0'/0']${extractRecipeKey(a, 'Plain xpub')})`, 'Verify Track Legacy', '0.00000000 BTC'],
+      [`sh(wpkh([73c5da0a/49'/0'/0']${pendingKey}))`, 'Verify Pending Track', '0.10000000 BTC'],
+      [
+        `wpkh([73c5da0a/84'/0'/0']${extractRecipeKey(a, 'Track an existing wallet')})`,
+        'Verify Watch Segwit',
+        '1.00000000 BTC',
+      ],
+      [
+        extractRecipeKey(a, 'Branchless BlueWallet descriptors', /tr\(\[73c5da0a\/86'\/0'\/0'\]xpub[A-Za-z0-9]{95,}\)/),
+        'Verify Watch Taproot',
+        '0.05000000 BTC',
+      ],
+    ]
+    for (const [descriptor, existingName, expectedBalance] of existingBranchlessChecks) {
+      await a.nav('/accounts/verify/track')
+      await a.I('Display Name').fill('Verify Branchless Duplicate')
+      await a.I('xpub or Descriptor').fill(descriptor)
+      await a.during(async () => a.B('Track Wallet').click(), /already in Control Center/)
+      await a.ck(`Reuse existing via branchless ${existingName}`, existingName, expectedBalance)
+    }
+    assert.equal((await a.q(0, 'before-manual-branchless')).length, 5)
+    const abandonWpkh = extractRecipeKey(
+      a,
+      'Branchless BlueWallet descriptors',
+      /wpkh\(\[73c5da0a\/84'\/0'\/0'\]xpub6Cat[A-Za-z0-9]{90,}\)/,
+    )
+    await a.nav('/accounts/verify/advanced')
+    await a.I(/Display name/i).fill('Verify BlueWallet Branchless')
+    await a.I(/Account descriptor or extended public key/i).fill(abandonWpkh)
+    await a.disabled(a.B('Add Account'), false)
+    await a.c('Add Account')
+    await a.url(/\/signing$/)
     const rows = await a.q()
-    assert.equal(rows.length, 5)
+    assert.equal(rows.length, 6)
     assert.deepEqual(
-      rows.slice(-2).map((row) => row['status']),
+      rows.slice(3, 5).map((row) => row['status']),
       ['unverified', 'unverified'],
+    )
+    const manualRow = rows[5]
+    assert.ok(manualRow !== undefined)
+    assert.equal(manualRow['display_name'], 'Verify BlueWallet Branchless')
+    assert.equal(manualRow['status'], 'pending')
+    assert.match(
+      String(manualRow['descriptor']),
+      /^wpkh\(xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V\/<0;1>\/\*\)/,
     )
   },
 
@@ -293,6 +353,10 @@ export const ACCOUNTS_RECIPES = {
       if (!repeat) {
         await input.fill('not-a-descriptor')
         await a.ck('Reject invalid descriptor', /Invalid descriptor: Empty multi script type/)
+        await a.disabled(a.B('Verify Descriptor'))
+        const badPathDescriptor = descriptor.replace(/#[^#]+$/, '').replace('/<0;1>/*', '/2/*')
+        await input.fill(badPathDescriptor)
+        await a.ck('Reject unsupported descriptor key path', /Invalid descriptor: Unsupported key path/)
         await a.disabled(a.B('Verify Descriptor'))
       }
       await input.fill(descriptor)

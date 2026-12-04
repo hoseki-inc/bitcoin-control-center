@@ -169,4 +169,80 @@ describe('parseTrackedWallet', () => {
     assert(wallet?.kind === 'multisig')
     expect(wallet.account.descriptor()).toBe(Wallets.multisigNativeSegwitAccount.descriptor())
   })
+
+  describe('BlueWallet 8.0.4 Show XPUB descriptors', () => {
+    const bluewalletDescriptors = [
+      {
+        scriptType: 'p2pkh' as const,
+        descriptor:
+          "pkh([73c5da0a/44'/0'/0']xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj)",
+        withBranch:
+          "pkh([73c5da0a/44'/0'/0']xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj/<0;1>/*)",
+      },
+      {
+        scriptType: 'p2sh-p2wpkh' as const,
+        descriptor:
+          "sh(wpkh([73c5da0a/49'/0'/0']xpub6C6nQwHaWbSrzs5tZ1q7m5R9cPK9eYpNMFesiXsYrgc1P8bvLLAet9JfHjYXKjToD8cBRswJXXbbFpXgwsswVPAZzKMa1jUp2kVkGVUaJa7))",
+        withBranch:
+          "sh(wpkh([73c5da0a/49'/0'/0']xpub6C6nQwHaWbSrzs5tZ1q7m5R9cPK9eYpNMFesiXsYrgc1P8bvLLAet9JfHjYXKjToD8cBRswJXXbbFpXgwsswVPAZzKMa1jUp2kVkGVUaJa7/<0;1>/*))",
+      },
+      {
+        scriptType: 'p2wpkh' as const,
+        descriptor:
+          "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V)",
+        withBranch:
+          "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V/<0;1>/*)",
+      },
+      {
+        scriptType: 'p2tr' as const,
+        descriptor:
+          "tr([73c5da0a/86'/0'/0']xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ)",
+        withBranch:
+          "tr([73c5da0a/86'/0'/0']xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/<0;1>/*)",
+      },
+    ]
+
+    it.each(bluewalletDescriptors)(
+      'tracks $scriptType as single-sig matching the /<0;1>/* descriptor',
+      ({ scriptType, descriptor, withBranch }) => {
+        const wallet = parseTrackedWallet(descriptor, null)
+        assert(wallet?.kind === 'singlesig')
+        expect(wallet.account.scriptType).toBe(scriptType)
+        expect(wallet).toEqual(parseTrackedWallet(withBranch, null))
+      },
+    )
+
+    it('matches the equivalent zpub and ypub imports', () => {
+      const zpub =
+        'zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs'
+      const ypub =
+        'ypub6Ww3ibxVfGzLrAH1PNcjyAWenMTbbAosGNB6VvmSEgytSER9azLDWCxoJwW7Ke7icmizBMXrzBx9979FfaHxHcrArf3zbeJJJUZPf663zsP'
+      expect(
+        parseTrackedWallet(
+          "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V)",
+          null,
+        ),
+      ).toEqual(parseTrackedWallet(zpub, null))
+      expect(
+        parseTrackedWallet(
+          "sh(wpkh([73c5da0a/49'/0'/0']xpub6C6nQwHaWbSrzs5tZ1q7m5R9cPK9eYpNMFesiXsYrgc1P8bvLLAet9JfHjYXKjToD8cBRswJXXbbFpXgwsswVPAZzKMa1jUp2kVkGVUaJa7))",
+          null,
+        ),
+      ).toEqual(parseTrackedWallet(ypub, null))
+    })
+
+    it.each([
+      ['origin-less branchless wpkh', `wpkh(${key})`],
+      ['branchless multisig', `wsh(sortedmulti(2,[98950b2a/48h/0h/0h/2h]${first},[1d25c06f/48h/0h/0h/2h]${second}))`],
+      ['branchless Taproot script path', `tr([73c5da0a/86'/0'/0']${key},pk(${first}))`],
+      ['branchless descriptor with trailing text', `wpkh([73c5da0a/84'/0'/0']${key})junk`],
+      ['branchless descriptor with whitespace-separated trailing junk', `wpkh([73c5da0a/84'/0'/0']${key}) junk`],
+      ['branchless unfinished descriptor', `wpkh([73c5da0a/84'/0'/0']${key}`],
+      ['branchless descriptor ending in slash', `wpkh([73c5da0a/84'/0'/0']${key}/`],
+      ['branchless descriptor ending in star', `wpkh([73c5da0a/84'/0'/0']${key}*`],
+      ['branchless single-sig with Zpub', `wpkh([73c5da0a/84'/0'/0']${first.replace(/^xpub/, 'Zpub')})`],
+    ])('rejects %s', (_, input) => {
+      expect(parseTrackedWallet(input, 'p2pkh')).toBeNull()
+    })
+  })
 })

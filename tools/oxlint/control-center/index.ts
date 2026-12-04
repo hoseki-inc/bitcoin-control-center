@@ -7,7 +7,7 @@ function isComponent(name: { type: string; name?: string }): boolean {
   return name.type !== 'JSXIdentifier' || /^[A-Z]/.test(name.name ?? '')
 }
 
-/** AGENTS.md: use Chakra's textStyle tokens instead of separate fontSize and lineHeight props. */
+/** Use Chakra's textStyle tokens instead of separate fontSize and lineHeight props. */
 const useTextStyleRule = defineRule({
   meta: {
     type: 'suggestion',

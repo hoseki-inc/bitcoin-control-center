@@ -57,6 +57,11 @@ TROPIC_PORT = UDP_PORT + 6
 TROPIC_WAIT_S = 20.0
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SCREENSHOT_TIMEOUT_S = 3.0
+# Trezor One DebugLinkDecision is fire-and-forget UDP with no ack. Retry only while the exact same
+# ButtonRequest is still pending with wire_lock held and an unchanged 128x64 framebuffer.
+LEGACY_PRESS_ATTEMPTS = 3
+LEGACY_PRESS_SETTLE_S = 0.4
+LEGACY_PRESS_POLL_S = 0.02
 
 SCRIPT_TYPES: dict[str, messages.InputScriptType] = {
     "SPENDADDRESS": messages.InputScriptType.SPENDADDRESS,
@@ -328,20 +333,24 @@ class EmulatorRuntime:
                 debug = DebugLink(debug_transport)
                 debug.open()
                 debug.model = models.by_internal_name(MODEL_HINT)
-                client = get_client(AppManifest("bcc-verify"), transport)
+                app = AppManifest("bcc-verify")
+                orig_app_cb = app._callback_button
+
+                def _record_button_request(msg: Any) -> None:
+                    code = getattr(msg, "code", None)
+                    self.last_button_request_code = (
+                        code.name if hasattr(code, "name") else (str(code) if code is not None else None)
+                    )
+                    self.button_requests += 1
+                    orig_app_cb(msg)
+
+                # TrezorClient._callback_button writes ButtonAck first, then calls app._callback_button(msg).
+                app._callback_button = _record_button_request  # type: ignore[method-assign]
+                client = get_client(app, transport)
                 if not client.pairing.is_paired():
                     # THP devices (Safe 7) refuse calls until paired. Debug firmware offers SkipPairing,
                     # which still asks for an on-device confirmation that DebugLink gives.
                     self._while_confirming(debug, lambda: default_pairing_flow(client.pairing, request_credential=False))
-                orig_cb = client._callback_button
-
-                def _record_button_request(session: Any, msg: Any) -> Any:
-                    code = getattr(msg, "code", None)
-                    self.button_requests += 1
-                    self.last_button_request_code = code.name if hasattr(code, "name") else (str(code) if code is not None else None)
-                    return orig_cb(session, msg)
-
-                client._callback_button = _record_button_request  # type: ignore[method-assign]
                 self.transport = transport
                 self.client = client
                 self.debug_transport = debug_transport
@@ -453,20 +462,49 @@ class EmulatorRuntime:
             layout = self.debug.read_layout()
             return self._layout_dict(layout)
 
+    def _legacy_press(self, button: str) -> dict[str, Any]:
+        assert self.debug is not None
+        if button not in ("yes", "no"):
+            raise ValueError(f"Trezor One has only yes and no, not {button}")
+        if not self._legacy_prompt_pending():
+            return self._legacy_layout()
+        before_br = self.button_requests
+        before_frame = self._legacy_framebuffer()
+        for _attempt in range(LEGACY_PRESS_ATTEMPTS):
+            if button == "yes":
+                self.debug.press_yes(wait=False)
+            else:
+                self.debug.press_no(wait=False)
+            # Pause longer than legacy protectButton's 5 ms waitAndProcessUSBRequests(5) window before the first
+            # DebugLinkGetState (including an early return via _legacy_layout) so GetState cannot overwrite the
+            # decision in the shared msg_tiny buffer.
+            time.sleep(LEGACY_PRESS_POLL_S)
+            deadline = time.monotonic() + LEGACY_PRESS_SETTLE_S
+            while True:
+                if not self.wire_lock.locked() or self.button_requests > before_br:
+                    self.answered_button_requests = max(self.answered_button_requests, before_br)
+                    return self._legacy_layout()
+                if self._legacy_framebuffer() != before_frame:
+                    self.answered_button_requests = max(self.answered_button_requests, before_br)
+                    return self._legacy_layout()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(LEGACY_PRESS_POLL_S, remaining))
+        # Do not advance answered_button_requests when every attempt left the exact same prompt and framebuffer
+        # untouched, so the driver sees an unchanged LegacyPrompt instead of a permanent empty transition.
+        return self._legacy_layout()
+
     def press(self, button: str, wait_change: bool = False) -> dict[str, Any]:
         assert self.debug is not None
         with self.debug_lock:
             if LEGACY:
-                if button not in ("yes", "no"):
-                    raise ValueError(f"Trezor One has only yes and no, not {button}")
-                self.answered_button_requests = self.button_requests
-                if button == "yes":
-                    self.debug.press_yes(wait=False)
-                else:
-                    self.debug.press_no(wait=False)
-                return self._legacy_layout()
+                return self._legacy_press(button)
             if button == "yes":
                 cur_comps = set(self.debug.read_layout().all_components())
+                # Clear before sending yes so the next rendered layout cannot inherit a stale warning code
+                # (e.g. UnknownDerivationPath) if DebugLink updates before the wire thread delivers the next ButtonRequest.
+                self.last_button_request_code = None
                 if MODEL_HINT == "T3T1" and "VerticalMenu" in cur_comps:
                     self.debug.click(self.debug.screen_buttons.vertical_menu_items()[1], wait=wait_change)
                 else:
@@ -760,10 +798,8 @@ class EmulatorRuntime:
         assert self.debug is not None
         if LEGACY:
             with self.debug_lock:
-                before = self._legacy_layout()
-                if before["main_component"] == "LegacyPrompt":
-                    self.answered_button_requests = self.button_requests
-                    self.debug.press_no(wait=False)
+                if self._legacy_prompt_pending():
+                    self._legacy_press("no")
             deadline = time.monotonic() + 3.0
             after = self.read_screen()
             while after["main_component"] != "Homescreen" and time.monotonic() < deadline:

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { readArgs } from './args'
 import { countAccounts, sentinelClient, signIn } from './client'
+import { type DoctorCheckName, doctorLine } from './doctor-fixes'
 import { SHIM_FILE, bridgeControl } from './emulators/ledger-bridge'
 import { classifyScreen, isTouchLedger, screenFromEvents } from './emulators/ledger-driver'
 import { probeTrezorHealth } from './emulators/trezor'
@@ -56,19 +57,28 @@ import {
 const recordHelperStats = trackHelperStats('doctor')
 
 interface Check {
-  name: string
+  name: DoctorCheckName
   ok: boolean
   detail: string
 }
 
-const args = readArgs({ run: { type: 'string' }, save: { type: 'string' } }).values
+const args = readArgs(
+  { run: { type: 'string' }, save: { type: 'string' } },
+  {
+    usage: 'helpers/verify doctor [--run <id>] [--save <attempt folder>]. Read-only checks; exits 1 if any failed.',
+    flags: {
+      run: 'Run to act on; needed when this checkout has more than one.',
+      save: 'Also write the output to the next free doctor-<n>.log in this attempt folder.',
+    },
+  },
+).values
 const paths = runPaths(selectRunId(args.run))
 recordHelperStats(paths.runId)
 const checks: Check[] = []
-const check = (name: string, ok: boolean, detail: string): void => {
+const check = (name: DoctorCheckName, ok: boolean, detail: string): void => {
   checks.push({ name, ok, detail })
 }
-const attempt = async (name: string, run: () => Promise<[boolean, string]>): Promise<void> => {
+const attempt = async (name: DoctorCheckName, run: () => Promise<[boolean, string]>): Promise<void> => {
   try {
     const [ok, detail] = await run()
     check(name, ok, detail)
@@ -133,7 +143,7 @@ async function checkProcesses(
     sameBuild,
     sameBuild
       ? `${state.build.commit.slice(0, 10)} tree ${state.build.tree}`
-      : `launched from ${state.build.commit.slice(0, 10)}/${state.build.tree}, code is now ${current.commit.slice(0, 10)}/${current.tree}. Clean up and relaunch.`,
+      : `launched from ${state.build.commit.slice(0, 10)}/${state.build.tree}, code is now ${current.commit.slice(0, 10)}/${current.tree}`,
   )
   return sentinelOurs && fakesOurs && portsOk
 }
@@ -201,7 +211,7 @@ async function checkApp(state: RunState): Promise<void> {
       return freshSeedCheck(marker.status, await countAccounts(client))
     }
     if (marker.status === 'missing') {
-      return [false, `not seeded; run ${HELPER} seed`]
+      return [false, 'not seeded']
     }
     if (marker.status === 'invalid') {
       return [false, `${marker.file} does not parse; launch a new run`]
@@ -532,9 +542,9 @@ if (state.status === 'ok') {
 const groupsByPid = processGroups(allHolderPids)
 
 if (state.status === 'missing') {
-  check('run', false, `No run state at ${paths.stateFile}. Run ${HELPER} launch.`)
+  check('run', false, `No run state at ${paths.stateFile}`)
 } else if (state.status === 'invalid') {
-  check('run', false, `${invalidMessage(state)}. Clean up and relaunch.`)
+  check('run', false, invalidMessage(state))
 } else {
   check(
     'run',
@@ -555,11 +565,7 @@ const faults = applied.status === 'ok' ? activeFaults(applied.value) : null
 check(
   'faults',
   faults?.length === 0,
-  faults === null
-    ? `${paths.appliedFaultsFile} does not parse`
-    : faults.length === 0
-      ? 'none'
-      : `${faults.join(', ')}; put them right with ${HELPER} fault <target> ok`,
+  faults === null ? `${paths.appliedFaultsFile} does not parse` : faults.length === 0 ? 'none' : faults.join(', '),
 )
 
 const unserved = existsSync(paths.requestLog)
@@ -573,7 +579,7 @@ check(
   unserved.length === 0 ? 'the fakes answered every request' : unserved.slice(0, 3).join('; '),
 )
 
-const output = checks.map(({ name, ok, detail }) => `${ok ? 'PASS' : 'FAIL'}  ${name.padEnd(16)} ${detail}`).join('\n')
+const output = checks.map(({ name, ok, detail }) => doctorLine(name, ok, detail)).join('\n')
 console.log(output)
 const saveTo = args.save
 if (saveTo !== undefined) {
