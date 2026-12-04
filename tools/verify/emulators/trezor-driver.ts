@@ -758,6 +758,15 @@ export async function driveTrezorPrompt(
       }
     }
     const nextScreen = classifyTrezorScreen(nextLayout)
+    if (isTransientTransition(nextLayout)) {
+      return {
+        kind: 'stopped',
+        detail: `Trezor screen stayed in transition after pressing ${button} (${nextScreen.mainComponent || 'empty'}, components=${JSON.stringify(nextScreen.components)})`,
+        ended: nextScreen,
+        trace,
+        screenshot: await safeScreenshotBase64(api),
+      }
+    }
     const nextRole = approveRoleForScreen(nextScreen)
     if (!allowedSuccessors.has(nextRole)) {
       return {

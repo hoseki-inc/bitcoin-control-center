@@ -391,3 +391,19 @@ it('clears notices when the app locks, so none shows over the lock screen', asyn
     expect(showing('Cold storage')).toBe(false)
   })
 }, 20_000)
+
+it('reveals the app after sign-in even when requestAnimationFrame is stalled in a background tab', async () => {
+  const sentinel = fakeSentinel({ pinSet: true })
+  await withTestSetup(sentinel, async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 0)
+    await enterPin(PIN)
+    await vi.waitFor(
+      () => {
+        const holdings = [...document.querySelectorAll('p')].find((found) => found.textContent === 'Your holdings')
+        assert.exists(holdings, 'Expected the app to reveal even with stalled rAF')
+        expect(holdings.closest('[aria-hidden="true"]')).toBeNull()
+      },
+      { timeout: 5000 },
+    )
+  })
+}, 15_000)
