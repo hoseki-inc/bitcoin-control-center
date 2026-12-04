@@ -232,7 +232,7 @@ it.each(['dropdown', 'sidebar'] as const)(
       }
       const reconnect = document.querySelector('a[href="/accounts/strike/strike"]')
       assert.exists(reconnect, 'Expected the reconnect link')
-      expect(reconnect.textContent).toBe('Offline StrikeReconnect needed')
+      expect(reconnect.textContent).toBe('Offline StrikeExpired')
       expect(document.body.textContent).not.toContain('99.999')
       expect(accountOrder()).not.toContain('Offline Strike')
       await click('All accounts')
@@ -549,7 +549,7 @@ it('leaves an exchange that needs reconnecting out of the total, the count and t
     expect(button('All accounts').textContent).toContain('8.85000000 BTC')
     expect(button('Paper Wallet').textContent).toContain('70.6% of your portfolio')
     expect(document.body.textContent).toContain('2 of 2')
-    expect(document.querySelector('a[href="/accounts/strike/strike"]')?.textContent).toContain('Reconnect needed')
+    expect(document.querySelector('a[href="/accounts/strike/strike"]')?.textContent).toContain('Expired')
   })
 })
 

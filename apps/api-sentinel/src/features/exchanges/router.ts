@@ -180,8 +180,8 @@ export const exchangesRouter = router({
       return ctx.app.exchangeService.listNewStrikeStacks()
     }),
 
-    settleNewStacks: protectedProcedure.input(z.object({ include: z.boolean() })).mutation(async ({ ctx, input }) => {
-      await runSanitizedRefresh(ctx.app.logger, () => ctx.app.exchangeService.settleNewStrikeStacks(input.include))
+    markStacksSeen: protectedProcedure.input(z.object({ accountId: z.string() })).mutation(async ({ ctx, input }) => {
+      await ctx.app.exchangeService.markStrikeStacksSeen(input.accountId)
     }),
 
     importStatement: protectedProcedure

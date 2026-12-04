@@ -9,7 +9,7 @@ import {
 import { Link, NavLink, Outlet } from 'react-router'
 import { z } from 'zod'
 import { isDesktop } from '../../mode'
-import { NewStackNotice } from './new-stack-notice'
+import { AccountsMenuLabel } from './accounts-menu-label'
 import { PublicServerNotice } from './public-server-notice'
 import { ReleaseNotice } from './release-notice'
 import { UserInfo } from './user-info'
@@ -30,12 +30,18 @@ export function AppLayout({ fullWidth }: { fullWidth?: boolean }): JSX.Element {
     <BaseLogo renderLink={(children) => <Link to={logoLink}>{children}</Link>} stickerLabel={getEnvSlug(HOSEKI_ENV)} />
   )
 
-  const menu = <BaseMenu items={menuItems} renderLink={(to, children) => <NavLink to={to}>{children}</NavLink>} />
+  const menu = (
+    <BaseMenu
+      items={menuItems}
+      renderLink={(to, children) => (
+        <NavLink to={to}>{to === '/accounts' ? <AccountsMenuLabel>{children}</AccountsMenuLabel> : children}</NavLink>
+      )}
+    />
+  )
 
   const header = (
     <>
       {isDesktop && <PublicServerNotice />}
-      <NewStackNotice />
       <Header logo={logo} menu={menu} userInfo={<UserInfo />} />
     </>
   )

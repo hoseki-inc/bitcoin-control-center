@@ -8,6 +8,8 @@ export interface StrikeBalanceRow {
   kind: 'main' | 'stack'
   name: string
   balanceSats: string
+  /** A Stack that appeared while new Stacks weren't counted automatically, until a choice is saved. */
+  isNew?: boolean
 }
 
 export interface StrikeSelection {
@@ -145,6 +147,21 @@ export function StrikeBalancePicker({
                         <LayersIcon size={12} aria-hidden />
                         <Text textStyle="text/xs">Stack</Text>
                       </HStack>
+                    )}
+                    {row.isNew === true && (
+                      <Text
+                        as="span"
+                        flexShrink={0}
+                        textStyle="text/xs"
+                        fontWeight="semibold"
+                        color="warning.700"
+                        bg="warning.50"
+                        borderRadius="full"
+                        px={2}
+                        py="1px"
+                      >
+                        New
+                      </Text>
                     )}
                   </HStack>
                 </Td>

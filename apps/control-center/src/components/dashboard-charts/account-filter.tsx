@@ -185,8 +185,8 @@ export function AccountFilter({
                 {account.name}
               </Text>
             </Flex>
-            <Text textStyle="text/xs" color="warning.700">
-              Reconnect needed
+            <Text textStyle="text/xs" color="error.500">
+              Expired
             </Text>
           </Flex>
         ) : (

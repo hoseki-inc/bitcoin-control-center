@@ -76,7 +76,7 @@ export function ExchangeAccountDetails({
             {displayName}
           </Text>
           <HStack spacing={1}>
-            <Box w={2} h={2} bg={needsReconnect ? 'warning.600' : 'success.600'} borderRadius="full" />
+            <Box w={2} h={2} bg={needsReconnect ? 'error.500' : 'success.600'} borderRadius="full" />
             <Text textStyle="text/xs" color="neutral.600">
               First Connected
             </Text>
@@ -172,7 +172,7 @@ export function ExchangeAccountDetails({
                 Status
               </Text>
               {needsReconnect ? (
-                <StatusBadge status="warning" label="Expired" w="fit-content" mx="auto" />
+                <StatusBadge status="error" label="Expired" w="fit-content" mx="auto" />
               ) : (
                 <StatusBadge
                   status="success"

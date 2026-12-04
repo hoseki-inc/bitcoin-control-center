@@ -32,6 +32,7 @@ import { Link, useLocation, useNavigate } from 'react-router'
 import { BitcoinAmount } from '../../components/bitcoin-amount'
 import { UnverifiedTooltip } from '../../components/claims/bitkey/bitkey-notes'
 import { DeleteClaimModal } from '../../components/claims/claim-details/delete-claim-modal'
+import { PulseDot } from '../../components/claims/strike/new-stack-pulse'
 import { UnavailableAlert } from '../../components/unavailable-alert'
 import { SyncIndicator } from '../../components/wallet-balances/sync-indicator'
 import { formatBitcoinNumber, isUsableBtcPrice } from '../../lib/bitcoin-display'
@@ -60,6 +61,7 @@ export function ClaimsPage({ dataSource = accountsDataSource }: { dataSource?: A
   } = dataSource.useLists()
   dataSource.useAutoRefresh(exchangeAccountsQuery.data)
   const { restore, restoringId } = dataSource.useRestore()
+  const accountsWithNewStacks = dataSource.useAccountsWithNewStacks()
 
   const claims = claimsQuery.data ?? []
   const exchangeAccounts = exchangeAccountsQuery.data ?? []
@@ -223,6 +225,7 @@ export function ClaimsPage({ dataSource = accountsDataSource }: { dataSource?: A
               <ExchangeAccountCard
                 key={account.id}
                 account={account}
+                hasNewStack={accountsWithNewStacks.has(account.id)}
                 totalBtcSats={totalBtcSats}
                 btcUsdPrice={btcUsdPrice}
                 usdLoading={usdLoading}
@@ -576,6 +579,7 @@ function EmptyHoldings(): JSX.Element {
 
 interface ExchangeAccountCardProps {
   account: ExchangeAccountDto
+  hasNewStack: boolean
   totalBtcSats: number | null
   btcUsdPrice: number | null
   usdLoading: boolean
@@ -619,6 +623,7 @@ const exchangeConfig = {
 
 function ExchangeAccountCard({
   account,
+  hasNewStack,
   totalBtcSats,
   btcUsdPrice,
   usdLoading,
@@ -649,11 +654,17 @@ function ExchangeAccountCard({
         shadow: 'md',
       }}
     >
-      {/* Top row: status badge */}
+      {/* Top row: a Stack waiting to be seen, and the status badge */}
       <HStack>
+        {hasNewStack && !needsReconnect && (
+          <Box position="relative" ml={2}>
+            <StatusBadge status="warning" label="New Stack" size="sm" />
+            <PulseDot />
+          </Box>
+        )}
         <StatusBadge
           status={needsReconnect ? 'error' : 'success'}
-          label={needsReconnect ? 'Reconnect' : 'Connected'}
+          label={needsReconnect ? 'Expired' : 'Connected'}
           size="sm"
           ml="auto"
         />

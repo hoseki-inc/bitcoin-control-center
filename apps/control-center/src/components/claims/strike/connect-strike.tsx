@@ -1,4 +1,7 @@
 import {
+  Alert,
+  AlertDescription,
+  AlertIcon,
   Box,
   Button,
   Flex,
@@ -97,7 +100,8 @@ export function ConnectStrike(): JSX.Element {
     setStep('checking')
     try {
       const balances = await checkMutation.mutateAsync({ apiKey: data.apiKey })
-      if (balances.stacks.length === 0) {
+      // A likely duplicate stops at the picker so the warning is seen before anything is saved.
+      if (balances.stacks.length === 0 && (isReconnect || !balances.looksAlreadyConnected)) {
         await connect(data)
         return
       }
@@ -121,6 +125,7 @@ export function ConnectStrike(): JSX.Element {
         balances={submitted.balances}
         earlier={earlierQuery.data}
         isReconnect={isReconnect}
+        looksAlreadyConnected={!isReconnect && submitted.balances.looksAlreadyConnected}
         onBack={() => {
           setStep('form')
         }}
@@ -249,12 +254,14 @@ function ChooseStrikeBalances({
   balances,
   earlier,
   isReconnect,
+  looksAlreadyConnected,
   onBack,
   onConnect,
 }: {
   balances: CheckedBalances
   earlier: EarlierBalances | undefined
   isReconnect: boolean
+  looksAlreadyConnected: boolean
   onBack: () => void
   onConnect: (selection: StrikeSelection) => void
 }): JSX.Element {
@@ -276,6 +283,14 @@ function ChooseStrikeBalances({
         <Text textStyle="text/md" color="neutral.600">
           {STRIKE_PICKER_DESCRIPTION}
         </Text>
+        {looksAlreadyConnected && (
+          <Alert status="warning" borderRadius="md">
+            <AlertIcon />
+            <AlertDescription textStyle="text/sm">
+              This looks like a Strike account you&apos;ve already connected.
+            </AlertDescription>
+          </Alert>
+        )}
         <StrikeBalancePicker balances={rows} choice={choice} />
       </Stack>
       <WizardFooter

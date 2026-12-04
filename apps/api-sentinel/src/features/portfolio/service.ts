@@ -266,7 +266,7 @@ export class ControlCenterService {
         (a) => a.exchange !== 'coinbase' && a.exchange !== 'kraken',
       )
       for (const account of snapshotOnlyAccounts) {
-        const snapshots = await this.getExchangeSnapshots(account.id)
+        const snapshots = await this.exchangeService.listBalanceSnapshots(account.id)
         const firstSnapshotTimestamp = snapshots[0]?.timestamp
         const firstSnapshotTime =
           firstSnapshotTimestamp != null && firstSnapshotTimestamp !== '' ? new Date(firstSnapshotTimestamp) : null
@@ -499,15 +499,6 @@ export class ControlCenterService {
         target: [exchangeBalanceSnapshots.accountId, exchangeBalanceSnapshots.timestamp],
         set: { balanceSats },
       })
-  }
-
-  private async getExchangeSnapshots(accountId: string): Promise<Array<{ balance_sats: string; timestamp: string }>> {
-    const rows = await this.db
-      .select({ balance_sats: exchangeBalanceSnapshots.balanceSats, timestamp: exchangeBalanceSnapshots.timestamp })
-      .from(exchangeBalanceSnapshots)
-      .where(eq(exchangeBalanceSnapshots.accountId, accountId))
-      .orderBy(asc(exchangeBalanceSnapshots.timestamp))
-    return rows.filter((row) => parseStoredBalanceSats(row.balance_sats) !== null)
   }
 
   private async getAccountSnapshotEntries(accountId: string, throughTimestamp?: string): Promise<BalanceEntry[]> {

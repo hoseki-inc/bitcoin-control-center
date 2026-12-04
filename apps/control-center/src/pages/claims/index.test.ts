@@ -93,6 +93,7 @@ function renderPage(overrides: Partial<PageState> = {}): string {
     useWalletBalances: () => ({ rows: state.walletRows, isError: false }),
     useRestore: () => ({ restore: () => undefined, restoringId: null }),
     useAutoRefresh: () => undefined,
+    useAccountsWithNewStacks: () => new Set(),
   }
   return renderToStaticMarkup(
     createElement(ChakraProvider, null, createElement(MemoryRouter, null, createElement(ClaimsPage, { dataSource }))),

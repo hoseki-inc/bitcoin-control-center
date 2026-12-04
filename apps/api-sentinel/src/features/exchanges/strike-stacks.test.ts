@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { StrikeBalances } from './strike'
-import { type StrikeBalancePart, includedSats, reconcileStrikeBalances, selectStrikeBalances } from './strike-stacks'
+import {
+  type StrikeBalancePart,
+  includedSats,
+  looksLikeSameStrikeAccount,
+  reconcileStrikeBalances,
+  redrawStrikeHistory,
+  selectStrikeBalances,
+} from './strike-stacks'
 
 function fetched(...stacks: Array<[string, string]>): StrikeBalances {
   return { mainSats: '1000', stacks: stacks.map(([name, balanceSats]) => ({ name, balanceSats })) }
@@ -104,5 +111,63 @@ describe('reconcileStrikeBalances', () => {
       stack('C', '30'),
       stack('D', '30'),
     ])
+  })
+})
+
+describe('looksLikeSameStrikeAccount', () => {
+  it('matches the same main balance and Stacks, whatever their order or choices', () => {
+    const stored = [main(false), stack('Travel', '30', false), stack('House', '200', true, true)]
+    expect(looksLikeSameStrikeAccount(fetched(['House', '200'], ['Travel', '30']), stored)).toBe(true)
+  })
+
+  it("doesn't match when an amount, a name or the main balance differs", () => {
+    const stored = [main(), stack('House', '200')]
+    expect(looksLikeSameStrikeAccount(fetched(['House', '201']), stored)).toBe(false)
+    expect(looksLikeSameStrikeAccount(fetched(['Home', '200']), stored)).toBe(false)
+    expect(
+      looksLikeSameStrikeAccount({ mainSats: '999', stacks: [{ name: 'House', balanceSats: '200' }] }, stored),
+    ).toBe(false)
+  })
+
+  it('never matches an empty account, since every empty account looks alike', () => {
+    const empty = { kind: 'main' as const, name: '', balanceSats: '0', included: true, isNew: false }
+    expect(looksLikeSameStrikeAccount({ mainSats: '0', stacks: [] }, [empty])).toBe(false)
+  })
+})
+
+describe('redrawStrikeHistory', () => {
+  const part = (timestamp: string, name: string, balanceSats: string, included: boolean) => ({
+    timestamp,
+    kind: name === '' ? ('main' as const) : ('stack' as const),
+    name,
+    balanceSats,
+    included,
+  })
+
+  it("applies today's choices from the first recorded read, and leaves earlier history alone", () => {
+    const snapshots = [
+      { timestamp: '2026-01-01T00:00:00.000Z', balanceSats: '500' },
+      { timestamp: '2026-02-01T00:00:00.000Z', balanceSats: '1200' },
+      { timestamp: '2026-02-15T00:00:00.000Z', balanceSats: '1200' },
+    ]
+    const parts = [
+      part('2026-02-01T00:00:00.000Z', '', '1000', true),
+      part('2026-02-01T00:00:00.000Z', 'House', '200', true),
+    ]
+    // House is left out today, so every snapshot since it was first recorded drops it.
+    expect(redrawStrikeHistory(snapshots, parts, [main(), stack('House', '200', false)])).toEqual([
+      { timestamp: '2026-01-01T00:00:00.000Z', balanceSats: '500' },
+      { timestamp: '2026-02-01T00:00:00.000Z', balanceSats: '1000' },
+      { timestamp: '2026-02-15T00:00:00.000Z', balanceSats: '1000' },
+    ])
+  })
+
+  it('counts a Stack closed since then by the choice it had at the time', () => {
+    const snapshots = [{ timestamp: '2026-03-01T00:00:00.000Z', balanceSats: '1300' }]
+    const parts = [
+      part('2026-03-01T00:00:00.000Z', '', '1000', true),
+      part('2026-03-01T00:00:00.000Z', 'Old', '300', true),
+    ]
+    expect(redrawStrikeHistory(snapshots, parts, [main()])).toEqual(snapshots)
   })
 })

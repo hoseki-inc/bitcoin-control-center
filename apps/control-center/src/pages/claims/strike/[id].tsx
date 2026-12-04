@@ -28,11 +28,11 @@ import {
 import { getRecordValue } from '@hoseki/packages/lib'
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { format } from 'date-fns'
-import { LayersIcon } from 'lucide-react'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { ExchangeAccountDetails } from '../../../components/claims/exchange-account-details'
+import { StacksIcon } from '../../../components/claims/strike/new-stack-pulse'
 import {
   STRIKE_PICKER_DESCRIPTION,
   STRIKE_PICKER_TITLE,
@@ -68,6 +68,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const [isImporting, setIsImporting] = useState(false)
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null)
   const [isChoosingStacks, setIsChoosingStacks] = useState(false)
+  const [isStacksTooltipOpen, setIsStacksTooltipOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const listQuery = trpc.portalProve.exchanges.strike.list.useQuery()
@@ -104,6 +105,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const accountDisplayName = account.displayName
   const strikeBalances = balancesQuery.data
   const hasStacks = strikeBalances?.balances.some((row) => row.kind === 'stack') ?? false
+  const hasNewStack = strikeBalances?.balances.some((row) => row.isNew) ?? false
 
   function handleReconnect(): void {
     if (accountId == null || accountId === '') {
@@ -235,16 +237,30 @@ export function StrikeAccountDetailsPage(): JSX.Element {
       }}
       amountAction={
         hasStacks ? (
-          <Tooltip label="Choose Stacks" hasArrow>
+          // Closing the window puts focus back on this button; show the tooltip then only for keyboard focus.
+          <Tooltip label="Choose Stacks" hasArrow isOpen={isStacksTooltipOpen}>
             <IconButton
               aria-label="Choose Stacks"
-              icon={<LayersIcon size={14} />}
+              icon={<StacksIcon hasNewStack={hasNewStack} />}
               size="xs"
               h="20px"
               minW="20px"
               variant="ghost"
               color="neutral.500"
+              onMouseEnter={() => {
+                setIsStacksTooltipOpen(true)
+              }}
+              onMouseLeave={() => {
+                setIsStacksTooltipOpen(false)
+              }}
+              onFocus={(event) => {
+                setIsStacksTooltipOpen(event.currentTarget.matches(':focus-visible'))
+              }}
+              onBlur={() => {
+                setIsStacksTooltipOpen(false)
+              }}
               onClick={() => {
+                setIsStacksTooltipOpen(false)
                 setIsChoosingStacks(true)
               }}
             />
@@ -439,7 +455,27 @@ function ChooseStacksModalContent({
 }): JSX.Element {
   const utils = trpc.useUtils()
   const setSelection = trpc.portalProve.exchanges.strike.setSelection.useMutation()
-  const choice = useStrikeChoice(earlier.balances, earlier)
+  const markStacksSeen = trpc.portalProve.exchanges.strike.markStacksSeen.useMutation()
+  // Keep the rows as they were on opening, so new Stacks stay tagged while the window is open.
+  const [balances] = useState(earlier.balances)
+  const choice = useStrikeChoice(balances, earlier)
+  const hasNewStack = balances.some((row) => row.isNew)
+  const markSeen = markStacksSeen.mutate
+
+  // Opening the window counts as seeing the new Stacks, so the notice goes away everywhere.
+  useEffect(() => {
+    if (hasNewStack) {
+      markSeen(
+        { accountId },
+        {
+          onSuccess: () => {
+            void utils.portalProve.exchanges.strike.newStacks.invalidate()
+            void utils.portalProve.exchanges.strike.balances.invalidate({ accountId })
+          },
+        },
+      )
+    }
+  }, [accountId, hasNewStack, markSeen, utils])
 
   async function save(): Promise<void> {
     try {
@@ -464,7 +500,7 @@ function ChooseStacksModalContent({
           <Text textStyle="text/sm" color="neutral.600">
             {STRIKE_PICKER_DESCRIPTION}
           </Text>
-          <StrikeBalancePicker balances={earlier.balances} choice={choice} />
+          <StrikeBalancePicker balances={balances} choice={choice} />
         </Stack>
       </ModalBody>
       <ModalFooter gap={2}>

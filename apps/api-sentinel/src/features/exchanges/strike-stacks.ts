@@ -66,6 +66,73 @@ export function reconcileStrikeBalances(
   return [mainPart(fetched, previousMain?.included ?? true), ...stacks]
 }
 
+/**
+ * Whether a fresh read has exactly the main balance and Stacks an account last showed. Strike gives no account ID,
+ * so this is the best hint that a key belongs to an account already connected. Empty accounts all look alike, so
+ * they never match.
+ */
+export function looksLikeSameStrikeAccount(fetched: StrikeBalances, stored: StrikeBalancePart[]): boolean {
+  if (fetched.mainSats === '0' && fetched.stacks.length === 0) {
+    return false
+  }
+  const fingerprint = (main: string, stacks: Array<{ name: string; balanceSats: string }>): string =>
+    JSON.stringify([main, stacks.map((stack) => `${stack.name}:${stack.balanceSats}`).sort()])
+  const storedMain = stored.find((part) => part.kind === 'main')
+  if (!storedMain) {
+    return false
+  }
+  return (
+    fingerprint(fetched.mainSats, fetched.stacks) ===
+    fingerprint(
+      storedMain.balanceSats,
+      stored.filter((part) => part.kind === 'stack'),
+    )
+  )
+}
+
+/** One part of a Strike account as recorded at a refresh. */
+export interface StrikePartSnapshot {
+  timestamp: string
+  kind: 'main' | 'stack'
+  name: string
+  balanceSats: string
+  included: boolean
+}
+
+/**
+ * A Strike account's balance history redrawn with today's choices, back to when its parts were first recorded.
+ * Each snapshot from then on counts the parts as last read at or before it: open parts by today's choice, Stacks
+ * closed since then by the choice recorded at the time. Earlier snapshots stay as they were.
+ */
+export function redrawStrikeHistory(
+  snapshots: Array<{ timestamp: string; balanceSats: string }>,
+  parts: StrikePartSnapshot[],
+  current: StrikeBalancePart[],
+): Array<{ timestamp: string; balanceSats: string }> {
+  const choices = new Map(current.map((part) => [`${part.kind}:${part.name}`, part.included]))
+  const reads = new Map<string, StrikePartSnapshot[]>()
+  for (const part of parts) {
+    reads.set(part.timestamp, [...(reads.get(part.timestamp) ?? []), part])
+  }
+  const readTimes = [...reads.keys()].sort()
+  let latest: StrikePartSnapshot[] | undefined
+  let next = 0
+  return [...snapshots]
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+    .map((snapshot) => {
+      while (next < readTimes.length && (readTimes[next] ?? '') <= snapshot.timestamp) {
+        latest = reads.get(readTimes[next] ?? '')
+        next++
+      }
+      if (!latest) {
+        return snapshot
+      }
+      const counted = latest.filter((part) => choices.get(`${part.kind}:${part.name}`) ?? part.included)
+      const redrawn = sumStoredSats(counted.map((part) => part.balanceSats))
+      return redrawn.isOk() ? { timestamp: snapshot.timestamp, balanceSats: redrawn.unwrap() } : snapshot
+    })
+}
+
 /** The account's balance: the sum of the parts it includes. */
 export function includedSats(parts: StrikeBalancePart[]): Result<ValidatedSats, InvalidProviderAmountError> {
   return sumStoredSats(parts.filter((part) => part.included).map((part) => part.balanceSats))
