@@ -1,6 +1,6 @@
 # Multisig Verify (Trezor)
 
-Creates a 2-of-3 Native SegWit multisig from the deterministic test descriptor, verifies Key 2 (`secondary` seed) carrying through the BIP-48 warning and checking the P2PKH cosigner oracle while the claim stays pending, verifies the `empty` seed error (`No trezor account found matching any keystore xpub`) leaves keystores unchanged, then switches to `primary` seed to sign Key 1 and complete `Multisig Verified!`.
+Creates a 2-of-3 Native SegWit multisig from the deterministic test descriptor, verifies Key 2 (`secondary` seed), checking the P2PKH cosigner oracle while the claim stays pending, verifies the `empty` seed error (`No trezor account found matching any keystore xpub`) leaves keystores unchanged, then switches to `primary` seed to sign Key 1 and complete `Multisig Verified!`.
 
 ## Sub-features
 

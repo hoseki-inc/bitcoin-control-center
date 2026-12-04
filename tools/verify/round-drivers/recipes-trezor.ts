@@ -324,7 +324,12 @@ export async function runHardwareTestPageTrezorRecipe(ctx: TrezorExerciseContext
     await trezorBtn.waitFor({ state: 'visible', timeout: 15_000 })
     const outputBox = page.locator('textarea')
     await outputBox.waitFor({ state: 'visible', timeout: 15_000 })
+    await page
+      .getByRole('button', { name: 'Show Ledger Device Details', exact: true })
+      .waitFor({ state: 'visible', timeout: 15_000 })
+    assert.equal(await outputBox.inputValue(), '')
 
+    const callsBeforeClick = (await control.status()).calls.length
     await trezorBtn.click()
     await page.waitForFunction(
       () => {
@@ -346,7 +351,7 @@ export async function runHardwareTestPageTrezorRecipe(ctx: TrezorExerciseContext
     assert.equal(details.model, 'Safe 5')
 
     const statusAfter = await control.status()
-    const newCalls = statusAfter.calls.slice(callsBefore)
+    const newCalls = statusAfter.calls.slice(callsBeforeClick)
     assert.ok(
       newCalls.some((entry) => entry.method === 'getFeatures' && entry.success === true),
       `Expected bridge call log to contain successful getFeatures, got ${JSON.stringify(newCalls)}`,
@@ -486,6 +491,7 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     await page
       .getByText('Verifying Ownership With Your Trezor', { exact: true })
       .waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Back', exact: true }).waitFor({ state: 'visible', timeout: 15_000 })
 
     await page.getByRole('button', { name: 'Next', exact: true }).click()
     await page.getByText('Choose Your Trezor Account', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
@@ -520,6 +526,11 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     const safe5ClaimMatch = /\/accounts\/([^/]+)\/signing/.exec(page.url())
     assert.ok(safe5ClaimMatch?.[1] !== undefined, `Expected Safe 5 claim ID in URL ${page.url()}`)
     const safe5ClaimId = safe5ClaimMatch[1]
+    const retryToSigning = async (): Promise<void> => {
+      await page.getByRole('button', { name: 'Retry', exact: true }).click()
+      await page.waitForLoadState('load')
+      await page.waitForURL(new RegExp(`/accounts/${safe5ClaimId}/signing$`), { timeout: 20_000 })
+    }
 
     await advanceSigningToProveControl(page)
     await page
@@ -566,8 +577,7 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     assert.equal(storedRejected.signature, null)
     assert.equal(storedRejected.signed_at, null)
 
-    await page.getByRole('button', { name: 'Retry', exact: true }).click()
-    await page.waitForLoadState('load')
+    await retryToSigning()
     await assertTrezorMarker(page, driveUrl)
     await advanceSigningToProveControl(page)
 
@@ -584,14 +594,13 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId], helperOpts)
     await runHelperChecked(['doctor', '--run', runId], helperOpts)
 
-    await page.getByRole('button', { name: 'Retry', exact: true }).click()
-    await page.waitForLoadState('load')
+    await retryToSigning()
     await advanceSigningToProveControl(page)
     await page.getByRole('button', { name: 'Prove Control', exact: true }).click()
     await waitForTrezorPrompt(runId, helperOpts)
     await runHelperChecked(['emulator', 'disconnect', '--device', 'trezor', '--run', runId], helperOpts)
     await page
-      .getByText(/Device disconnected/i)
+      .getByText('Trezor error: Device disconnected', { exact: true })
       .first()
       .waitFor({ state: 'visible', timeout: 20_000 })
     await snap('safe5-disconnect')
@@ -601,8 +610,7 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId], helperOpts)
     await runHelperChecked(['doctor', '--run', runId], helperOpts)
 
-    await page.getByRole('button', { name: 'Retry', exact: true }).click()
-    await page.waitForLoadState('load')
+    await retryToSigning()
     await advanceSigningToProveControl(page)
     await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'bad-sig', '--run', runId], helperOpts)
     const docBadSig = await runHelperAsync(['doctor', '--run', runId], helperOpts)
@@ -611,7 +619,7 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     await waitForTrezorPrompt(runId, helperOpts)
     await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
     await page
-      .getByText(/Invalid signature/i)
+      .getByText('Unknown error: Invalid signature', { exact: true })
       .first()
       .waitFor({ state: 'visible', timeout: 20_000 })
     await snap('safe5-bad-sig')
@@ -621,8 +629,7 @@ export async function runAddTrezorRecipe(ctx: TrezorExerciseContext): Promise<vo
     await runHelperChecked(['emulator', 'fault', '--device', 'trezor', '--mode', 'ok', '--run', runId], helperOpts)
     await runHelperChecked(['doctor', '--run', runId], helperOpts)
 
-    await page.getByRole('button', { name: 'Retry', exact: true }).click()
-    await page.waitForLoadState('load')
+    await retryToSigning()
     await assertTrezorMarker(page, driveUrl)
     await advanceSigningToProveControl(page)
     const callsBeforeResign = (await safe5Control.status()).calls.length
@@ -936,6 +943,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
     assert.ok(parsedDetails.isOk(), `Unexpected packaged Trezor details payload: ${rawDetails}`)
     assert.equal(parsedDetails.unwrap().internal_model, 'T3T1')
     assert.equal(parsedDetails.unwrap().label, 'Verify Trezor')
+    assert.equal(parsedDetails.unwrap().model, 'Safe 5')
     await snap(page, 'packaged-trezor-details')
 
     await page.goto(`${url}/accounts/verify/trezor`, { waitUntil: 'networkidle', timeout: 30_000 })
@@ -1276,7 +1284,7 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
     assert.match(key2PressOut, /approved the prompt/)
 
     await page.waitForURL(/\/multisig\/verify\/receipt\//, { timeout: 30_000 })
-    await page.getByText('Key Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await page.getByText('First Key Verified!', { exact: true }).first().waitFor({ state: 'visible', timeout: 20_000 })
     await snap('multisig-key2-verified')
 
     const afterKey2 = queryMultisigSigned(claimId, 'multisig-after-key2.json')
@@ -1347,7 +1355,7 @@ export async function runMultisigVerifyTrezorRecipe(ctx: TrezorExerciseContext):
     await waitForTrezorPrompt(runId, helperOpts)
     await runHelperChecked(['emulator', 'press', '--device', 'trezor', '--run', runId], helperOpts)
 
-    await page.waitForURL(/\/accounts\/verify\/receipt\//, { timeout: 30_000 })
+    await page.waitForURL(new RegExp(`/accounts/verify/receipt/${claimId}$`), { timeout: 30_000 })
     await page.getByText('Multisig Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
     await snap('multisig-final-verified')
 
