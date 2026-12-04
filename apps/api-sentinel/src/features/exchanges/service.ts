@@ -26,6 +26,7 @@ import {
   parseSignedBtcAmountToSats,
   parseSignedBtcNetToSats,
   parseStoredBalanceSats,
+  storedSatsToBigInt,
 } from './amounts'
 import {
   ExchangeHistoryCache,
@@ -2188,6 +2189,36 @@ export class ExchangeService {
     return countedStatementRows(rows, leftOut)
   }
 
+  /**
+   * How far imported history misses the balance recorded when the account was connected, as Portfolio's chart shows
+   * it: the step on that day. Null when it ties, or when there's nothing to compare. `stackMoves` says whether the
+   * import has Stack moves that don't name their Stack, the likely cause for Strike.
+   */
+  public async importedHistoryGap(accountId: string): Promise<{ gapSats: string; stackMoves: boolean } | null> {
+    const [first] = await this.listBalanceSnapshots(accountId)
+    const rows = await this.listCountedStatementTransactions(accountId)
+    if (!first || rows.length === 0) {
+      return null
+    }
+    let imported = 0n
+    for (const row of rows) {
+      if (row.transactedAt >= first.timestamp) {
+        break
+      }
+      const sats = parseSignedBtcAmountToSats(row.amountBtc)
+      imported += sats.isOk() ? sats.unwrap() : 0n
+    }
+    const recorded = storedSatsToBigInt(first.balance_sats)
+    const gap = (recorded.isOk() ? recorded.unwrap() : 0n) - imported
+    if (gap === 0n) {
+      return null
+    }
+    return {
+      gapSats: gap.toString(),
+      stackMoves: rows.some((row) => row.type === 'stack transfer' && (row.description ?? '') === ''),
+    }
+  }
+
   public async listStatementTransactions(
     accountId: string,
     statementMonth?: string,
@@ -2245,7 +2276,6 @@ export class ExchangeService {
       .select({
         statementMonth: exchangeStatementTxs.statementMonth,
         amountBtc: exchangeStatementTxs.amountBtc,
-        feeBtc: exchangeStatementTxs.feeBtc,
       })
       .from(exchangeStatementTxs)
       .where(eq(exchangeStatementTxs.accountId, accountId))
@@ -2253,7 +2283,8 @@ export class ExchangeService {
     const months = new Map<string, { transactions: number; net: bigint }>()
     for (const row of rows) {
       const month = months.get(row.statementMonth) ?? { transactions: 0, net: 0n }
-      const net = parseSignedBtcNetToSats(row.amountBtc, row.feeBtc ?? '0')
+      // Strike's "Amount BTC" already includes the fee; its statements total the amounts alone.
+      const net = parseSignedBtcAmountToSats(row.amountBtc)
       months.set(row.statementMonth, {
         transactions: month.transactions + 1,
         net: month.net + (net.isOk() ? net.unwrap() : 0n),

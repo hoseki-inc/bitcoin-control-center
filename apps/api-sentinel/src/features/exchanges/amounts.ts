@@ -117,6 +117,11 @@ export function parseStoredBalanceSats(raw: string | null): string | null {
   return raw
 }
 
+/** A stored satoshi amount, already validated when it was saved, as a number to compute with. */
+export function storedSatsToBigInt(raw: string): Result<bigint, InvalidProviderAmountError> {
+  return parseStoredBalanceSats(raw) === null ? Err(new InvalidProviderAmountError()) : Ok(BigInt(raw))
+}
+
 export function isHeaderSafeApiKey(value: string): boolean {
   return value.length > 0 && HEADER_SAFE_API_KEY_REGEX.test(value)
 }

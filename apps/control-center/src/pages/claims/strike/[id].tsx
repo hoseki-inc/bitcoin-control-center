@@ -22,7 +22,7 @@ import {
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { format } from 'date-fns'
 import { Decimal } from 'decimal.js'
-import { InfoIcon } from 'lucide-react'
+import { InfoIcon, TriangleAlertIcon } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
@@ -65,6 +65,10 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const importMutation = trpc.portalProve.exchanges.strike.importStatement.useMutation()
   const deleteMonthMutation = trpc.portalProve.exchanges.strike.deleteStatementMonth.useMutation()
 
+  const gapQuery = trpc.portalProve.exchanges.strike.historyGap.useQuery(
+    { accountId: accountId ?? '' },
+    { enabled: accountId != null && accountId !== '' },
+  )
   const monthsQuery = trpc.portalProve.exchanges.strike.listStatementMonths.useQuery(
     { accountId: accountId ?? '' },
     { enabled: accountId != null && accountId !== '' },
@@ -197,13 +201,15 @@ export function StrikeAccountDetailsPage(): JSX.Element {
         skipped += result.skipped
       }
 
-      toast.success(`Imported ${imported} transactions${skipped > 0 ? ` (${skipped} duplicates skipped)` : ''}`)
+      toast.success(
+        `Imported ${imported} transaction${imported === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} duplicates skipped)` : ''}`,
+      )
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to import statement'
       toast.error(message)
     } finally {
       // Batches that landed before an error stay; importing the file again skips them.
-      await monthsQuery.refetch()
+      await Promise.all([monthsQuery.refetch(), gapQuery.refetch()])
       setIsImporting(false)
     }
   }
@@ -214,7 +220,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
     }
     try {
       await deleteMonthMutation.mutateAsync({ accountId, statementMonth: month })
-      await monthsQuery.refetch()
+      await Promise.all([monthsQuery.refetch(), gapQuery.refetch()])
       toast.success(`Removed ${formatMonth(month)} statement`)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to delete statement'
@@ -286,6 +292,28 @@ export function StrikeAccountDetailsPage(): JSX.Element {
             Using Stacks? Import the activity export from your Strike dashboard for accurate portfolio history.
           </Text>
         </HStack>
+
+        {gapQuery.data && (
+          <HStack
+            align="start"
+            spacing={1.5}
+            mb={4}
+            px={3}
+            py={2}
+            bg="warning.50"
+            borderRadius="md"
+            color="warning.800"
+          >
+            <Box as="span" mt="3px" flexShrink={0}>
+              <TriangleAlertIcon size={12} aria-hidden />
+            </Box>
+            <Text textStyle="text/xs">
+              Your imported history is off from your balance by {formatBtc(gapQuery.data.gapSats)}
+              {gapQuery.data.stackMoves ? ' because of Stack moves' : ''}. Import the activity export from the Activity
+              screen in your Strike dashboard to {gapQuery.data.stackMoves ? 'fix it' : 'fill the gaps'}.
+            </Text>
+          </HStack>
+        )}
 
         {/* CSV Drop Zone */}
         <CsvDropZone
@@ -602,4 +630,8 @@ function formatMonth(yyyymm: string): string {
 function formatNetBtc(sats: string): string {
   const btc = new Decimal(sats).div(100_000_000).toFixed(8)
   return sats.startsWith('-') ? `−₿${btc.slice(1)}` : `+₿${btc}`
+}
+
+function formatBtc(sats: string): string {
+  return `₿${new Decimal(sats).abs().div(100_000_000).toFixed(8)}`
 }

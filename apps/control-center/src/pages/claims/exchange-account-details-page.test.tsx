@@ -646,3 +646,50 @@ it('Strike: imports a monthly statement without a warning when every Stack count
   expect(view.dialog()).toBeNull()
   expect(batches).toEqual([3])
 })
+
+it.each([
+  {
+    stackMoves: true,
+    text: 'Your imported history is off from your balance by ₿0.02000000 because of Stack moves. Import the activity export from the Activity screen in your Strike dashboard to fix it.',
+  },
+  {
+    stackMoves: false,
+    text: 'Your imported history is off from your balance by ₿0.02000000. Import the activity export from the Activity screen in your Strike dashboard to fill the gaps.',
+  },
+])(
+  'Strike: says when imported history is off from the balance (Stack moves: $stackMoves)',
+  async ({ stackMoves, text }) => {
+    const view = await mountDetailsPage({
+      initialPath: '/accounts/strike/st-1',
+      routePattern: '/accounts/strike/:accountId',
+      element: <StrikeAccountDetailsPage />,
+      verifyPath: '/accounts/verify/strike',
+      handle: async (op) => {
+        if (op.path === 'portalProve.exchanges.strike.list') {
+          return [
+            {
+              id: 'st-1',
+              exchange: 'strike',
+              displayName: 'My Strike',
+              currency: 'BTC',
+              balance: '4000000',
+              balanceAsOf: '2026-01-01T00:00:00.000Z',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              connectionStatus: 'connected',
+            },
+          ]
+        }
+        if (op.path === 'portalProve.exchanges.strike.historyGap') {
+          return { gapSats: '-2000000', stackMoves }
+        }
+        if (op.path === 'portalProve.exchanges.strike.listStatementMonths') {
+          return []
+        }
+        return null
+      },
+    })
+    await vi.waitFor(() => {
+      expect(view.text()).toContain(text)
+    })
+  },
+)

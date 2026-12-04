@@ -213,6 +213,10 @@ export const exchangesRouter = router({
         return result.unwrap()
       }),
 
+    historyGap: protectedProcedure.input(z.object({ accountId: z.string() })).query(async ({ ctx, input }) => {
+      return ctx.app.exchangeService.importedHistoryGap(input.accountId)
+    }),
+
     listStatementMonths: protectedProcedure.input(z.object({ accountId: z.string() })).query(async ({ ctx, input }) => {
       return ctx.app.exchangeService.listStatementMonths(input.accountId)
     }),

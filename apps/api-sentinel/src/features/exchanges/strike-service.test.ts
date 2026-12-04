@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { asc, eq } from 'drizzle-orm'
 import pino from 'pino'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { openDrizzleDatabase } from '../../db/drizzle'
 import { exchangeBalanceSnapshots, strikeBalanceSnapshots } from '../../db/schema'
 import { initEncryption } from '../../lib/encrypted'
@@ -261,7 +261,7 @@ it('counts moves into a left-out Stack as bitcoin leaving, in imported statement
   ])
 })
 
-it('summarizes each imported month by row count and net bitcoin, fees included', async () => {
+it('summarizes each imported month by row count and net bitcoin, with fees already inside the amounts', async () => {
   const { service } = await setup({ current: '0.001' })
   const account = (await service.connectStrike({ apiKey: 'key' })).unwrap()
   const tx = (externalId: string, statementMonth: string, amountBtc: string, feeBtc?: string) => ({
@@ -280,6 +280,63 @@ it('summarizes each imported month by row count and net bitcoin, fees included',
   ).unwrap()
   await expect(service.listStatementMonths(account.id)).resolves.toEqual([
     { statementMonth: '2026-11', transactions: 1, netSats: '200000' },
-    { statementMonth: '2026-10', transactions: 2, netSats: '3990000' },
+    // Strike's statements total "Amount BTC" alone: a row's fee is already part of its amount.
+    { statementMonth: '2026-10', transactions: 2, netSats: '4000000' },
   ])
+})
+
+describe('importedHistoryGap', () => {
+  const tx = (externalId: string, day: string, amountBtc: string, type: string, description = '') => ({
+    externalId,
+    transactedAt: `2026-10-${day}T12:00:00.000Z`,
+    type,
+    amountBtc,
+    description,
+    statementMonth: '2026-10',
+  })
+
+  async function connectWithSavingsLeftOut() {
+    const { service } = await setup({ current: '0.04', stacks: [{ name: 'Savings', amount: '0.02' }] })
+    const account = (
+      await service.connectStrike({ apiKey: 'key', selection: { ...allIncluded, excludedStacks: ['Savings'] } })
+    ).unwrap()
+    return { service, account }
+  }
+
+  it("is off by the left-out Stack when a monthly statement can't say which side was the Stack", async () => {
+    const { service, account } = await connectWithSavingsLeftOut()
+    ;(
+      await service.importStatementTransactions({
+        accountId: account.id,
+        transactions: [
+          tx('buy', '02', '0.05', 'purchase'),
+          tx('out', '07', '-0.02', 'stack transfer'),
+          tx('in', '07', '0.02', 'stack transfer'),
+          tx('buy2', '20', '0.01', 'purchase'),
+        ],
+      })
+    ).unwrap()
+    await expect(service.importedHistoryGap(account.id)).resolves.toEqual({ gapSats: '-2000000', stackMoves: true })
+  })
+
+  it('ties when the activity export names the Stack', async () => {
+    const { service, account } = await connectWithSavingsLeftOut()
+    ;(
+      await service.importStatementTransactions({
+        accountId: account.id,
+        transactions: [
+          tx('buy', '02', '0.05', 'purchase'),
+          tx('out', '07', '-0.02', 'stack transfer', 'From bitcoin balance'),
+          tx('in', '07', '0.02', 'stack transfer', 'To Savings'),
+          tx('buy2', '20', '0.01', 'purchase'),
+        ],
+      })
+    ).unwrap()
+    await expect(service.importedHistoryGap(account.id)).resolves.toBeNull()
+  })
+
+  it('has nothing to compare without imported rows', async () => {
+    const { service, account } = await connectWithSavingsLeftOut()
+    await expect(service.importedHistoryGap(account.id)).resolves.toBeNull()
+  })
 })
