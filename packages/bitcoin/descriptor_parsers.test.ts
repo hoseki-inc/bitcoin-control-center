@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { SingleSigAccount } from './account'
 import { MultisigDescriptorParser, SinglesigDescriptorParser } from './descriptor_parsers'
 import * as descriptors from './descriptor_utils'
 import { InvalidFormatError } from './errors'
@@ -146,7 +147,6 @@ describe('SinglesigDescriptorParser with core xpub/tpub', () => {
 
   it.each([
     `tr(${TEST_XPUB_STR}/<0;1>/*,{pk(${TPUB_STR}/<0;1>/*)})`,
-    `wpkh(${TEST_XPUB_STR}/<0;1>/*)junk`,
     `wpkh(${TEST_XPUB_STR}/[junk]/0/*)`,
     `wpkh(${TEST_XPUB_STR}/0/*[00000000])`,
   ])('rejects malformed descriptor %s', (descriptor) => {
@@ -157,8 +157,16 @@ describe('SinglesigDescriptorParser with core xpub/tpub', () => {
     expect(err.message).toBe(UNSUPPORTED_KEY_PATH_MESSAGE)
   })
 
-  it('rejects a key with no path', () => {
-    const result = SinglesigDescriptorParser.parse(`wpkh([00000000/84h/0h/0h]${TEST_XPUB_STR})`)
+  it('rejects trailing text after a closed wrapper', () => {
+    const result = SinglesigDescriptorParser.parse(`wpkh(${TEST_XPUB_STR}/<0;1>/*)junk`)
+    expect(result.isErr()).toBe(true)
+    const err = result.unwrapErr()
+    expect(err).toBeInstanceOf(InvalidFormatError)
+    expect(err.message).toBe('Unclosed script wrapper')
+  })
+
+  it('rejects a key with no path when origin is missing', () => {
+    const result = SinglesigDescriptorParser.parse(`wpkh(${TEST_XPUB_STR})`)
     expect(result.isErr()).toBe(true)
     const err = result.unwrapErr()
     expect(err).toBeInstanceOf(InvalidFormatError)
@@ -274,6 +282,15 @@ describe('MultisigDescriptorParser with core xpub/tpub', () => {
     expect(err.message).toBe(UNSUPPORTED_KEY_PATH_MESSAGE)
   })
 
+  it('rejects branchless multisig descriptors', () => {
+    const descriptor = `wsh(sortedmulti(2,[00000000/48h/0h/0h/2h]${MULTISIG_XPUB_1},[11111111/48h/0h/0h/2h]${MULTISIG_XPUB_2}))`
+    const result = MultisigDescriptorParser.parse(descriptor)
+    expect(result.isErr()).toBe(true)
+    const err = result.unwrapErr()
+    expect(err).toBeInstanceOf(InvalidFormatError)
+    expect(err.message).toBe(UNSUPPORTED_KEY_PATH_MESSAGE)
+  })
+
   it.each(
     VALID_KEY_PATHS.flatMap((path) =>
       ["[00000000/48'/0'/0'/2']", '[00000000/48h/0h/0h/2h]'].flatMap((origin) =>
@@ -316,5 +333,121 @@ describe('MultisigDescriptorParser with core xpub/tpub', () => {
 
     expect(result.keyExpressions).toHaveLength(3)
     expect(result.scriptType).toBe('p2wsh')
+  })
+})
+
+describe('BlueWallet 8.0.4 Show XPUB descriptors', () => {
+  const bluewalletFixtures = [
+    {
+      name: 'BIP44 pkh',
+      descriptor:
+        "pkh([73c5da0a/44'/0'/0']xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj)",
+      withBranch:
+        "pkh([73c5da0a/44'/0'/0']xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj/<0;1>/*)",
+      scriptType: 'p2pkh' as const,
+      path: 'm/44h/0h/0h',
+      xpub: 'xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj',
+      receive0: '1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA',
+      change0: '1J3J6EvPrv8q6AC3VCjWV45Uf3nssNMRtH',
+    },
+    {
+      name: 'BIP49 sh(wpkh)',
+      descriptor:
+        "sh(wpkh([73c5da0a/49'/0'/0']xpub6C6nQwHaWbSrzs5tZ1q7m5R9cPK9eYpNMFesiXsYrgc1P8bvLLAet9JfHjYXKjToD8cBRswJXXbbFpXgwsswVPAZzKMa1jUp2kVkGVUaJa7))",
+      withBranch:
+        "sh(wpkh([73c5da0a/49'/0'/0']xpub6C6nQwHaWbSrzs5tZ1q7m5R9cPK9eYpNMFesiXsYrgc1P8bvLLAet9JfHjYXKjToD8cBRswJXXbbFpXgwsswVPAZzKMa1jUp2kVkGVUaJa7/<0;1>/*))",
+      scriptType: 'p2sh-p2wpkh' as const,
+      path: 'm/49h/0h/0h',
+      xpub: 'xpub6C6nQwHaWbSrzs5tZ1q7m5R9cPK9eYpNMFesiXsYrgc1P8bvLLAet9JfHjYXKjToD8cBRswJXXbbFpXgwsswVPAZzKMa1jUp2kVkGVUaJa7',
+      receive0: '37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf',
+      change0: '34K56kSjgUCUSD8GTtuF7c9Zzwokbs6uZ7',
+    },
+    {
+      name: 'BIP84 wpkh',
+      descriptor:
+        "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V)",
+      withBranch:
+        "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V/<0;1>/*)",
+      scriptType: 'p2wpkh' as const,
+      path: 'm/84h/0h/0h',
+      xpub: 'xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V',
+      receive0: 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu',
+      change0: 'bc1q8c6fshw2dlwun7ekn9qwf37cu2rn755upcp6el',
+    },
+    {
+      name: 'BIP86 tr',
+      descriptor:
+        "tr([73c5da0a/86'/0'/0']xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ)",
+      withBranch:
+        "tr([73c5da0a/86'/0'/0']xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/<0;1>/*)",
+      scriptType: 'p2tr' as const,
+      path: 'm/86h/0h/0h',
+      xpub: 'xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ',
+      receive0: 'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr',
+      change0: 'bc1p3qkhfews2uk44qtvauqyr2ttdsw7svhkl9nkm9s9c3x4ax5h60wqwruhk7',
+    },
+  ]
+
+  it.each(bluewalletFixtures)(
+    'parses $name and derives the same descriptor and addresses as /<0;1>/*',
+    ({ descriptor, withBranch, scriptType, path, xpub, receive0, change0 }) => {
+      const parsed = SinglesigDescriptorParser.parse(descriptor).expect('valid BlueWallet descriptor')
+      expect(parsed.scriptType).toBe(scriptType)
+      expect(parsed.keyExpression.keyOrigin?.fingerprint).toBe('73c5da0a')
+      expect(parsed.keyExpression.keyOrigin?.derivationPath?.toString()).toBe(path)
+      expect(parsed.keyExpression.xpub.toString()).toBe(xpub)
+
+      const account = SingleSigAccount.fromDescriptor(descriptor).expect('valid single-sig account')
+      const expectedAccount = SingleSigAccount.fromDescriptor(withBranch).expect('valid branched account')
+      expect(account.descriptor()).toBe(expectedAccount.descriptor())
+      expect(account.address(0, 0).toString()).toBe(receive0)
+      expect(account.address(1, 0).toString()).toBe(change0)
+    },
+  )
+
+  it.each([
+    {
+      name: 'pkh with BIP84 origin path',
+      descriptor:
+        "pkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V)",
+      path: 'm/84h/0h/0h',
+    },
+    {
+      name: 'Breadwallet pkh with 0h origin path',
+      descriptor:
+        "pkh([73c5da0a/0']xpub68jrRzQopSUQm76hJ6TNtiJMJfhj38u1X12xCzExrw388hcN443UVnYpswdUkV7vPJ3KayiCdp3Q5E23s4wvkucohVTh7eSstJdBFyn2DMx)",
+      path: 'm/0h',
+    },
+  ])('uses the script wrapper without a purpose allowlist ($name)', ({ descriptor, path }) => {
+    const parsed = SinglesigDescriptorParser.parse(descriptor).expect('valid pkh descriptor')
+    expect(parsed.scriptType).toBe('p2pkh')
+    expect(parsed.keyExpression.keyOrigin?.fingerprint).toBe('73c5da0a')
+    expect(parsed.keyExpression.keyOrigin?.derivationPath?.toString()).toBe(path)
+  })
+
+  it('rejects a branchless xprv with the private-key message', () => {
+    const xprv =
+      'xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi'
+    const result = SinglesigDescriptorParser.parse(`wpkh([73c5da0a/84'/0'/0']${xprv})`)
+    expect(result.isErr()).toBe(true)
+    if (result.isErr()) {
+      expect(result.unwrapErr().message).toContain('extended private key')
+    }
+  })
+
+  it.each([
+    ['origin-less branchless wpkh', `wpkh(${TEST_XPUB_STR})`],
+    ['fingerprint-only origin without path', `wpkh([73c5da0a]${TEST_XPUB_STR})`],
+    ['fingerprint with trailing slash and no path', `wpkh([73c5da0a/]${TEST_XPUB_STR})`],
+    ['empty fingerprint with origin path', `wpkh([/84'/0'/0']${TEST_XPUB_STR})`],
+    ['origin with interior empty path step', `wpkh([73c5da0a/84'//0']${TEST_XPUB_STR})`],
+    ['origin with trailing slash after valid step', `wpkh([73c5da0a/84'/0'/0'/]${TEST_XPUB_STR})`],
+    ['unclosed wrapper ending in slash', `wpkh([73c5da0a/84'/0'/0']${TEST_XPUB_STR}/`],
+    ['unclosed wrapper ending in star', `wpkh([73c5da0a/84'/0'/0']${TEST_XPUB_STR}*`],
+    ['unclosed nested sh(wpkh) wrapper', `sh(wpkh([73c5da0a/49'/0'/0']${TEST_XPUB_STR})`],
+    ['branchless Taproot script path', `tr([73c5da0a/86'/0'/0']${TEST_XPUB_STR},pk(${TEST_XPUB_STR}))`],
+    ['trailing text after descriptor', `wpkh([73c5da0a/84'/0'/0']${TEST_XPUB_STR})junk`],
+  ])('rejects %s', (_, descriptor) => {
+    expect(SinglesigDescriptorParser.parse(descriptor).isErr()).toBe(true)
   })
 })

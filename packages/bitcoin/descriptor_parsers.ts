@@ -254,6 +254,9 @@ export class SinglesigDescriptorParser extends BaseAccountDescriptorParser {
     // Handle nested scripts: sh(wpkh(...)) or just wpkh(...)
     // Strip outer scripts and collect them
     for (;;) {
+      if (!remaining.endsWith(')')) {
+        return Err(new InvalidFormatError('Unclosed script wrapper'))
+      }
       // Check for script patterns: pkh, wpkh, tr, sh
       if (remaining.startsWith('pkh(')) {
         scriptTypeFactors.push('pkh')
@@ -280,7 +283,15 @@ export class SinglesigDescriptorParser extends BaseAccountDescriptorParser {
       return Err(new InvalidFormatError('No script type factors found'))
     }
 
-    const keyExpressionResult = this.transformKey(remaining)
+    const branchlessMatch = /^\[([^\]]+)\]([^/]+)$/.exec(remaining)
+    const [fingerprint, ...derivationSteps] = branchlessMatch?.[1]?.split('/') ?? []
+    const hasOriginPath =
+      branchlessMatch != null &&
+      fingerprint != null &&
+      fingerprint !== '' &&
+      derivationSteps.length > 0 &&
+      derivationSteps.every((step) => step.length > 0)
+    const keyExpressionResult = this.transformKey(hasOriginPath ? `${remaining}/<0;1>/*` : remaining)
     if (keyExpressionResult.isErr()) {
       return Err(keyExpressionResult.unwrapErr())
     }
