@@ -436,6 +436,28 @@ describe('WalletImporter', () => {
         const result = WalletImporter.multisigFromDescriptor(descriptorWithChecksum)
         assertMultisigUsesCore(result, 'xpub')
       })
+
+      it('rejects SLIP-132 zpub singlesig descriptor with unsupported key path and valid checksum', () => {
+        const descriptor = withChecksum(`wpkh([00000000/84/0/0]${SLIP132_SINGLESIG_KEYS.zpub}/2/*)`)
+        const result = WalletImporter.singlesigFromDescriptor(descriptor)
+        expect(result.isErr()).toBe(true)
+      })
+
+      it('rejects SLIP-132 zpub multisig descriptor with unsupported key path and valid checksum', () => {
+        const descriptor = withChecksum(
+          `wsh(sortedmulti(2,[00000000/84/0/0]${SLIP132_SINGLESIG_KEYS.zpub}/2/*,[11111111/84/0/0]${SLIP132_MULTISIG_KEYS.xpub2}/<0;1>/*,[22222222/84/0/0]${SLIP132_MULTISIG_KEYS.xpub3}/<0;1>/*))`,
+        )
+        const result = WalletImporter.multisigFromDescriptor(descriptor)
+        expect(result.isErr()).toBe(true)
+      })
+
+      it('rejects SLIP-132 Zpub cosigner on hardened /0h/* key path', () => {
+        const descriptor = withChecksum(
+          `wsh(sortedmulti(2,[00000000/48h/0h/0h/2h]${SLIP132_MULTISIG_KEYS.Zpub1}/0h/*,[11111111/48h/0h/0h/2h]${SLIP132_MULTISIG_KEYS.xpub2}/<0;1>/*,[22222222/48h/0h/0h/2h]${SLIP132_MULTISIG_KEYS.xpub3}/<0;1>/*))`,
+        )
+        const result = WalletImporter.multisigFromDescriptor(descriptor)
+        expect(result.isErr()).toBe(true)
+      })
     })
   })
 })
