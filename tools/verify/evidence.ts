@@ -54,6 +54,15 @@ import {
 const recordHelperStats = trackHelperStats('evidence')
 const { values, positionals } = readArgs(
   { run: { type: 'string' }, status: { type: 'string' }, reason: { type: 'string' } },
+  {
+    usage:
+      'helpers/verify evidence start | begin <recipe> | record <recipe> --status verified|failed|unreachable [--reason <text>] | abandon <recipe>',
+    flags: {
+      run: 'Run to act on; needed when this checkout has more than one.',
+      status: 'For record: verified, failed or unreachable.',
+      reason: 'For record: why it failed or was unreachable (required for both).',
+    },
+  },
   2,
 )
 const paths = runPaths(selectRunId(values.run))
