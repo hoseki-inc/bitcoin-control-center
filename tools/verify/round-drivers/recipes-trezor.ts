@@ -29,6 +29,8 @@ import {
 import { type JourneyBudget, advanceToProveControlStep } from './recipes-ledger'
 import { formatSentinelSignedMessage, verifyStoredSignatureOracle } from './signature-oracle'
 
+const REFUSED_POPUP_URL = 'chrome-error://chromewebdata/'
+
 export interface TrezorExerciseContext {
   runId: string
   driveUrl: string
@@ -1083,21 +1085,20 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
         assert.equal(
           popupUrl === '' ||
             popupUrl === 'about:blank' ||
-            popupUrl === 'chrome-error://chromewebdata/' ||
+            popupUrl === REFUSED_POPUP_URL ||
             popupUrl.startsWith('https://suite.trezor.io/web/connect-popup/'),
           true,
           `Unexpected fallback popup URL: ${popupUrl}`,
         )
       }
       for (const popup of extraPages) {
+        const settleDeadline = Date.now() + 10_000
+        while (!popup.isClosed() && popup.url() !== REFUSED_POPUP_URL && Date.now() < settleDeadline) {
+          await wait(250)
+        }
         if (!popup.isClosed()) {
           openFallbackPopupsBeforeTeardown += 1
-          const finalUrl = popup.url()
-          assert.equal(
-            finalUrl === 'chrome-error://chromewebdata/' || finalUrl === 'about:blank' || finalUrl === '',
-            true,
-            `Expected open fallback popup to be refused, got ${finalUrl}`,
-          )
+          assert.equal(popup.url(), REFUSED_POPUP_URL, `Expected open fallback popup to be refused, got ${popup.url()}`)
         }
       }
       assert.deepEqual(
@@ -1125,7 +1126,7 @@ export async function runPackagedSignTrezorRecipe(ctx: TrezorExerciseContext): P
       `- Renderer SOCKS5 nonce probe: matched \`${expectedNonce}\``,
       `- Test-page details: \`T3T1\` / \`Verify Trezor\``,
       `- Signed claim: \`${claimId}\` (model \`Safe 5\`, balance \`0.12000000 BTC\`, BIP-322 oracle + negatives + reload verified)`,
-      `- Forced fallback after disabling proxy: exact error shown, decoy connections=${decoy !== null ? String(decoy.connections()) : 'n/a'}, bridge calls unchanged (${callsBeforeFallback}), observed popups=${observedPopups.length} (refused; ${openFallbackPopupsBeforeTeardown} still open before driver teardown), succeeded trezor.io responses=0`,
+      `- Forced fallback after disabling proxy: exact error shown, decoy connections=${decoy !== null ? String(decoy.connections()) : 'n/a'}, bridge calls unchanged (${callsBeforeFallback}), observed popups=${observedPopups.length} (${observedPopups.map((u) => `\`${u === '' ? '(empty)' : u}\``).join(', ')}; refused; ${openFallbackPopupsBeforeTeardown} still open before driver teardown), succeeded trezor.io responses=0`,
       '',
     ]
     writeFileSync(join(attemptDir, 'trace.md'), traceLines.join('\n'))

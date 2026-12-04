@@ -669,6 +669,11 @@ export const DESKTOP_RECIPES = {
     }
     assert.ok(readiness !== null)
     a.store('Tor status', readiness)
+    assert.notEqual(
+      readiness.state,
+      'starting',
+      'Unreachable: Tor network blocked. Tor was still starting when the wait ended; check this machine can reach the Tor network',
+    )
     assert.equal(readiness.state, 'ready')
     assert.equal(readiness.socksReady, true)
     assert.ok(a.state.userDataDir !== undefined)
