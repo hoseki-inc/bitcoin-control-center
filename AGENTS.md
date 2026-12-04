@@ -19,7 +19,6 @@ Design around Bitcoin as a long-term savings asset, with accounting and planning
 ## Code conventions
 
 - Prefer `Result` values to exceptions for expected failures.
-- Install exact dependency versions with `pnpm add -E` or `pnpm add -wDE`.
 
 ## Product boundary
 
@@ -27,11 +26,3 @@ Design around Bitcoin as a long-term savings asset, with accounting and planning
 - Shared UI and wallet logic belongs in `packages` only when used by Control Center.
 - Distribution-specific configuration belongs in `start9`, `desktop`, or `umbrel`.
 - New functionality must preserve local storage, auditability, and the absence of an implicit cloud service.
-
-## Umbrel package
-
-- `./umbrel/build.sh [--arch amd64|arm64]` builds a sideload bundle in `umbrel/dist/`. Its `install.sh` runs on the device and serves the unpublished image from a temporary loopback registry, because Umbrel pulls every app image from a registry.
-- `build.sh` fills `__VERSION__` from `node start9/scripts/version.mjs umbrel`, the shared release version, and fills `__IMAGE__`; never hardcode either. Never change the app ID `bitcoin-control-center` or port `3400`, and add `submission:` only in the getumbrel/umbrel-apps copy.
-- The manifest sets `requiresHttps` and `manifestVersion: 2.0` because Ledger (WebHID) and camera QR scanning need a secure context. This package requires umbrelOS 2.0 or newer.
-- Leave out `storage: dataRoot`: Sentinel's SQLite database uses WAL, which is unsafe on the network shares Umbrel can move app data to.
-- Release 2 builds the sideload bundle as an unpublished artifact. Release 3 publishes the app image to `ghcr.io/hoseki-inc/bitcoin-control-center` and prints the `image:` line for the umbrel-apps PR. Never reuse an image tag: StartOS will pull it by tag.
