@@ -148,12 +148,31 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
   let name: string | null = null
   let policy: { threshold: number; total: number } | null = null
   let derivation: DerivationPath | null = null
+  let pendingDerivation: DerivationPath | null = null
   let format: string | null = null
-  const keystores: Array<{ fingerprint: KeyFingerprint; xpub: Xpub }> = []
+  const keystores: Array<{ fingerprint: KeyFingerprint; xpub: Xpub; derivation: DerivationPath | null }> = []
 
   // Parse the file line by line
   for (const line of exportFileLines) {
     const trimmedLine = line.trim()
+
+    const derivationDirectiveMatch = /^#\s*derivation:(.*)$/i.exec(trimmedLine)
+    if (derivationDirectiveMatch !== null) {
+      if (pendingDerivation !== null) {
+        return Err(new Error('Duplicate derivation directive before keystore'))
+      }
+      const directiveValue = (derivationDirectiveMatch[1] ?? '').trim()
+      if (directiveValue === '') {
+        return Err(new Error('Empty derivation directive in wallet file'))
+      }
+      const derivationPathResult = DerivationPath.fromString(directiveValue)
+      if (derivationPathResult.isErr()) {
+        browserLogger.error(derivationPathResult.unwrapErr(), 'Error parsing keystore derivation path')
+        return Err(derivationPathResult.unwrapErr())
+      }
+      pendingDerivation = derivationPathResult.unwrap()
+      continue
+    }
 
     // Skip comments and empty lines
     if (trimmedLine.startsWith('#') || !trimmedLine) {
@@ -178,9 +197,15 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
 
       switch (key.trim()) {
         case 'Name':
+          if (pendingDerivation !== null) {
+            return Err(new Error('Unexpected derivation directive before header field'))
+          }
           name = value
           break
         case 'Policy': {
+          if (pendingDerivation !== null) {
+            return Err(new Error('Unexpected derivation directive before header field'))
+          }
           // Parse "2 of 2" format
           const policyMatch = /^(\d+)\s+of\s+(\d+)$/.exec(value)
           if (policyMatch?.[1] != null && policyMatch[1] !== '' && policyMatch[2] != null && policyMatch[2] !== '') {
@@ -192,6 +217,9 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
           break
         }
         case 'Derivation': {
+          if (pendingDerivation !== null) {
+            return Err(new Error('Unexpected derivation directive before header field'))
+          }
           const derivationPathResult = DerivationPath.fromString(value)
           if (derivationPathResult.isErr()) {
             browserLogger.error(
@@ -204,6 +232,9 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
           break
         }
         case 'Format':
+          if (pendingDerivation !== null) {
+            return Err(new Error('Unexpected derivation directive before header field'))
+          }
           format = value
           break
         default: {
@@ -215,12 +246,18 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
             keystores.push({
               fingerprint: fingerprintResult.unwrap(),
               xpub: xpubResult.unwrap(),
+              derivation: pendingDerivation,
             })
+            pendingDerivation = null
           }
           break
         }
       }
     }
+  }
+
+  if (pendingDerivation !== null) {
+    return Err(new Error('Dangling derivation directive in wallet file'))
   }
 
   // Validate required fields
@@ -230,19 +267,34 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
   if (!policy) {
     return Err(new Error('Missing or invalid Policy field in wallet file'))
   }
-  if (!derivation) {
-    return Err(new Error('Missing Derivation field in wallet file'))
-  }
   if (format == null || format === '') {
     return Err(new Error('Missing Format field in wallet file'))
   }
-  if (keystores.length !== policy.total) {
-    return Err(new Error(`Expected ${policy.total} keystores but found ${keystores.length}`))
+
+  const resolvedKeystores: Array<{ fingerprint: KeyFingerprint; xpub: Xpub; derivation: DerivationPath }> = []
+  for (const keystore of keystores) {
+    const resolvedDerivation = keystore.derivation ?? derivation
+    if (!resolvedDerivation) {
+      return Err(new Error('Missing Derivation field in wallet file'))
+    }
+    resolvedKeystores.push({
+      fingerprint: keystore.fingerprint,
+      xpub: keystore.xpub,
+      derivation: resolvedDerivation,
+    })
+  }
+  if (keystores.length === 0 && !derivation) {
+    return Err(new Error('Missing Derivation field in wallet file'))
+  }
+
+  if (resolvedKeystores.length !== policy.total) {
+    return Err(new Error(`Expected ${policy.total} keystores but found ${resolvedKeystores.length}`))
   }
 
   // Map format to script type
   let scriptType: 'p2sh' | 'p2sh-p2wsh' | 'p2wsh'
   switch (format) {
+    case 'P2SH-P2WSH':
     case 'P2WSH-P2SH':
       scriptType = 'p2sh-p2wsh'
       break
@@ -279,7 +331,9 @@ function tryGenericMultisigSetup(exportFileLines: string[]): Result<ParsedWallet
     scriptType,
     threshold: policy.threshold,
     isSorted: true, // TODO: How do we determine the actual value of this?
-    keyExpressions: keystores.map((k) => KeyExpression.from(k.xpub, KeyOrigin.from(k.fingerprint, derivation))),
+    keyExpressions: resolvedKeystores.map((k) =>
+      KeyExpression.from(k.xpub, KeyOrigin.from(k.fingerprint, k.derivation)),
+    ),
   })
 
   if (walletResult.isErr()) {

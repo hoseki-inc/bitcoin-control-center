@@ -9,12 +9,38 @@ import { KeyExpression, KeyOrigin, keyFingerprintSchema } from './key-expression
 import { parseRecursiveParenthesisDescent } from './util/parse'
 import { Xpub } from './xpub'
 
+type DescriptorKeyBranch = 'account' | 'receive' | 'change'
+
+type DescriptorKeyPathKind = DescriptorKeyBranch | 'none' | 'invalid'
+
 type ParsedDescriptorKey = {
   keyOrigin: {
     fingerprint: string
     derivationPath: string | null
   } | null
   xpub: string
+  branch: DescriptorKeyBranch
+}
+
+const UNSUPPORTED_KEY_PATH_MESSAGE =
+  'Unsupported key path. Each key in the descriptor must end in /<0;1>/*, /0/* or /1/*.'
+
+const MIXED_KEY_PATH_MESSAGE = 'Every key in the descriptor must end in the same path.'
+
+function parseDescriptorKeyPath(path: string): DescriptorKeyPathKind {
+  switch (path) {
+    case '/<0;1>/*':
+    case '/**':
+      return 'account'
+    case '/0/*':
+      return 'receive'
+    case '/1/*':
+      return 'change'
+    case '':
+      return 'none'
+    default:
+      return 'invalid'
+  }
 }
 
 /**
@@ -45,8 +71,8 @@ abstract class BaseAccountDescriptorParser {
    * @param keyExpressionStr Example: '[00000000/84h/0h/0h]xpub6CoK65dNvMYXaBDCfHautt78ZrbZ3pPL46782nrjJtLXWKHTxYdFEfrionLgaQtUKw8vUeKda4ynE4sUiUgr4rR9nrqjexjUhZVpWkJULVr/<0;1>/*'
    * @returns Parts structured into object
    */
-  protected static transformKey(keyExpressionStr: string): ParsedDescriptorKey {
-    const bracketRegex = /\[(.*?)\]/ // match `[<everything>]`
+  protected static transformKey(keyExpressionStr: string): Result<ParsedDescriptorKey, InvalidFormatError> {
+    const bracketRegex = /^\[(.*?)\]/
     const originResult = bracketRegex.exec(keyExpressionStr)
 
     const keyOriginWithBrackets = originResult?.[0]
@@ -54,16 +80,21 @@ abstract class BaseAccountDescriptorParser {
 
     const keyDescriptorWithoutOrigin =
       keyOriginWithBrackets != null && keyOriginWithBrackets !== ''
-        ? keyExpressionStr.replace(keyOriginWithBrackets, '')
+        ? keyExpressionStr.slice(keyOriginWithBrackets.length)
         : keyExpressionStr
 
-    // Get /0/* or /<0;1>/*
-    const receivePath = keyDescriptorWithoutOrigin.substring(keyDescriptorWithoutOrigin.indexOf('/'))
-    const justXpub = keyDescriptorWithoutOrigin.replace(receivePath, '')
+    const slashIndex = keyDescriptorWithoutOrigin.indexOf('/')
+    const justXpub = slashIndex === -1 ? keyDescriptorWithoutOrigin : keyDescriptorWithoutOrigin.slice(0, slashIndex)
+    const keyPath = slashIndex === -1 ? '' : keyDescriptorWithoutOrigin.slice(slashIndex)
+    const branch = parseDescriptorKeyPath(keyPath)
+    if (branch === 'none' || branch === 'invalid') {
+      return Err(new InvalidFormatError(UNSUPPORTED_KEY_PATH_MESSAGE))
+    }
+
     const [fingerprint, ...derivationPathStart] = keyOriginWithoutBrackets?.split('/') ?? []
     const nonEmptyDerivationPath = derivationPathStart.filter((segment) => segment.length > 0)
 
-    return {
+    return Ok({
       keyOrigin:
         fingerprint != null && fingerprint !== ''
           ? {
@@ -72,7 +103,8 @@ abstract class BaseAccountDescriptorParser {
             }
           : null,
       xpub: justXpub,
-    }
+      branch,
+    })
   }
 }
 
@@ -222,6 +254,9 @@ export class SinglesigDescriptorParser extends BaseAccountDescriptorParser {
     // Handle nested scripts: sh(wpkh(...)) or just wpkh(...)
     // Strip outer scripts and collect them
     for (;;) {
+      if (!remaining.endsWith(')')) {
+        return Err(new InvalidFormatError('Unclosed script wrapper'))
+      }
       // Check for script patterns: pkh, wpkh, tr, sh
       if (remaining.startsWith('pkh(')) {
         scriptTypeFactors.push('pkh')
@@ -248,11 +283,21 @@ export class SinglesigDescriptorParser extends BaseAccountDescriptorParser {
       return Err(new InvalidFormatError('No script type factors found'))
     }
 
-    // Now `remaining` should be the key expression: [origin]xpub/<0;1>/* or [origin]xpub/0/*
-    const keyExpression = this.transformKey(remaining)
+    const branchlessMatch = /^\[([^\]]+)\]([^/]+)$/.exec(remaining)
+    const [fingerprint, ...derivationSteps] = branchlessMatch?.[1]?.split('/') ?? []
+    const hasOriginPath =
+      branchlessMatch != null &&
+      fingerprint != null &&
+      fingerprint !== '' &&
+      derivationSteps.length > 0 &&
+      derivationSteps.every((step) => step.length > 0)
+    const keyExpressionResult = this.transformKey(hasOriginPath ? `${remaining}/<0;1>/*` : remaining)
+    if (keyExpressionResult.isErr()) {
+      return Err(keyExpressionResult.unwrapErr())
+    }
 
     return Ok({
-      keyExpression,
+      keyExpression: keyExpressionResult.unwrap(),
       scriptTypeFactors,
     })
   }
@@ -434,16 +479,17 @@ export class MultisigDescriptorParser extends BaseAccountDescriptorParser {
       return Err(new InvalidFormatError('keyOrigin are empty'))
     }
 
-    const keyExpressions: Array<{
-      keyOrigin: {
-        fingerprint: string
-        derivationPath: string | null
-      } | null
-      xpub: string
-    }> = []
+    const keyExpressions: ParsedDescriptorKey[] = []
     for (const str of keyExpressionStr) {
       const keyParsingResult = this.transformKey(str)
-      keyExpressions.push(keyParsingResult)
+      if (keyParsingResult.isErr()) {
+        return Err(keyParsingResult.unwrapErr())
+      }
+      keyExpressions.push(keyParsingResult.unwrap())
+    }
+
+    if (new Set(keyExpressions.map((key) => key.branch)).size > 1) {
+      return Err(new InvalidFormatError(MIXED_KEY_PATH_MESSAGE))
     }
 
     return Ok({
