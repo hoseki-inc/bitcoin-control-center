@@ -80,21 +80,42 @@ const CdpTargetListSchema = z.array(
   z.object({ type: z.string(), url: z.string(), webSocketDebuggerUrl: z.string().optional() }),
 )
 
-const { values } = readArgs({
-  run: { type: 'string' },
-  fresh: { type: 'boolean' },
-  desktop: { type: 'boolean' },
-  pin: { type: 'boolean' },
-  electron: { type: 'boolean' },
-  app: { type: 'string' },
-  'setup-pin-in-ui': { type: 'boolean' },
-  'release-tag': { type: 'string' },
-  emulator: { type: 'string' },
-  'ledger-model': { type: 'string' },
-  'trezor-model': { type: 'string' },
-  'emulator-seed': { type: 'string' },
-  'auto-approve': { type: 'boolean' },
-})
+const { values } = readArgs(
+  {
+    run: { type: 'string' },
+    fresh: { type: 'boolean' },
+    desktop: { type: 'boolean' },
+    pin: { type: 'boolean' },
+    electron: { type: 'boolean' },
+    app: { type: 'string' },
+    'setup-pin-in-ui': { type: 'boolean' },
+    'release-tag': { type: 'string' },
+    emulator: { type: 'string' },
+    'ledger-model': { type: 'string' },
+    'trezor-model': { type: 'string' },
+    'emulator-seed': { type: 'string' },
+    'auto-approve': { type: 'boolean' },
+  },
+  {
+    usage:
+      'helpers/verify launch [--fresh] [--desktop | --pin | --electron ...] [--emulator ledger|trezor ...]. Starts a run and prints its ID and URL.',
+    flags: {
+      run: 'Run ID (default: a new one).',
+      fresh: 'Start with an empty app: skip the seed, for onboarding and empty-state journeys.',
+      desktop: 'Run Sentinel and the web app as the desktop app does, in your browser (for desktop-web features).',
+      pin: "Turn on PINs with Umbrel rules; the run's test PIN is 246813.",
+      electron: 'Build and launch the packaged macOS app, driven over CDP (for electron and packaged features).',
+      app: 'With --electron: reuse this prebuilt .app.',
+      'setup-pin-in-ui': 'With --electron: leave the PIN unset so the first-run PIN setup is driven in the app.',
+      'release-tag': 'With --electron: serve this tag from the fake /latest.json (release checks are off otherwise).',
+      emulator: 'Also start a ledger or trezor emulator and its bridge; drive the open: URL it prints.',
+      'ledger-model': 'flex (default), nanosp, nanox or stax.',
+      'trezor-model': 'safe5 (default), safe3, modelt, safe3-t2b1, safe7 or one.',
+      'emulator-seed': 'primary, secondary or empty.',
+      'auto-approve': 'The bridge approves every device prompt itself until the first press or reject.',
+    },
+  },
+)
 const runId = values.run ?? newRunId()
 const fresh = values.fresh === true
 const desktop = values.desktop === true

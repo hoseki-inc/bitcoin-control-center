@@ -62,7 +62,16 @@ interface Check {
   detail: string
 }
 
-const args = readArgs({ run: { type: 'string' }, save: { type: 'string' } }).values
+const args = readArgs(
+  { run: { type: 'string' }, save: { type: 'string' } },
+  {
+    usage: 'helpers/verify doctor [--run <id>] [--save <attempt folder>]. Read-only checks; exits 1 if any failed.',
+    flags: {
+      run: 'Run to act on; needed when this checkout has more than one.',
+      save: 'Also write the output to the next free doctor-<n>.log in this attempt folder.',
+    },
+  },
+).values
 const paths = runPaths(selectRunId(args.run))
 recordHelperStats(paths.runId)
 const checks: Check[] = []

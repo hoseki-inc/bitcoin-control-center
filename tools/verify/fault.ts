@@ -17,7 +17,14 @@ import {
 const recordHelperStats = trackHelperStats('fault')
 const USAGE = `Usage: ${HELPER} fault [--run <id>] ${FAULT_TARGETS.join('|')} ${FAULT_MODES.join('|')}`
 
-const { values, positionals } = readArgs({ run: { type: 'string' } }, 2)
+const { values, positionals } = readArgs(
+  { run: { type: 'string' } },
+  {
+    usage: USAGE.replace('Usage: ', ''),
+    flags: { run: 'Run to act on; needed when this checkout has more than one.' },
+  },
+  2,
+)
 const isTarget = (word: string | undefined): word is FaultTarget => FAULT_TARGETS.some((target) => target === word)
 const isMode = (word: string | undefined): word is FaultMode => FAULT_MODES.some((mode) => mode === word)
 const [target, mode] = positionals
