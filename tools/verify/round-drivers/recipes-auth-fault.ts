@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { VERIFY_PIN } from '../client'
-import { FEATURES_DIR, type RecipeDriverApi, type RecipeDriverFn, fakeUsdSpot } from './context'
+import { FEATURES_DIR, type RecipeDriverApi, type RecipeDriverFn, fakeUsdSpot, nyShortDate } from './context'
 
 export const PIN_LOCKOUT_MESSAGE_PATTERN = /Too many wrong PINs\. Try again in (?:(\d+) seconds?|(\d+):(\d{2}))\./
 
@@ -70,9 +70,15 @@ async function runSyncElectrum(a: RecipeDriverApi, pageName: 'home' | 'accounts'
   )
   await a.fault('electrum', 'down')
   const downAt = Date.now()
+  if (pageName === 'accounts') {
+    // The header keeps its last answer until the next poll.
+    await a.seen('Synced')
+  }
   await a.sleep(62_000)
   await a.reload()
   await a.seen(/Last synced.*ago/i, 30_000)
+  // The scan's date and time sit beside it as screen-reader text.
+  await a.seen(new RegExp(`Last synced.*${nyShortDate()}, \\d{1,2}:\\d{2} [AP]M`))
   await a.ck(
     'Reload with Electrum down',
     '1.79999000 BTC',
@@ -95,7 +101,11 @@ async function runSyncElectrum(a: RecipeDriverApi, pageName: 'home' | 'accounts'
   if (pageName === 'home') {
     await a.l('Home')
   }
-  await a.ck('Observe recovery', '1.79999000 BTC')
+  await a.ck(
+    'Observe recovery',
+    '1.79999000 BTC',
+    ...(pageName === 'accounts' ? ['0.05000000 BTC', '1.00000000 BTC', '0.74999000 BTC'] : []),
+  )
   assert.equal((await a.body()).includes('Last synced'), false)
 }
 
@@ -111,13 +121,20 @@ async function runNoPriceVariant(
     const errorPattern = /Price history for this range is not available from your allowed price sources/
     await a.seen(errorPattern, 25_000)
     await a.ck('Read unavailable chart', errorPattern, /Price sources and fallbacks are set in Settings/, a.B('Retry'))
+    await a.seen(a.R('heading', 'Bitcoin Price').locator('xpath=following::p[1]').filter({ hasText: /^—$/ }))
     await a.c('Retry')
     await a.seen(errorPattern, 25_000)
     await a.snap('Retry while offline')
     await a.fault('mempool', 'ok')
     await a.sleep(30_500)
     await a.c('Retry')
-    await a.ck('Retry after cooldown', /Source: Your mempool server/, fakeUsdSpot())
+    await a.ck(
+      'Retry after cooldown',
+      /Source: Your mempool server/,
+      fakeUsdSpot(),
+      a.R('figure', /^Bitcoin market price/),
+    )
+    await a.gone(errorPattern)
     assert.equal(Number((await a.q())[0]?.['quotes'] ?? 0) > 0, true)
   } else {
     const sourceText = readFileSync(join(FEATURES_DIR, 'home-no-price.md'), 'utf8')
@@ -134,8 +151,12 @@ async function runNoPriceVariant(
     await a.ck(
       'Read balances without USD',
       '0.10000000 BTC',
-      ...(variant.startsWith('home') ? ['USD value unavailable'] : ['1 Unverified', 'Synced', '100.0%']),
+      ...(variant.startsWith('home')
+        ? ['USD value unavailable']
+        : ['1 Unverified', 'Synced', a.L('unverified Verify No Price 0.10000000 BTC 100.0%')]),
     )
+    // No dollar figure anywhere: the price source is down.
+    assert.doesNotMatch(await a.R('main').innerText(), /\$\d/)
     assert.equal((await a.q())[0]?.['quotes'], 0)
     await a.fault('mempool', 'ok')
   }
@@ -151,10 +172,12 @@ export const AUTH_FAULT_RECIPES = {
       'Open recovery instructions',
       'Reset your PIN',
       'Your accounts and history stay as they are.',
-      /Open the umbrelOS terminal/,
+      'Open the umbrelOS terminal (Settings, Advanced settings).',
+      a.R('listitem').filter({ hasText: /^Run this command:/ }),
       /sudo docker exec bitcoin-control-center_web_1 node \/app\/dist\/cli\.js reset-pin/,
-      /Restart Bitcoin Control Center/,
+      'Restart Bitcoin Control Center, then set a new PIN right away.',
     )
+    assert.equal(await a.R('main').getByRole('listitem').count(), 3)
     await a.B('Copy command').click()
     await a.ck('Copy recovery command', a.R('tooltip', 'Copied'))
     await a.c('Back')
@@ -249,31 +272,38 @@ export const AUTH_FAULT_RECIPES = {
       a.B('Sign out everywhere'),
     )
     await a.c('Change PIN')
-    await a.seen('Enter your current PIN')
+    await a.has('Enter your current PIN', 'Step 1 of 3')
     for (const attempt of [1, 2, 3]) {
       await a.enterPin(`11111${attempt}`)
-      await a.ck(`Wrong current PIN ${attempt}`, attempt === 3 ? /2 more tries/ : /Wrong PIN/)
+      // The first two messages read the same, so the stored count proves each attempt landed.
+      await a.pollEqual(async () => (await a.q(0, `wrong ${attempt}`))[0]?.['failed_attempts'], attempt)
+      await a.ck(
+        `Wrong current PIN ${attempt}`,
+        attempt === 3 ? 'Wrong PIN. 2 more tries before a short wait.' : 'Wrong PIN. Try again.',
+      )
     }
-    assert.equal((await a.q(0, 'wrong'))[0]?.['failed_attempts'], 3)
-    const changeSteps: ReadonlyArray<readonly [string, string | RegExp]> = [
-      [VERIFY_PIN, 'Choose a new PIN'],
-      ['135792', 'Confirm your new PIN'],
-      ['135799', /didn.t match/],
-      ['135792', 'Confirm your new PIN'],
-    ]
-    for (const [digits, expected] of changeSteps) {
-      await a.enterPin(digits)
-      await a.ck('Submit PIN and observe next screen', expected)
-    }
+    const wrong = (await a.q(0, 'wrong'))[0]
+    assert.equal(wrong?.['failed_attempts'], 3)
+    await a.enterPin(VERIFY_PIN)
+    await a.ck('Submit current PIN', a.R('dialog', 'Choose a new PIN'), 'Step 2 of 3')
     await a.enterPin('135792')
+    await a.ck('Choose new PIN', a.R('dialog', 'Confirm your new PIN'), 'Step 3 of 3')
+    await a.enterPin('135799')
+    await a.seen('Those PINs didn’t match. Choose your PIN again.')
+    await a.ck('Mismatch returns to step 2', a.R('dialog', 'Choose a new PIN'), 'Step 2 of 3')
+    await a.enterPin('135792')
+    await a.ck('Choose new PIN again', a.R('dialog', 'Confirm your new PIN'), 'Step 3 of 3')
+    await a.during(async () => a.enterPin('135792'), 'PIN changed')
     await a.T('Confirm your new PIN').waitFor({ state: 'hidden', timeout: 20_000 })
     await a.ck('Submit PIN and observe next screen', a.B('Change PIN'))
     const changed = (await a.q(0, 'changed'))[0]
     assert.ok(changed !== undefined)
     assert.equal(changed['failed_attempts'], 0)
+    assert.notEqual(changed['pin_set_at'], wrong['pin_set_at'])
     const docAfterChange = await a.vResult('doctor')
     const docOutput = `${docAfterChange.stdout}${docAfterChange.stderr}`
     assert.equal(docAfterChange.code !== 0 && /refused the run.s PIN/.test(docOutput), true)
+    assert.match(docOutput, /^FAIL\s+pin\b.*Sentinel refused the run's PIN 246813\./m)
     a.store(
       'expected doctor fail',
       docOutput
@@ -290,7 +320,7 @@ export const AUTH_FAULT_RECIPES = {
       await a.enterPin(digits)
       await a.ck('Restore original PIN', expected)
     }
-    await a.enterPin(VERIFY_PIN)
+    await a.during(async () => a.enterPin(VERIFY_PIN), 'PIN changed')
     await a.T('Confirm your new PIN').waitFor({ state: 'hidden', timeout: 20_000 })
     await a.ck('Restore original PIN', a.B('Change PIN'))
     const restored = (await a.q(0, 'restored'))[0]

@@ -164,6 +164,16 @@ export function fakeUsd7dChange(): string {
   return `+${((7 / (usd - 7)) * 100).toFixed(2)}% · 7d`
 }
 
+/** Today in America/New_York as date-fns `PP` writes it, e.g. `Dec 3, 2026`. */
+export function nyShortDate(): string {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(new Date())
+}
+
 /** Today in America/New_York as the account detail page writes it, e.g. `December 3rd, 2026`. */
 export function nyLongDate(): string {
   const parts = new Intl.DateTimeFormat('en-US', {
