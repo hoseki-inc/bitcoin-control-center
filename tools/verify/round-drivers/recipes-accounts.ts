@@ -238,13 +238,8 @@ export const ACCOUNTS_RECIPES = {
       await a.nav('/accounts/verify/track')
       await a.I('Display Name').fill('Verify Branchless Duplicate')
       await a.I('xpub or Descriptor').fill(descriptor)
-      await a.c('Track Wallet')
-      await a.ck(
-        `Reuse existing via branchless ${existingName}`,
-        existingName,
-        expectedBalance,
-        /already in Control Center/,
-      )
+      await a.during(async () => a.B('Track Wallet').click(), /already in Control Center/)
+      await a.ck(`Reuse existing via branchless ${existingName}`, existingName, expectedBalance)
     }
     assert.equal((await a.q(0, 'before-manual-branchless')).length, 5)
     const abandonWpkh = extractRecipeKey(
