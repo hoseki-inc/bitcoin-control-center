@@ -66,7 +66,9 @@ export function nextGate(gate: Gate, event: GateEvent): Gate {
     case 'pin-set':
       return event.epoch === gate.epoch ? { ...gate, setupEpoch: event.epoch } : gate
     case 'reveal':
-      return event.epoch === gate.epoch && gate.phase === 'closed' ? { ...gate, phase: 'revealing' } : gate
+      return event.epoch === gate.epoch && (gate.phase === 'closed' || gate.phase === 'covering')
+        ? { ...gate, phase: 'revealing' }
+        : gate
     case 'revealed':
       return event.epoch === gate.epoch && gate.phase === 'revealing'
         ? { ...gate, phase: 'open', setupEpoch: null }

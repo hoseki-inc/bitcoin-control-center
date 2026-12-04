@@ -1078,4 +1078,372 @@ print(json.dumps({"events": events, "model": result["internal_model"]}))
     assert.match(outcome.detail, /unexpected Trezor screen for signMessage.*ConfirmOutput/)
     assert.deepEqual(presses, ['next'])
   })
+
+  it('agent.py legacy press retries a dropped UDP decision only on unchanged prompt and never double-answers', () => {
+    const agentPath = join(REPO_ROOT, 'tools/verify/emulators/trezor-image/agent.py')
+    const pyScript = `
+import importlib.util, json, sys, threading, types
+
+trezorlib = types.ModuleType("trezorlib")
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "protocol_v1", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
+    mod = types.ModuleType(f"trezorlib.{sub}")
+    sys.modules[f"trezorlib.{sub}"] = mod
+    setattr(trezorlib, sub.split(".")[-1], mod)
+sys.modules["trezorlib"] = trezorlib
+sys.modules["trezorlib.messages"].InputScriptType = type("E", (), {"SPENDADDRESS": 0, "SPENDMULTISIG": 1, "SPENDWITNESS": 2, "SPENDP2SHWITNESS": 3, "SPENDTAPROOT": 4})
+sys.modules["trezorlib.tools"].parse_path = lambda p: []
+sys.modules["trezorlib.client"].AppManifest = object
+sys.modules["trezorlib.client"].TrezorClient = object
+sys.modules["trezorlib.client"].get_client = lambda **kw: None
+sys.modules["trezorlib.debuglink"].DebugLink = object
+sys.modules["trezorlib.transport"].Timeout = Exception
+sys.modules["trezorlib.transport.udp"].UdpTransport = object
+sys.modules["trezorlib.exceptions"].Cancelled = Exception
+sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+sys.modules["trezorlib.exceptions"].UnexpectedMessageError = Exception
+sys.modules["trezorlib.protocol_v1"].TrezorClientV1 = object
+sys.modules["trezorlib.thp.pairing"].default_pairing_flow = lambda *a, **kw: None
+
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+assert agent.LEGACY
+agent.LEGACY_PRESS_SETTLE_S = 0.05
+agent.LEGACY_PRESS_POLL_S = 0.005
+
+FRAME_PROMPT1 = b"\\x11" * 1024
+FRAME_PROMPT2 = b"\\x22" * 1024
+FRAME_IDLE = b"\\x00" * 1024
+
+def make_rt(on_yes):
+    rt = agent.EmulatorRuntime.__new__(agent.EmulatorRuntime)
+    rt.wire_lock = threading.Lock()
+    rt.debug_lock = threading.Lock()
+    rt.button_requests = 2
+    rt.answered_button_requests = 1
+    rt.last_button_request_code = "PublicKey"
+    rt.wire_lock.acquire()
+    state = {"frame": FRAME_PROMPT2, "yes_calls": 0}
+    class Debug:
+        def state(self):
+            return types.SimpleNamespace(layout=state["frame"])
+        def press_yes(self, wait=None):
+            state["yes_calls"] += 1
+            on_yes(rt, state)
+        def press_no(self, wait=None):
+            pass
+    rt.debug = Debug()
+    return rt, state
+
+# 1. First press dropped, second press lands -> reaches Homescreen.
+def drop_first(rt, state):
+    if state["yes_calls"] == 2:
+        state["frame"] = FRAME_IDLE
+        rt.wire_lock.release()
+rt1, st1 = make_rt(drop_first)
+out1 = rt1.press("yes")
+
+# 2. Next ButtonRequest arrives immediately on first press -> answered_button_requests only advances to before_br (2), leaving BR #3 pending.
+def advance_to_next_br(rt, state):
+    state["frame"] = FRAME_PROMPT1
+    rt.button_requests = 3
+rt2, st2 = make_rt(advance_to_next_br)
+out2 = rt2.press("yes")
+
+# 3. Every press attempt ignored -> answered_button_requests stays 1, screen stays LegacyPrompt (not empty).
+rt3, st3 = make_rt(lambda rt, state: None)
+out3 = rt3.press("yes")
+
+# 4. No pending prompt -> zero presses sent.
+rt4, st4 = make_rt(lambda rt, state: None)
+rt4.answered_button_requests = rt4.button_requests
+out4 = rt4.press("yes")
+
+print(json.dumps({
+    "case1": {"yes_calls": st1["yes_calls"], "main": out1["main_component"], "answered": rt1.answered_button_requests},
+    "case2": {"yes_calls": st2["yes_calls"], "main": out2["main_component"], "answered": rt2.answered_button_requests, "br": rt2.button_requests},
+    "case3": {"yes_calls": st3["yes_calls"], "main": out3["main_component"], "answered": rt3.answered_button_requests},
+    "case4": {"yes_calls": st4["yes_calls"], "main": out4["main_component"]},
+}))
+`
+    const res = runCommandResult('python3', ['-c', pyScript, agentPath], {
+      env: ChildEnv.with({ TREZOR_MODEL: 'T1B1' }),
+      timeoutMs: 10_000,
+    })
+    assert.equal(res.status, 0, res.stderr)
+    const parsed: unknown = JSON.parse(res.stdout.trim())
+    assert.deepEqual(parsed, {
+      case1: { yes_calls: 2, main: 'Homescreen', answered: 2 },
+      case2: { yes_calls: 1, main: 'LegacyPrompt', answered: 2, br: 3 },
+      case3: { yes_calls: 3, main: 'LegacyPrompt', answered: 1 },
+      case4: { yes_calls: 0, main: '' },
+    })
+  })
+
+  it('agent.py legacy press pauses at least LEGACY_PRESS_POLL_S after every decision before the first GetState', () => {
+    const agentPath = join(REPO_ROOT, 'tools/verify/emulators/trezor-image/agent.py')
+    const pyScript = `
+import importlib.util, json, sys, threading, types
+
+trezorlib = types.ModuleType("trezorlib")
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "protocol_v1", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
+    mod = types.ModuleType(f"trezorlib.{sub}")
+    sys.modules[f"trezorlib.{sub}"] = mod
+    setattr(trezorlib, sub.split(".")[-1], mod)
+sys.modules["trezorlib"] = trezorlib
+sys.modules["trezorlib.messages"].InputScriptType = type("E", (), {"SPENDADDRESS": 0, "SPENDMULTISIG": 1, "SPENDWITNESS": 2, "SPENDP2SHWITNESS": 3, "SPENDTAPROOT": 4})
+sys.modules["trezorlib.tools"].parse_path = lambda p: []
+sys.modules["trezorlib.client"].AppManifest = object
+sys.modules["trezorlib.client"].TrezorClient = object
+sys.modules["trezorlib.client"].get_client = lambda **kw: None
+sys.modules["trezorlib.debuglink"].DebugLink = object
+sys.modules["trezorlib.transport"].Timeout = Exception
+sys.modules["trezorlib.transport.udp"].UdpTransport = object
+sys.modules["trezorlib.exceptions"].Cancelled = Exception
+sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+sys.modules["trezorlib.exceptions"].UnexpectedMessageError = Exception
+sys.modules["trezorlib.protocol_v1"].TrezorClientV1 = object
+sys.modules["trezorlib.thp.pairing"].default_pairing_flow = lambda *a, **kw: None
+
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+assert agent.LEGACY
+poll_s = agent.LEGACY_PRESS_POLL_S
+assert poll_s >= 0.02, f"expected LEGACY_PRESS_POLL_S >= 0.02, got {poll_s}"
+
+FRAME_PROMPT = b"\\x22" * 1024
+FRAME_IDLE = b"\\x00" * 1024
+
+def run_trace(mode):
+    now = [0.0]
+    events = []
+    agent.time.monotonic = lambda: now[0]
+    def fake_sleep(dt):
+        events.append(("sleep", dt))
+        now[0] += dt
+    agent.time.sleep = fake_sleep
+
+    rt = agent.EmulatorRuntime.__new__(agent.EmulatorRuntime)
+    rt.wire_lock = threading.Lock()
+    rt.debug_lock = threading.Lock()
+    rt.button_requests = 2
+    rt.answered_button_requests = 1
+    rt.last_button_request_code = "PublicKey"
+    rt.wire_lock.acquire()
+    state = {"frame": FRAME_PROMPT, "decisions": 0}
+
+    class Debug:
+        def state(self):
+            events.append(("get_state", None))
+            return types.SimpleNamespace(layout=state["frame"])
+        def press_yes(self, wait=None):
+            state["decisions"] += 1
+            events.append(("decision", state["decisions"]))
+            if mode == "early_return":
+                state["frame"] = FRAME_IDLE
+                rt.wire_lock.release()
+            elif mode == "retry_then_frame_change" and state["decisions"] == 2:
+                state["frame"] = FRAME_IDLE
+        def press_no(self, wait=None):
+            pass
+
+    rt.debug = Debug()
+    rt.press("yes")
+
+    # Verify every decision is followed by a sleep >= poll_s before any get_state.
+    decision_indices = [i for i, (kind, _) in enumerate(events) if kind == "decision"]
+    after_each = []
+    for idx in decision_indices:
+        slept = 0.0
+        saw_get_state = False
+        for kind, val in events[idx + 1 :]:
+            if kind == "sleep":
+                slept += val
+            elif kind == "get_state":
+                saw_get_state = True
+                break
+            elif kind == "decision":
+                break
+        after_each.append({"slept_before_get_state": round(slept, 6), "saw_get_state": saw_get_state})
+    return {"decisions": state["decisions"], "after_each": after_each}
+
+early = run_trace("early_return")
+retry = run_trace("retry_then_frame_change")
+print(json.dumps({"poll_s": poll_s, "early": early, "retry": retry}))
+`
+    const res = runCommandResult('python3', ['-c', pyScript, agentPath], {
+      env: ChildEnv.with({ TREZOR_MODEL: 'T1B1' }),
+      timeoutMs: 10_000,
+    })
+    assert.equal(res.status, 0, res.stderr)
+    const parsed: unknown = JSON.parse(res.stdout.trim())
+    assert.deepEqual(parsed, {
+      poll_s: 0.02,
+      early: {
+        decisions: 1,
+        after_each: [{ slept_before_get_state: 0.02, saw_get_state: true }],
+      },
+      retry: {
+        decisions: 2,
+        after_each: [
+          { slept_before_get_state: 0.02, saw_get_state: true },
+          { slept_before_get_state: 0.02, saw_get_state: true },
+        ],
+      },
+    })
+  })
+
+  it('settles through a brief Legacy empty transition to Homescreen and fails closed with stayed-in-transition if stuck', async () => {
+    const legacyPrompt1 = layout({
+      layout_type: 'Legacy',
+      main_component: 'LegacyPrompt',
+      all_components: ['LegacyPrompt'],
+      button_request_code: 'PublicKey',
+      frame: '1:aaaa',
+    })
+    const legacyPrompt2 = layout({
+      layout_type: 'Legacy',
+      main_component: 'LegacyPrompt',
+      all_components: ['LegacyPrompt'],
+      button_request_code: 'PublicKey',
+      frame: '2:bbbb',
+    })
+    const legacyEmpty = layout({
+      layout_type: 'Legacy',
+      main_component: '',
+      all_components: [],
+      frame: '2:bbbb',
+    })
+    const legacyIdle = layout({
+      layout_type: 'Legacy',
+      main_component: 'Homescreen',
+      all_components: ['Homescreen'],
+      frame: '2:0000',
+    })
+
+    // Brief empty transition after press #2 settles to Homescreen.
+    let step = 0
+    let postPress2Reads = 0
+    const pressesOk: TrezorButton[] = []
+    const apiOk: TrezorAgentApi = {
+      health: async () => ({ ok: true }),
+      features: async () => ({}),
+      load: async () => ({ ok: true }),
+      publicKey: async () => {
+        throw new Error('unused')
+      },
+      signMessage: async () => {
+        throw new Error('unused')
+      },
+      screen: async () => {
+        if (step === 0) {
+          return legacyPrompt1
+        }
+        if (step === 1) {
+          return legacyPrompt2
+        }
+        postPress2Reads += 1
+        return postPress2Reads < 3 ? legacyEmpty : legacyIdle
+      },
+      press: async (button) => {
+        pressesOk.push(button)
+        step += 1
+        return step === 1 ? legacyPrompt2 : legacyEmpty
+      },
+      screenshot: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      cancel: async () => {},
+    }
+    const okOutcome = await driveTrezorPrompt(apiOk, 'approve', { waitPromptMs: 100, stepTimeoutMs: 200, pollMs: 10 })
+    assert.equal(okOutcome.kind, 'decided')
+    assert.equal(okOutcome.steps, 2)
+    assert.equal(okOutcome.ended.kind, 'idle')
+    assert.deepEqual(pressesOk, ['yes', 'yes'])
+
+    // Permanently stuck empty transition after press #2 fails closed with stayed-in-transition detail.
+    const { api: stuckApi, presses: stuckPresses } = fakeApi([legacyPrompt1, legacyPrompt2, legacyEmpty])
+    const stuckOutcome = await driveTrezorPrompt(stuckApi, 'approve', {
+      waitPromptMs: 100,
+      stepTimeoutMs: 60,
+      pollMs: 10,
+    })
+    assert.equal(stuckOutcome.kind, 'stopped')
+    assert.match(stuckOutcome.detail, /stayed in transition after pressing yes/)
+    assert.ok(stuckOutcome.screenshot !== null)
+    assert.deepEqual(stuckPresses, ['yes', 'yes'])
+  })
+
+  it('agent.py non-legacy press(yes) clears stale warning button_request_code while info and no preserve it', () => {
+    const agentPath = join(REPO_ROOT, 'tools/verify/emulators/trezor-image/agent.py')
+    const pyScript = `
+import importlib.util, json, sys, threading, types
+
+trezorlib = types.ModuleType("trezorlib")
+for sub in ("btc", "debuglink", "device", "exceptions", "messages", "models", "protocol_v1", "tools", "transport", "transport.udp", "client", "thp", "thp.pairing"):
+    mod = types.ModuleType(f"trezorlib.{sub}")
+    sys.modules[f"trezorlib.{sub}"] = mod
+    setattr(trezorlib, sub.split(".")[-1], mod)
+sys.modules["trezorlib"] = trezorlib
+sys.modules["trezorlib.messages"].InputScriptType = type("E", (), {"SPENDADDRESS": 0, "SPENDMULTISIG": 1, "SPENDWITNESS": 2, "SPENDP2SHWITNESS": 3, "SPENDTAPROOT": 4})
+sys.modules["trezorlib.tools"].parse_path = lambda p: []
+sys.modules["trezorlib.client"].AppManifest = object
+sys.modules["trezorlib.client"].TrezorClient = object
+sys.modules["trezorlib.client"].get_client = lambda **kw: None
+sys.modules["trezorlib.debuglink"].DebugLink = object
+sys.modules["trezorlib.transport"].Timeout = Exception
+sys.modules["trezorlib.transport.udp"].UdpTransport = object
+sys.modules["trezorlib.exceptions"].Cancelled = Exception
+sys.modules["trezorlib.exceptions"].TrezorFailure = Exception
+sys.modules["trezorlib.exceptions"].UnexpectedMessageError = Exception
+sys.modules["trezorlib.protocol_v1"].TrezorClientV1 = object
+sys.modules["trezorlib.thp.pairing"].default_pairing_flow = lambda *a, **kw: None
+
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+assert not agent.LEGACY
+
+class FakeLayout:
+    def layout_type(self): return "Eckhart"
+    def main_component(self): return "TextScreen"
+    def title(self): return "Signing address"
+    def subtitle(self): return ""
+    def text_content(self): return ""
+    def all_components(self): return ["TextScreen", "ActionBar"]
+    def page_count(self): return 1
+
+class FakeDebug:
+    layout_type = "Eckhart"
+    def read_layout(self): return FakeLayout()
+    def press_yes(self, wait=False): pass
+    def press_no(self, wait=False): pass
+    def press_info(self, wait=False): pass
+
+rt = agent.EmulatorRuntime.__new__(agent.EmulatorRuntime)
+rt.wire_lock = threading.Lock()
+rt.debug_lock = threading.Lock()
+rt.debug = FakeDebug()
+
+rt.last_button_request_code = "UnknownDerivationPath"
+after_info = rt.press("info")
+after_no = rt.press("no")
+after_yes = rt.press("yes")
+print(json.dumps({
+    "after_info": after_info["button_request_code"],
+    "after_no": after_no["button_request_code"],
+    "after_yes": after_yes["button_request_code"],
+}))
+`
+    const res = runCommandResult('python3', ['-c', pyScript, agentPath], {
+      env: ChildEnv.with({ TREZOR_MODEL: 'T3W1' }),
+      timeoutMs: 10_000,
+    })
+    assert.equal(res.status, 0, res.stderr)
+    const parsed: unknown = JSON.parse(res.stdout.trim())
+    assert.deepEqual(parsed, {
+      after_info: 'UnknownDerivationPath',
+      after_no: 'UnknownDerivationPath',
+      after_yes: null,
+    })
+  })
 })
