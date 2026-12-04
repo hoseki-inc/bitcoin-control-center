@@ -143,7 +143,9 @@ export const ACCOUNTS_RECIPES = {
     await a.ck('Archive remaining claim', /Archived \(1\)/)
     await a.c(/Archived \(1\)/)
     await a.ck('See archived pending claim', 'Verify Pending Archive')
-    assert.deepEqual(await a.q(), [{ display_name: 'Verify Pending Archive', status: 'pending', archived: 1 }])
+    // add-track-xpub's Verify Pending Track may share the run; the recipe allows it.
+    const rows = (await a.q()).filter((row) => row['display_name'] !== 'Verify Pending Track')
+    assert.deepEqual(rows, [{ display_name: 'Verify Pending Archive', status: 'pending', archived: 1 }])
   },
 
   'add-track-xpub': async (a) => {

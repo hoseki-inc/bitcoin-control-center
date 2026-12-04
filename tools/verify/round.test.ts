@@ -58,6 +58,7 @@ import {
 } from './round-drivers/recipes-desktop'
 import { advanceToProveControlStep, formatJourneyPhaseBudget, waitForDeviceState } from './round-drivers/recipes-ledger'
 import {
+  type GateOutcome,
   MANUAL_CLI_TRANSCRIPT_RECIPES,
   REQUIRED_GATES,
   buildRoundPlan,
@@ -67,6 +68,8 @@ import {
 import {
   ADD_LEDGER_WATCHDOG_MS,
   type AuditProcessInfo,
+  PACKAGING_DEP_PREFIXES,
+  PACKAGING_LOCK_STAMP_NAME,
   RECIPE_CEILING_MS,
   type RecordedPidStarts,
   RoundUsageError,
@@ -82,8 +85,10 @@ import {
   createSlotSemaphore,
   createStallProbe,
   dockerEmulatorSlotsFor,
+  ensurePackagingDependencies,
   extractTestTimeouts,
   formatDuration,
+  globalJourneySlotsFor,
   initializeJourneyLog,
   isLeftoverRoundProcess,
   isOwnedRoundListener,
@@ -95,6 +100,7 @@ import {
   resolveLaneConcurrency,
   roundLockPaths,
   runElectronLaneWithTrailingSmokes,
+  runPhase1aGates,
   runVerificationRound,
   teardownLiveStage,
   usesDockerEmulator,
@@ -2668,4 +2674,182 @@ describe('round-runner helpers', () => {
       rmSync(tempDir, { recursive: true, force: true })
     }
   }, 120_000)
+
+  it('ensurePackagingDependencies installs missing prefixes, reuses matching lock stamps, reinstalls on lockfile change, and fails naming the failing prefix', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bcc-pkg-deps-'))
+    const repoRoot = join(tempDir, 'repo')
+    const outDir = join(tempDir, 'out')
+    try {
+      for (const prefix of PACKAGING_DEP_PREFIXES) {
+        mkdirSync(join(repoRoot, prefix), { recursive: true })
+        writeFileSync(join(repoRoot, prefix, 'package-lock.json'), `{"name":"${prefix}","lockfileVersion":3}\n`)
+      }
+
+      const calls1: string[] = []
+      const first = await ensurePackagingDependencies({
+        repoRoot,
+        outDir,
+        runInstall: async (prefix) => {
+          calls1.push(prefix)
+          mkdirSync(join(repoRoot, prefix, 'node_modules'), { recursive: true })
+          return { code: 0, timedOut: false }
+        },
+      })
+      assert.deepEqual(calls1, ['desktop', 'start9', 'start9/runtime'])
+      assert.deepEqual(first.installed, ['desktop', 'start9', 'start9/runtime'])
+      assert.deepEqual(first.reused, [])
+      for (const prefix of PACKAGING_DEP_PREFIXES) {
+        assert.equal(existsSync(join(repoRoot, prefix, 'node_modules', PACKAGING_LOCK_STAMP_NAME)), true)
+      }
+
+      // Second run with unchanged lockfiles skips every prefix.
+      const calls2: string[] = []
+      const second = await ensurePackagingDependencies({
+        repoRoot,
+        outDir,
+        runInstall: async (prefix) => {
+          calls2.push(prefix)
+          return { code: 0, timedOut: false }
+        },
+      })
+      assert.deepEqual(calls2, [])
+      assert.deepEqual(second.installed, [])
+      assert.deepEqual(second.reused, ['desktop', 'start9', 'start9/runtime'])
+
+      // Updating start9/package-lock.json reinstalls only start9.
+      writeFileSync(join(repoRoot, 'start9', 'package-lock.json'), '{"name":"start9","lockfileVersion":3,"v":2}\n')
+      const calls3: string[] = []
+      const third = await ensurePackagingDependencies({
+        repoRoot,
+        outDir,
+        runInstall: async (prefix) => {
+          calls3.push(prefix)
+          mkdirSync(join(repoRoot, prefix, 'node_modules'), { recursive: true })
+          return { code: 0, timedOut: false }
+        },
+      })
+      assert.deepEqual(calls3, ['start9'])
+      assert.deepEqual(third.installed, ['start9'])
+      assert.deepEqual(third.reused, ['desktop', 'start9/runtime'])
+
+      // A failing install throws with the failing prefix name and stops before later prefixes.
+      rmSync(join(repoRoot, 'start9', 'node_modules'), { recursive: true, force: true })
+      rmSync(join(repoRoot, 'start9/runtime', 'node_modules'), { recursive: true, force: true })
+      const calls4: string[] = []
+      await assert.rejects(async () => {
+        await ensurePackagingDependencies({
+          repoRoot,
+          outDir,
+          runInstall: async (prefix) => {
+            calls4.push(prefix)
+            return { code: 1, timedOut: false }
+          },
+        })
+      }, /Packaging dependency install failed for start9 \(exit 1;/)
+      assert.deepEqual(calls4, ['start9'])
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('runPhase1aGates completes packaging dependency install before starting lint or other phase 1a gates', async () => {
+    const events: string[] = []
+    const fakeGate = (name: GateOutcome['name']): GateOutcome => ({
+      name,
+      command: name,
+      exitCode: 0,
+      durationMs: 1,
+      logFile: `${name}.log`,
+      startedAt: '2026-12-03T00:00:00.000Z',
+      finishedAt: '2026-12-03T00:00:00.001Z',
+    })
+
+    const result = await runPhase1aGates({
+      ensureDeps: async () => {
+        events.push('deps:start')
+        await wait(15)
+        events.push('deps:done')
+      },
+      runFormat: async () => {
+        events.push('gate:format')
+        return fakeGate('format')
+      },
+      runOxlint: async () => {
+        events.push('gate:oxlint')
+        return fakeGate('oxlint')
+      },
+      runLint: async () => {
+        events.push('gate:lint')
+        return fakeGate('lint')
+      },
+      runCheck: async () => {
+        events.push('gate:check')
+        return fakeGate('check')
+      },
+      runRoutes: async () => {
+        events.push('gate:routes')
+        return fakeGate('routes')
+      },
+      warmWebCache: async () => {
+        events.push('warm-web')
+      },
+      prepareHelpers: async () => {
+        events.push('prepare-helpers')
+      },
+    })
+    assert.ok(result !== null)
+    const depsDoneIdx = events.indexOf('deps:done')
+    assert.equal(events[0], 'deps:start')
+    assert.equal(depsDoneIdx, 1)
+    assert.ok(events.indexOf('gate:lint') > depsDoneIdx, `lint must start after deps:done: ${events.join(', ')}`)
+    assert.ok(events.indexOf('gate:format') > depsDoneIdx)
+    assert.ok(events.indexOf('gate:oxlint') > depsDoneIdx)
+    assert.ok(events.indexOf('gate:check') > depsDoneIdx)
+    assert.ok(events.indexOf('gate:routes') > depsDoneIdx)
+
+    // If dependency install fails, lint and other phase 1a gates must never start.
+    const startedAfterFailure: string[] = []
+    await assert.rejects(async () => {
+      await runPhase1aGates({
+        ensureDeps: async () => {
+          throw new Error('Packaging dependency install failed for start9 (exit 1; see packaging-deps.log)')
+        },
+        runFormat: async () => {
+          startedAfterFailure.push('format')
+          return fakeGate('format')
+        },
+        runOxlint: async () => {
+          startedAfterFailure.push('oxlint')
+          return fakeGate('oxlint')
+        },
+        runLint: async () => {
+          startedAfterFailure.push('lint')
+          return fakeGate('lint')
+        },
+        runCheck: async () => {
+          startedAfterFailure.push('check')
+          return fakeGate('check')
+        },
+        runRoutes: async () => {
+          startedAfterFailure.push('routes')
+          return fakeGate('routes')
+        },
+        warmWebCache: async () => {
+          startedAfterFailure.push('warm-web')
+        },
+        prepareHelpers: async () => {
+          startedAfterFailure.push('prepare-helpers')
+        },
+      })
+    }, /Packaging dependency install failed for start9/)
+    assert.deepEqual(startedAfterFailure, [])
+  })
+
+  it('computes globalJourneySlotsFor across host CPU counts to cap total Phase 4 concurrency', () => {
+    assert.equal(globalJourneySlotsFor(4), 2)
+    assert.equal(globalJourneySlotsFor(8), 4)
+    assert.equal(globalJourneySlotsFor(10), 5)
+    assert.equal(globalJourneySlotsFor(12), 6)
+    assert.equal(globalJourneySlotsFor(16), 6)
+  })
 })

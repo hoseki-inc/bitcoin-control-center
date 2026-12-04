@@ -89,12 +89,25 @@ const MempoolPriceSchema = z.object({
 
 const QueryRowsSchema = z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])))
 
-const { values } = readArgs({
-  run: { type: 'string' },
-  app: { type: 'string' },
-  'tor-mode': { type: 'string' },
-  keep: { type: 'boolean' },
-})
+const { values } = readArgs(
+  {
+    run: { type: 'string' },
+    app: { type: 'string' },
+    'tor-mode': { type: 'string' },
+    keep: { type: 'boolean' },
+  },
+  {
+    usage:
+      'helpers/verify smoke [--run <id>] [--app <path>] [--tor-mode online|allow-offline] [--keep]. Automated end-to-end check of the packaged macOS app; read smoke.json for the result.',
+    flags: {
+      run: 'Run ID for the smoke run (default: a new one).',
+      app: 'Reuse this prebuilt .app instead of building one.',
+      'tor-mode':
+        'online (default) needs bundled Tor to reach the network; allow-offline marks a bootstrap timeout offline-unverified.',
+      keep: 'Leave the run up afterwards instead of cleaning up.',
+    },
+  },
+)
 
 if (process.platform !== 'darwin') {
   fail('helpers/verify smoke currently supports macOS (darwin) only.')

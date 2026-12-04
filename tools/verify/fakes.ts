@@ -40,7 +40,16 @@ import {
 // which the doctor's `fake coverage` check reports. `helpers/verify fault` makes them fail on purpose: FAULT lines are
 // requests they failed that way.
 
-const { values: fakeArgs } = readArgs({ run: { type: 'string' }, 'release-tag': { type: 'string' } })
+const { values: fakeArgs } = readArgs(
+  { run: { type: 'string' }, 'release-tag': { type: 'string' } },
+  {
+    usage: 'fakes.ts --run <id> [--release-tag <tag>]. Started by launch; serves the fake Electrum and mempool.',
+    flags: {
+      run: 'The run whose fakes these are.',
+      'release-tag': 'Tag the fake /latest.json serves (default v0.0.0_0).',
+    },
+  },
+)
 const runId = fakeArgs.run ?? fail('Usage: fakes.ts --run <id> [--release-tag <tag>]')
 const releaseTag = fakeArgs['release-tag'] ?? 'v0.0.0_0'
 const paths = runPaths(runId)

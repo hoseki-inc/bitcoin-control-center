@@ -5,17 +5,34 @@ import { type BridgeRecord, TREZOR_MODELS, checkId, fail, processGroup } from '.
 import { BRIDGE_MODES } from './ledger-bridge'
 import { bundleTrezorShim, startTrezorBridge } from './trezor-bridge'
 
-const { values } = readArgs({
-  run: { type: 'string' },
-  model: { type: 'string' },
-  agent: { type: 'string' },
-  target: { type: 'string' },
-  mode: { type: 'string' },
-  'socks-proxy': { type: 'boolean' },
-  'allowed-origin': { type: 'string' },
-  'agent-token-file': { type: 'string' },
-  'record-file': { type: 'string' },
-})
+const { values } = readArgs(
+  {
+    run: { type: 'string' },
+    model: { type: 'string' },
+    agent: { type: 'string' },
+    target: { type: 'string' },
+    mode: { type: 'string' },
+    'socks-proxy': { type: 'boolean' },
+    'allowed-origin': { type: 'string' },
+    'agent-token-file': { type: 'string' },
+    'record-file': { type: 'string' },
+  },
+  {
+    usage:
+      'trezor-bridge-daemon.ts --run <id> --model <model> --agent <url> --target <url> --mode manual|auto. Started by emulator start --bridge.',
+    flags: {
+      run: 'The run this bridge belongs to.',
+      model: 'Device model.',
+      agent: 'Emulator agent URL (loopback).',
+      target: 'Sentinel URL to proxy (loopback).',
+      mode: 'manual or auto approval.',
+      'socks-proxy': "Route outbound requests through the run's SOCKS proxy.",
+      'allowed-origin': 'Origin allowed to open the Connect socket.',
+      'agent-token-file': "File holding the agent's token.",
+      'record-file': 'Where to write the bridge record.',
+    },
+  },
+)
 const model =
   TREZOR_MODELS.find((candidate) => candidate === values.model) ??
   fail(`--model ${TREZOR_MODELS.join('|')} is required`)
