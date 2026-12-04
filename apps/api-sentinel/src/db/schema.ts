@@ -82,6 +82,8 @@ export const strikeBalances = sqliteTable(
     balanceSats: text('balance_sats').notNull(),
     included: integer('included', { mode: 'boolean' }).notNull(),
     isNew: integer('is_new', { mode: 'boolean' }).notNull().default(false),
+    // Appeared in a read where another Stack disappeared, so the app can't tell whether it's new or renamed.
+    isUnresolved: integer('is_unresolved', { mode: 'boolean' }).notNull().default(false),
   },
   (table) => [
     primaryKey({ columns: [table.accountId, table.kind, table.name] }),

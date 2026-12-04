@@ -11,6 +11,11 @@ export interface StrikeBalancePart {
   included: boolean
   /** A Stack that appeared while new Stacks weren't included automatically, until someone decides on it. */
   isNew: boolean
+  /**
+   * A Stack that appeared in a read where another disappeared, so it may be new or renamed. It stays out of the
+   * balance until someone decides on it.
+   */
+  isUnresolved: boolean
 }
 
 export interface StrikeSelection {
@@ -26,15 +31,16 @@ export function selectStrikeBalances(fetched: StrikeBalances, selection: StrikeS
   const stacks = fetched.stacks.map((stack): StrikeBalancePart => {
     const chosen = selection.includedStacks.includes(stack.name) || selection.excludedStacks.includes(stack.name)
     const included = chosen ? selection.includedStacks.includes(stack.name) : selection.includeNewStacks
-    return { kind: 'stack', ...stack, included, isNew: !chosen && !included }
+    return { kind: 'stack', ...stack, included, isNew: !chosen && !included, isUnresolved: false }
   })
   return [mainPart(fetched, selection.includeMain), ...stacks]
 }
 
 /**
  * Carries each part's choice over to a fresh read. Stacks have no ID, so they match by name; when exactly
- * one Stack disappeared and one appeared with the same amount, that's taken as a rename. An account that
- * has never stored parts includes everything.
+ * one Stack disappeared and one appeared with the same amount, that's taken as a rename. Any other Stack that
+ * appears in a read where one disappeared can't be told apart from a renamed one, so it stays out and is marked
+ * unresolved. An account that has never stored parts includes everything.
  */
 export function reconcileStrikeBalances(
   previous: StrikeBalancePart[],
@@ -58,10 +64,19 @@ export function reconcileStrikeBalances(
     const earlier =
       previousStacks.find((part) => part.name === stack.name) ?? (renamed?.to === stack.name ? renamed.from : undefined)
     if (earlier) {
-      return { kind: 'stack', ...stack, included: earlier.included, isNew: earlier.isNew }
+      return {
+        kind: 'stack',
+        ...stack,
+        included: earlier.included,
+        isNew: earlier.isNew,
+        isUnresolved: earlier.isUnresolved,
+      }
+    }
+    if (!isFirstRead && closed.length > 0) {
+      return { kind: 'stack', ...stack, included: false, isNew: false, isUnresolved: true }
     }
     const included = isFirstRead || includeNewStacks
-    return { kind: 'stack', ...stack, included, isNew: !included }
+    return { kind: 'stack', ...stack, included, isNew: !included, isUnresolved: false }
   })
   return [mainPart(fetched, previousMain?.included ?? true), ...stacks]
 }
@@ -139,5 +154,5 @@ export function includedSats(parts: StrikeBalancePart[]): Result<ValidatedSats, 
 }
 
 function mainPart(fetched: StrikeBalances, included: boolean): StrikeBalancePart {
-  return { kind: 'main', name: '', balanceSats: fetched.mainSats, included, isNew: false }
+  return { kind: 'main', name: '', balanceSats: fetched.mainSats, included, isNew: false, isUnresolved: false }
 }

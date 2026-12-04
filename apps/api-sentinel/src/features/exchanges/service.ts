@@ -118,6 +118,8 @@ export interface NewStrikeStacksDto {
   accountId: string
   displayName: string
   stackNames: string[]
+  /** Some of the Stacks couldn't be matched to ones the account had, so they need a review. */
+  needsReview: boolean
 }
 
 interface BatchRefreshEntry {
@@ -742,6 +744,7 @@ export class ExchangeService {
         balanceSats: strikeBalances.balanceSats,
         included: strikeBalances.included,
         isNew: strikeBalances.isNew,
+        isUnresolved: strikeBalances.isUnresolved,
       })
       .from(strikeBalances)
     const byAccount = new Map<string, StrikeBalancePart[]>()
@@ -850,9 +853,9 @@ export class ExchangeService {
         if (part.kind === 'main') {
           part.included = selection.includeMain
         } else if (selection.includedStacks.includes(part.name)) {
-          Object.assign(part, { included: true, isNew: false })
+          Object.assign(part, { included: true, isNew: false, isUnresolved: false })
         } else if (selection.excludedStacks.includes(part.name)) {
-          Object.assign(part, { included: false, isNew: false })
+          Object.assign(part, { included: false, isNew: false, isUnresolved: false })
         }
       }
       return this.applyStrikeParts(accountId, parts, selection.includeNewStacks)
@@ -890,15 +893,22 @@ export class ExchangeService {
 
   /** Someone has seen the account's new Stacks, so stop pointing at them; what counts doesn't change. */
   public async markStrikeStacksSeen(accountId: string): Promise<void> {
-    await this.db.update(strikeBalances).set({ isNew: false }).where(eq(strikeBalances.accountId, accountId))
+    await this.db
+      .update(strikeBalances)
+      .set({ isNew: false, isUnresolved: false })
+      .where(eq(strikeBalances.accountId, accountId))
   }
 
-  /** Connected Strike accounts with Stacks that appeared while new Stacks weren't included automatically. */
+  /** Connected Strike accounts with Stacks waiting for a choice: new ones, or ones the app couldn't match. */
   public async listNewStrikeStacks(): Promise<NewStrikeStacksDto[]> {
     const rows = await this.db
-      .select({ accountId: strikeBalances.accountId, name: strikeBalances.name })
+      .select({
+        accountId: strikeBalances.accountId,
+        name: strikeBalances.name,
+        isUnresolved: strikeBalances.isUnresolved,
+      })
       .from(strikeBalances)
-      .where(eq(strikeBalances.isNew, true))
+      .where(or(eq(strikeBalances.isNew, true), eq(strikeBalances.isUnresolved, true)))
       .orderBy(asc(strikeBalances.name))
     const accounts = await this.listAccounts('strike')
     return accounts
@@ -907,6 +917,7 @@ export class ExchangeService {
         accountId: account.id,
         displayName: account.displayName,
         stackNames: rows.filter((row) => row.accountId === account.id).map((row) => row.name),
+        needsReview: rows.some((row) => row.accountId === account.id && row.isUnresolved),
       }))
       .filter((account) => account.stackNames.length > 0)
   }
@@ -2658,6 +2669,7 @@ export class ExchangeService {
         balanceSats: strikeBalances.balanceSats,
         included: strikeBalances.included,
         isNew: strikeBalances.isNew,
+        isUnresolved: strikeBalances.isUnresolved,
       })
       .from(strikeBalances)
       .where(eq(strikeBalances.accountId, accountId))
@@ -2710,7 +2722,9 @@ export class ExchangeService {
     await tx.insert(strikeBalances).values(parts.map((part) => ({ accountId, ...part })))
     await tx
       .insert(strikeBalanceSnapshots)
-      .values(parts.map(({ isNew: _isNew, ...part }) => ({ accountId, timestamp, ...part })))
+      .values(
+        parts.map(({ isNew: _isNew, isUnresolved: _isUnresolved, ...part }) => ({ accountId, timestamp, ...part })),
+      )
       .onConflictDoUpdate({
         target: [
           strikeBalanceSnapshots.accountId,

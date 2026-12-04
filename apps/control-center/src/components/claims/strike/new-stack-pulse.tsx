@@ -7,10 +7,13 @@ const ring = keyframes`
   70%, 100% { transform: scale(3); opacity: 0; }
 `
 
-/** The Strike accounts with a Stack that waits to be counted or left out. */
-export function useAccountsWithNewStacks(): Set<string> {
+/** What a Strike account's Stacks are waiting for: a choice on a new Stack, or a review of ones the app couldn't match. */
+export type StackSignal = 'new' | 'review'
+
+/** The Strike accounts with Stacks waiting for a choice, and why. */
+export function useStackSignals(): Map<string, StackSignal> {
   const newStacks = trpc.portalProve.exchanges.strike.newStacks.useQuery()
-  return new Set(newStacks.data?.map((account) => account.accountId))
+  return new Map(newStacks.data?.map((account) => [account.accountId, account.needsReview ? 'review' : 'new']))
 }
 
 /** A small orange dot that pulses at the top-right corner of its positioned parent. */

@@ -105,7 +105,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const accountDisplayName = account.displayName
   const strikeBalances = balancesQuery.data
   const hasStacks = strikeBalances?.balances.some((row) => row.kind === 'stack') ?? false
-  const hasNewStack = strikeBalances?.balances.some((row) => row.isNew) ?? false
+  const hasNewStack = strikeBalances?.balances.some((row) => row.isNew || row.isUnresolved) ?? false
 
   function handleReconnect(): void {
     if (accountId == null || accountId === '') {
@@ -459,7 +459,7 @@ function ChooseStacksModalContent({
   // Keep the rows as they were on opening, so new Stacks stay tagged while the window is open.
   const [balances] = useState(earlier.balances)
   const choice = useStrikeChoice(balances, earlier)
-  const hasNewStack = balances.some((row) => row.isNew)
+  const hasNewStack = balances.some((row) => row.isNew || row.isUnresolved)
   const markSeen = markStacksSeen.mutate
 
   // Opening the window counts as seeing the new Stacks, so the notice goes away everywhere.

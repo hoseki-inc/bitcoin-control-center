@@ -14,11 +14,21 @@ function fetched(...stacks: Array<[string, string]>): StrikeBalances {
 }
 
 function main(included = true): StrikeBalancePart {
-  return { kind: 'main', name: '', balanceSats: '1000', included, isNew: false }
+  return { kind: 'main', name: '', balanceSats: '1000', included, isNew: false, isUnresolved: false }
 }
 
-function stack(name: string, balanceSats: string, included = true, isNew = false): StrikeBalancePart {
-  return { kind: 'stack', name, balanceSats, included, isNew }
+function stack(
+  name: string,
+  balanceSats: string,
+  included = true,
+  isNew = false,
+  isUnresolved = false,
+): StrikeBalancePart {
+  return { kind: 'stack', name, balanceSats, included, isNew, isUnresolved }
+}
+
+function unresolved(name: string, balanceSats: string): StrikeBalancePart {
+  return stack(name, balanceSats, false, false, true)
 }
 
 describe('selectStrikeBalances', () => {
@@ -96,20 +106,39 @@ describe('reconcileStrikeBalances', () => {
     ])
   })
 
-  it('treats a rename with a changed amount as a closed Stack and a new one', () => {
+  it("can't tell a rename with a changed amount from a new Stack, so leaves it out unresolved", () => {
     const previous = [main(), stack('Travel', '30', true)]
-    expect(reconcileStrikeBalances(previous, fetched(['Vacation', '35']), false)).toEqual([
-      main(),
-      stack('Vacation', '35', false, true),
-    ])
+    for (const includeNewStacks of [true, false]) {
+      expect(reconcileStrikeBalances(previous, fetched(['Vacation', '35']), includeNewStacks)).toEqual([
+        main(),
+        unresolved('Vacation', '35'),
+      ])
+    }
   })
 
-  it("doesn't guess when more than one Stack changed name", () => {
+  it("doesn't guess when more than one Stack changed name, even with matching amounts", () => {
     const previous = [main(), stack('A', '30', false), stack('B', '30', false)]
     expect(reconcileStrikeBalances(previous, fetched(['C', '30'], ['D', '30']), true)).toEqual([
       main(),
-      stack('C', '30'),
-      stack('D', '30'),
+      unresolved('C', '30'),
+      unresolved('D', '30'),
+    ])
+  })
+
+  it('leaves every new Stack unresolved when one closed in the same read', () => {
+    const previous = [main(), stack('Old', '50'), stack('House', '200')]
+    expect(reconcileStrikeBalances(previous, fetched(['House', '200'], ['Fresh', '10']), true)).toEqual([
+      main(),
+      stack('House', '200'),
+      unresolved('Fresh', '10'),
+    ])
+  })
+
+  it('keeps an unresolved Stack unresolved until someone decides on it', () => {
+    const previous = [main(), unresolved('Vacation', '35')]
+    expect(reconcileStrikeBalances(previous, fetched(['Vacation', '40']), true)).toEqual([
+      main(),
+      unresolved('Vacation', '40'),
     ])
   })
 })
@@ -130,7 +159,14 @@ describe('looksLikeSameStrikeAccount', () => {
   })
 
   it('never matches an empty account, since every empty account looks alike', () => {
-    const empty = { kind: 'main' as const, name: '', balanceSats: '0', included: true, isNew: false }
+    const empty = {
+      kind: 'main' as const,
+      name: '',
+      balanceSats: '0',
+      included: true,
+      isNew: false,
+      isUnresolved: false,
+    }
     expect(looksLikeSameStrikeAccount({ mainSats: '0', stacks: [] }, [empty])).toBe(false)
   })
 })

@@ -99,9 +99,9 @@ it('connects with the chosen balances and counts only those', async () => {
   expect((await service.listStrikeBalances(account.id)).unwrap()).toEqual({
     includeNewStacks: false,
     balances: [
-      { kind: 'main', name: '', balanceSats: '100000', included: false, isNew: false },
-      { kind: 'stack', name: 'House', balanceSats: '200000', included: true, isNew: false },
-      { kind: 'stack', name: 'Travel', balanceSats: '40000', included: false, isNew: false },
+      { kind: 'main', name: '', balanceSats: '100000', included: false, isNew: false, isUnresolved: false },
+      { kind: 'stack', name: 'House', balanceSats: '200000', included: true, isNew: false, isUnresolved: false },
+      { kind: 'stack', name: 'Travel', balanceSats: '40000', included: false, isNew: false, isUnresolved: false },
     ],
   })
 })
@@ -121,7 +121,7 @@ it('marks a Stack new when new Stacks are left out, until a saved choice include
   strike({ current: '0.001', stacks: [{ name: 'Vacation', amount: '0.0002' }] })
   expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('100000')
   await expect(service.listNewStrikeStacks()).resolves.toEqual([
-    { accountId: account.id, displayName: 'Strike', stackNames: ['Vacation'] },
+    { accountId: account.id, displayName: 'Strike', stackNames: ['Vacation'], needsReview: false },
   ])
 
   const selection = { ...allIncluded, includedStacks: ['Vacation'], includeNewStacks: false }
@@ -209,4 +209,19 @@ it("redraws balance history with today's Stack choices", async () => {
   ;(await service.setStrikeSelection(account.id, { ...allIncluded, excludedStacks: ['House'] })).unwrap()
   // Leaving House out redraws every recorded day without it, so the change isn't a withdrawal.
   expect((await service.listBalanceSnapshots(account.id)).map((row) => row.balance_sats)).toEqual(['100000', '100000'])
+})
+
+it("leaves out a Stack it can't match and asks for a review until it's seen", async () => {
+  const { service, strike } = await setup({ current: '0.001', stacks: [{ name: 'Vacation', amount: '0.002' }] })
+  const account = (await service.connectStrike({ apiKey: 'key' })).unwrap()
+  expect(account.balanceSats).toBe('300000')
+  // Renamed and topped up between reads: the app can't tell it from a new Stack.
+  strike({ current: '0.001', stacks: [{ name: 'Japan trip', amount: '0.003' }] })
+  expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('100000')
+  await expect(service.listNewStrikeStacks()).resolves.toEqual([
+    { accountId: account.id, displayName: 'Strike', stackNames: ['Japan trip'], needsReview: true },
+  ])
+  await service.markStrikeStacksSeen(account.id)
+  await expect(service.listNewStrikeStacks()).resolves.toEqual([])
+  expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('100000')
 })

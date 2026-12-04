@@ -1,0 +1,1 @@
+ALTER TABLE `strike_balances` ADD `is_unresolved` integer DEFAULT false NOT NULL;

@@ -1,4 +1,19 @@
-import { Checkbox, HStack, Stack, Table, Tbody, Td, Text, Tfoot, Th, Thead, Tr } from '@chakra-ui/react'
+import {
+  Alert,
+  AlertDescription,
+  AlertIcon,
+  Checkbox,
+  HStack,
+  Stack,
+  Table,
+  Tbody,
+  Td,
+  Text,
+  Tfoot,
+  Th,
+  Thead,
+  Tr,
+} from '@chakra-ui/react'
 import Decimal from 'decimal.js'
 import { LayersIcon } from 'lucide-react'
 import { useState } from 'react'
@@ -10,6 +25,8 @@ export interface StrikeBalanceRow {
   balanceSats: string
   /** A Stack that appeared while new Stacks weren't counted automatically, until a choice is saved. */
   isNew?: boolean
+  /** A Stack the app couldn't match to one the account had, until a choice is saved. */
+  isUnresolved?: boolean
 }
 
 export interface StrikeSelection {
@@ -93,6 +110,15 @@ export function StrikeBalancePicker({
 
   return (
     <Stack gap={5}>
+      {balances.some((row) => row.isUnresolved === true) && (
+        <Alert status="warning" borderRadius="md">
+          <AlertIcon />
+          <AlertDescription textStyle="text/sm">
+            We couldn&apos;t reconcile your Stacks because some names changed in Strike. Select the Stacks you want
+            reflected in your balance.
+          </AlertDescription>
+        </Alert>
+      )}
       <Table variant="simple">
         <Thead>
           <Tr>
@@ -148,21 +174,8 @@ export function StrikeBalancePicker({
                         <Text textStyle="text/xs">Stack</Text>
                       </HStack>
                     )}
-                    {row.isNew === true && (
-                      <Text
-                        as="span"
-                        flexShrink={0}
-                        textStyle="text/xs"
-                        fontWeight="semibold"
-                        color="warning.700"
-                        bg="warning.50"
-                        borderRadius="full"
-                        px={2}
-                        py="1px"
-                      >
-                        New
-                      </Text>
-                    )}
+                    {row.isUnresolved === true && <StackTag>Unresolved</StackTag>}
+                    {row.isNew === true && <StackTag>New</StackTag>}
                   </HStack>
                 </Td>
                 <Td px={0} isNumeric w="1%">
@@ -203,5 +216,24 @@ export function StrikeBalancePicker({
         </Text>
       </Checkbox>
     </Stack>
+  )
+}
+
+/** A small orange tag beside a Stack that's waiting for a choice. */
+function StackTag({ children }: { children: string }): JSX.Element {
+  return (
+    <Text
+      as="span"
+      flexShrink={0}
+      textStyle="text/xs"
+      fontWeight="semibold"
+      color="warning.700"
+      bg="warning.50"
+      borderRadius="full"
+      px={2}
+      py="1px"
+    >
+      {children}
+    </Text>
   )
 }
