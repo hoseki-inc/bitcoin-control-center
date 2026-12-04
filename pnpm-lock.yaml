@@ -62,6 +62,7 @@ overrides:
   undici@<5.29.0: 5.29.0
   uuid@<11.1.1: 11.1.1
   vite@>=6.0.0 <6.4.5: 6.4.5
+  ws@>=8.0.0 <8.23.0: 8.23.0
   yaml@>=2.0.0 <2.8.3: 2.8.3
   yaml@>=1.0.0 <1.10.3: 1.10.3
 
@@ -237,6 +238,15 @@ importers:
       '@oxlint/plugins':
         specifier: 1.94.0
         version: 1.94.0
+      '@trezor/connect-common':
+        specifier: 10.0.1
+        version: 10.0.1(tslib@2.9.1)
+      '@trezor/protobuf':
+        specifier: 10.0.1
+        version: 10.0.1(tslib@2.9.1)
+      '@trezor/schema-utils':
+        specifier: 10.0.1
+        version: 10.0.1(tslib@2.9.1)
       '@types/jsdom':
         specifier: 30.0.0
         version: 30.0.0
@@ -255,6 +265,9 @@ importers:
       '@types/w3c-web-hid':
         specifier: 1.0.7
         version: 1.0.7
+      '@types/ws':
+        specifier: 8.18.2
+        version: 8.18.2
       '@typescript-eslint/eslint-plugin':
         specifier: 8.73.0
         version: 8.73.0(@typescript-eslint/parser@8.73.0(@typescript/typescript6@6.0.2)(eslint@9.15.0(jiti@2.7.0))(typescript@7.0.2))(@typescript/typescript6@6.0.2)(eslint@9.15.0(jiti@2.7.0))(typescript@7.0.2)
@@ -336,6 +349,9 @@ importers:
       vitest:
         specifier: 5.1.1
         version: 5.1.1(@types/node@22.20.1)(jsdom@31.0.1(@noble/hashes@2.4.0))(msw@2.15.0(@types/node@22.20.1)(@typescript/typescript6@6.0.2))(vite@8.3.8(@types/node@22.20.1)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
+      ws:
+        specifier: 8.23.0
+        version: 8.23.0
 
   apps/api-sentinel:
     dependencies:
@@ -6945,8 +6961,8 @@ packages:
   wrappy@1.0.2:
     resolution: {integrity: sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==}
 
-  ws@8.21.0:
-    resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
+  ws@8.23.0:
+    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -8544,7 +8560,7 @@ snapshots:
   '@libsql/isomorphic-ws@0.1.5':
     dependencies:
       '@types/ws': 8.18.2
-      ws: 8.21.0
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -9280,7 +9296,7 @@ snapshots:
     dependencies:
       '@trezor/utils': 10.0.1(tslib@2.9.1)
       tslib: 2.9.1
-      ws: 8.21.0
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -14182,7 +14198,7 @@ snapshots:
 
   wrappy@1.0.2: {}
 
-  ws@8.21.0: {}
+  ws@8.23.0: {}
 
   wsl-utils@0.1.0:
     dependencies:

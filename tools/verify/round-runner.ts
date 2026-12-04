@@ -11,21 +11,30 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { type Server as TcpServer, createServer as createTcpServer } from 'node:net'
+import { loadavg, cpus as osCpus, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { type Browser, chromium } from 'playwright-core'
 import ts from 'typescript'
 import { z } from 'zod'
+import { ensureTrezorEmu, ensureTrezorRuntimeImage, trezorDockerArch } from './emulators/trezor-image'
 import { RecordSchema } from './evidence-record'
+import { ensureHelperBundles, pruneStaleHelperBundles } from './helper-bundle'
 import { type ProcessIdentity, tryAcquireLock } from './lock'
 import {
+  AUDIT_COMMAND_TIMEOUT_MS,
   ChildEnv,
   type ChildProcess,
+  PROBE_COMMAND_TIMEOUT_MS,
+  processSpawnCount,
+  runAsync,
   runCommandResult,
   runToFileAsync,
+  setActiveHelperBundle,
   spawnDetached,
   verifyAllowInject,
+  verifyCliHelperEnv,
   verifyHelperEnv,
 } from './process'
 import {
@@ -44,11 +53,24 @@ import {
   runInterruptLaunchExercise,
   runKilledBridgeExercise,
   runManualExercise,
+  runPackagedSignLedgerRecipe,
   runQuarantineExercise,
   runStaleProcessExercise,
   runUnconfirmedStopExercise,
 } from './round-drivers/recipes-ledger'
-import { LEDGER_MAPPED_RECIPES, getStandardDriver, launchSpecForMappedRecipe } from './round-drivers/registry'
+import {
+  runAddTrezorRecipe,
+  runHardwareTestPageTrezorRecipe,
+  runMultisigVerifyTrezorRecipe,
+  runPackagedSignTrezorRecipe,
+} from './round-drivers/recipes-trezor'
+import {
+  LEDGER_MAPPED_RECIPES,
+  PACKAGED_EMULATOR_RECIPES,
+  TREZOR_MAPPED_RECIPES,
+  getStandardDriver,
+  launchSpecForMappedRecipe,
+} from './round-drivers/registry'
 import {
   EXTRA_RECIPES_WITHOUT_HEALTHY_DOCTOR,
   type GateName,
@@ -75,13 +97,17 @@ import {
 import { webBuildEnv } from './rules'
 import {
   EVIDENCE_ROOT,
+  HelperStatRecordSchema,
+  LEDGER_MODELS,
   REPO_ROOT,
   type RecordedProcess,
   type RoundTreeStamp,
   type RunState,
   type StopGroupsResult,
+  TREZOR_MODELS,
   buildStamp,
   buildStampAsync,
+  captureDockerDaemon,
   cleanupRunResources,
   isMacScreenLocked,
   isOurProcess,
@@ -98,8 +124,10 @@ import {
   stopProcess,
   stopRecordedGroups,
   strictListeningPidsByPort,
+  trezorEmuCacheDir,
   wait,
 } from './run'
+import { isCleanShutdownStepDetail } from './smoke-helpers'
 import { prepareSentinelBuild, prepareWebBuild, sentinelEsbuildArgs } from './web-build-cache'
 
 const VITE_BIN = join(REPO_ROOT, 'node_modules/.bin/vite')
@@ -107,6 +135,13 @@ const ESBUILD_BIN = join(REPO_ROOT, 'node_modules/.bin/esbuild')
 const DEFAULT_APP_BUNDLE = join(REPO_ROOT, 'desktop/release/mac-arm64/Bitcoin Control Center.app')
 const STRIKE_TEST_PATH = 'apps/api-sentinel/src/features/exchanges/strike.test.ts'
 const PROD_SCOPE_PATHS = ['apps/', 'packages/', 'desktop/src', 'start9/', 'umbrel/'] as const
+const PROD_SCOPE_TEST_EXCLUDES = [
+  ':(exclude)*.test.ts',
+  ':(exclude)*.test.tsx',
+  ':(exclude)*.spec.ts',
+  ':(exclude)*.spec.tsx',
+] as const
+export const PROD_SCOPE_PATHSPECS = [...PROD_SCOPE_PATHS, ...PROD_SCOPE_TEST_EXCLUDES] as const
 
 const VitestAssertionSchema = z.object({
   title: z.string(),
@@ -132,17 +167,54 @@ const SmokeJsonSchema = z.object({
   status: z.string(),
   cleanedUp: z.boolean(),
   steps: z.array(z.object({ detail: z.string() })),
+  torRetried: z.boolean().optional(),
+  torDiagnostics: z.string().nullable().optional(),
 })
+
+export function applySmokeJsonToRetryState(
+  smoke: z.infer<typeof SmokeJsonSchema>,
+  retryState: RunRetryState,
+  smokeJsonPath?: string,
+): void {
+  if (smoke.torRetried === true) {
+    retryState.retried = true
+    const pointer = smokeJsonPath ?? 'smoke.json'
+    retryState.retryNote = `tor bootstrap retry (${smoke.status}; see ${pointer})`
+  }
+}
+
+export function applySmokeJsonFileToRetryState(
+  smokeJsonPath: string,
+  retryState: RunRetryState,
+): z.infer<typeof SmokeJsonSchema> | null {
+  if (!existsSync(smokeJsonPath)) {
+    return null
+  }
+  try {
+    const parsed = parseUnknown(SmokeJsonSchema, JSON.parse(readFileSync(smokeJsonPath, 'utf8')))
+    if (parsed.isErr()) {
+      return null
+    }
+    const smoke = parsed.unwrap()
+    applySmokeJsonToRetryState(smoke, retryState, smokeJsonPath)
+    return smoke
+  } catch {
+    return null
+  }
+}
 
 const RunLedgerEntrySchema = z.object({
   run: z.string(),
   recipe: z.string(),
   variant: z.string(),
   phase: z.enum(['touched', 'manual', 'failure', 'smoke', 'regression', 'shutdown']),
-  lane: z.enum(['web', 'ledger', 'electron']),
+  lane: z.enum(['web', 'ledger', 'trezor', 'electron']),
   result: z.enum(['Verified', 'Failed']),
   reason: z.string(),
   durationMs: z.number(),
+  budgetMs: z.number().optional(),
+  headroomMs: z.number().optional(),
+  headroomPct: z.number().optional(),
   doctorPassed: z.boolean(),
   evidenceExists: z.boolean(),
   cleanupClean: z.boolean(),
@@ -153,6 +225,9 @@ const RunLedgerEntrySchema = z.object({
   manualCliTranscriptOk: z.boolean().optional(),
   retried: z.boolean().optional(),
   retryNote: z.string().optional(),
+  hostStall: z.boolean().optional(),
+  spawns: z.number().optional(),
+  loadAvg1m: z.number().optional(),
   logFile: z.string(),
   time: z.string(),
 })
@@ -164,12 +239,164 @@ export class RoundUsageError extends Error {
   }
 }
 
+export interface LaneCapsInputs {
+  cpus: number
+  dockerCpus: number
+}
+
+export interface LaneCaps {
+  web: number
+  ledger: number
+  trezor: number
+  electron: number
+}
+
+export interface HostLaneCapsInfo {
+  inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }
+  defaults: LaneCaps
+  resolved: LaneCaps
+}
+
+export const DEFAULT_DOCKER_EMULATOR_SLOTS = 3
+export const DEFAULT_GLOBAL_JOURNEY_SLOTS = 6
+
+export function dockerEmulatorSlotsFor(dockerCpus: number): number {
+  return Math.min(DEFAULT_DOCKER_EMULATOR_SLOTS, Math.max(1, Math.floor(dockerCpus / 3)))
+}
+
+/** Caps total concurrent Phase 4 journeys across all four lanes so host load stays bounded. */
+export function globalJourneySlotsFor(cpus: number): number {
+  return Math.min(DEFAULT_GLOBAL_JOURNEY_SLOTS, Math.max(2, Math.floor(cpus / 2)))
+}
+
+export function laneCaps({ cpus, dockerCpus }: LaneCapsInputs): LaneCaps {
+  const emulatorPerBrand = Math.min(2, Math.max(1, Math.floor(dockerCpus / 4)))
+  return {
+    web: Math.min(4, Math.max(2, Math.floor(cpus / 2) - 1)),
+    ledger: emulatorPerBrand,
+    trezor: emulatorPerBrand,
+    electron: Math.min(2, Math.max(1, Math.floor(cpus / 4))),
+  }
+}
+
+export interface DetectedHostLaneCaps {
+  inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }
+  defaults: LaneCaps
+}
+
+export function detectHostLaneCaps(): DetectedHostLaneCaps {
+  const hostCpus = Math.max(1, osCpus().length)
+  let dockerCpus = hostCpus
+  let dockerCpusSource: 'docker' | 'host-fallback' = 'host-fallback'
+  const res = runDocker(['info', '--format', '{{.NCPU}}'])
+  if (res.status === 0 && res.error === null) {
+    const parsed = Number(res.stdout.trim())
+    if (Number.isInteger(parsed) && parsed >= 1) {
+      dockerCpus = parsed
+      dockerCpusSource = 'docker'
+    }
+  }
+  const inputs = { cpus: hostCpus, dockerCpus, dockerCpusSource }
+  return { inputs, defaults: laneCaps(inputs) }
+}
+
+export function resolveLaneConcurrency(
+  detected: { inputs: LaneCapsInputs & { dockerCpusSource: 'docker' | 'host-fallback' }; defaults: LaneCaps },
+  overrides: { web?: number; ledger?: number; trezor?: number; electron?: number } = {},
+): HostLaneCapsInfo {
+  return {
+    inputs: detected.inputs,
+    defaults: detected.defaults,
+    resolved: {
+      web: overrides.web ?? detected.defaults.web,
+      ledger: overrides.ledger ?? detected.defaults.ledger,
+      trezor: overrides.trezor ?? detected.defaults.trezor,
+      electron: overrides.electron ?? detected.defaults.electron,
+    },
+  }
+}
+
+export interface SlotSemaphore {
+  readonly limit: number
+  acquire: (isAborted?: () => boolean) => Promise<(() => void) | null>
+  cancelWaiters: () => void
+  activeCount: () => number
+}
+
+export function createSlotSemaphore(limit: number): SlotSemaphore {
+  const normalizedLimit = Math.max(1, Math.floor(limit))
+  let active = 0
+  const waiters: Array<(release: (() => void) | null) => void> = []
+
+  const makeRelease = (): (() => void) => {
+    let released = false
+    return () => {
+      if (released) {
+        return
+      }
+      released = true
+      active -= 1
+      const next = waiters.shift()
+      if (next !== undefined) {
+        active += 1
+        next(makeRelease())
+      }
+    }
+  }
+
+  return {
+    limit: normalizedLimit,
+    acquire: async (isAborted) => {
+      if (isAborted?.() === true) {
+        return null
+      }
+      if (active < normalizedLimit) {
+        active += 1
+        return makeRelease()
+      }
+      return new Promise<(() => void) | null>((grant) => {
+        waiters.push(grant)
+      })
+    },
+    cancelWaiters: () => {
+      while (waiters.length > 0) {
+        const next = waiters.shift()
+        next?.(null)
+      }
+    },
+    activeCount: () => active,
+  }
+}
+
+export function usesDockerEmulator(item: Pick<PlannedRun, 'lane' | 'recipe'>): boolean {
+  return item.lane === 'ledger' || item.lane === 'trezor' || PACKAGED_EMULATOR_RECIPES.has(item.recipe)
+}
+
+export interface LowHeadroomJourney {
+  run: string
+  recipe: string
+  variant: string
+  budgetMs: number
+  elapsedMs: number
+  headroomMs: number
+  headroomPct: number
+}
+
+export function buildTrezorLaunchArgs(recipe: string, runId: string, appBundle?: string): string[] {
+  const spec = launchSpecForMappedRecipe(recipe, appBundle)
+  return ['launch', ...spec.flags, '--run', runId]
+}
+
+export const DEFAULT_TREZOR_CONCURRENCY = 2
+
 export interface RoundOptions {
   prefix: string
   outDir: string
   webConcurrency: number
   ledgerConcurrency: number
+  trezorConcurrency?: number
   electronConcurrency: number
+  laneCapsInfo?: HostLaneCapsInfo
   compareBaselinePath?: string
   onlyRecipes?: readonly string[]
   skipGates?: boolean
@@ -191,6 +418,7 @@ export interface PhaseTiming {
 export interface RoundSummaryOptions {
   webConcurrency: number
   ledgerConcurrency: number
+  trezorConcurrency?: number
   electronConcurrency: number
   onlyRecipes?: readonly string[]
   skipGates: boolean
@@ -198,6 +426,147 @@ export interface RoundSummaryOptions {
   allowPartial: boolean
   compareBaselinePath?: string
   hasInjectFlags: boolean
+}
+
+export interface StallInterval {
+  startedAtMs: number
+  endedAtMs: number
+  durationMs: number
+}
+
+export interface StallProbe {
+  start: () => void
+  stop: () => void
+  isStalled: () => boolean
+  intervals: () => readonly StallInterval[]
+  overlaps: (startMs: number, endMs: number) => boolean
+  waitForAdmission: (maxHoldMs?: number) => Promise<number>
+}
+
+export interface StallProbeOptions {
+  intervalMs?: number
+  thresholdMs?: number
+  now?: () => number
+  spawnProbe?: () => Promise<void>
+}
+
+export function createStallProbe(options: StallProbeOptions = {}): StallProbe {
+  const intervalMs = options.intervalMs ?? 1_000
+  const thresholdMs = options.thresholdMs ?? 10_000
+  const now = options.now ?? ((): number => Date.now())
+  const spawnProbe =
+    options.spawnProbe ??
+    (async (): Promise<void> => {
+      await runAsync('/usr/bin/true', [], { env: ChildEnv.with(), detached: false, timeoutMs: 30_000 })
+    })
+
+  const recorded: StallInterval[] = []
+  let running = false
+  let inFlight = false
+  let tickTimer: NodeJS.Timeout | undefined
+  let stallTimer: NodeJS.Timeout | undefined
+  let activeStallStartMs: number | null = null
+  const waiters = new Set<() => void>()
+
+  const wakeWaiters = (): void => {
+    for (const wake of [...waiters]) {
+      waiters.delete(wake)
+      wake()
+    }
+  }
+
+  const closeActiveStall = (): void => {
+    if (stallTimer !== undefined) {
+      clearTimeout(stallTimer)
+      stallTimer = undefined
+    }
+    if (activeStallStartMs !== null) {
+      const endedAtMs = now()
+      recorded.push({
+        startedAtMs: activeStallStartMs,
+        endedAtMs,
+        durationMs: Math.max(0, endedAtMs - activeStallStartMs),
+      })
+      activeStallStartMs = null
+      wakeWaiters()
+    }
+  }
+
+  const scheduleNext = (): void => {
+    if (!running || tickTimer !== undefined) {
+      return
+    }
+    tickTimer = setTimeout(() => {
+      tickTimer = undefined
+      void runTick()
+    }, intervalMs)
+  }
+
+  const runTick = async (): Promise<void> => {
+    if (!running || inFlight) {
+      return
+    }
+    inFlight = true
+    const probeStartMs = now()
+    stallTimer = setTimeout(() => {
+      stallTimer = undefined
+      if (inFlight && activeStallStartMs === null) {
+        activeStallStartMs = probeStartMs
+      }
+    }, thresholdMs)
+    try {
+      await spawnProbe()
+    } catch {
+      void probeStartMs
+    } finally {
+      inFlight = false
+      closeActiveStall()
+      scheduleNext()
+    }
+  }
+
+  return {
+    start: () => {
+      if (running) {
+        return
+      }
+      running = true
+      void runTick()
+    },
+    stop: () => {
+      running = false
+      if (tickTimer !== undefined) {
+        clearTimeout(tickTimer)
+        tickTimer = undefined
+      }
+      closeActiveStall()
+      wakeWaiters()
+    },
+    isStalled: () => activeStallStartMs !== null,
+    intervals: () => [...recorded],
+    overlaps: (startMs, endMs) => {
+      if (activeStallStartMs !== null && activeStallStartMs <= endMs) {
+        return true
+      }
+      return recorded.some((interval) => interval.startedAtMs <= endMs && interval.endedAtMs >= startMs)
+    },
+    waitForAdmission: async (maxHoldMs = 60_000): Promise<number> => {
+      if (activeStallStartMs === null) {
+        return 0
+      }
+      const holdStart = now()
+      await new Promise<void>((done) => {
+        const wake = (): void => {
+          clearTimeout(timer)
+          waiters.delete(wake)
+          done()
+        }
+        const timer = setTimeout(wake, maxHoldMs)
+        waiters.add(wake)
+      })
+      return Math.max(0, now() - holdStart)
+    },
+  }
 }
 
 export interface RoundSummary {
@@ -222,6 +591,13 @@ export interface RoundSummary {
   leftovers: LeftoversAuditResult
   stamps: RoundStampPair
   parityFailures: string[]
+  pendingCoverage: string[]
+  hostStalls?: StallInterval[]
+  totalHelperSpawns?: number
+  spawnsPerSecond?: number
+  loadAvgAtJourneyStarts?: number[]
+  lowHeadroomJourneys?: LowHeadroomJourney[]
+  laneCaps?: HostLaneCapsInfo
 }
 
 function utcNow(): string {
@@ -234,9 +610,10 @@ interface ScopedProdDiffResult {
 }
 
 export function readScopedProdDiff(root = REPO_ROOT): ScopedProdDiffResult {
-  const tracked = runCommandResult('git', ['diff', '--name-only', 'origin/main', '--', ...PROD_SCOPE_PATHS], {
+  const tracked = runCommandResult('git', ['diff', '--name-only', 'origin/main', '--', ...PROD_SCOPE_PATHSPECS], {
     cwd: root,
     env: ChildEnv.with(),
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
   })
   if (tracked.error !== null || tracked.status !== 0) {
     return {
@@ -244,10 +621,15 @@ export function readScopedProdDiff(root = REPO_ROOT): ScopedProdDiffResult {
       error: `git diff origin/main failed (status=${String(tracked.status)}): ${tracked.error ?? tracked.stderr.trim()}`,
     }
   }
-  const untracked = runCommandResult('git', ['ls-files', '--others', '--exclude-standard', '--', ...PROD_SCOPE_PATHS], {
-    cwd: root,
-    env: ChildEnv.with(),
-  })
+  const untracked = runCommandResult(
+    'git',
+    ['ls-files', '--others', '--exclude-standard', '--', ...PROD_SCOPE_PATHSPECS],
+    {
+      cwd: root,
+      env: ChildEnv.with(),
+      timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
+    },
+  )
   if (untracked.error !== null || untracked.status !== 0) {
     return {
       files: [],
@@ -279,7 +661,7 @@ function listBccVerifyContainers(
   const result = runCommandResult(
     'docker',
     ['ps', '-a', '--filter', `name=${filterPrefix}`, '--format', '{{.Names}}'],
-    { cwd: REPO_ROOT, env: verifyHelperEnv(dockerEnvOverride) },
+    { cwd: REPO_ROOT, env: verifyHelperEnv(dockerEnvOverride), timeoutMs: AUDIT_COMMAND_TIMEOUT_MS },
   )
   if (result.error !== null || result.status !== 0) {
     return {
@@ -476,7 +858,7 @@ export function parseVitestReport(jsonFile: string): ParsedVitestReport {
   }
 }
 
-interface RunRetryState {
+export interface RunRetryState {
   retried: boolean
   retryNote?: string
 }
@@ -491,8 +873,133 @@ interface SignalShutdownState {
 
 interface ChildTracker {
   track: (child: ChildProcess, name: string) => void
-  onBrowser: (browser: Browser) => void
+  onBrowser: (browser: Browser, handle?: CloseableBrowser) => void
   onBrowserClosed: (browser: Browser) => void
+}
+
+export const PACKAGING_DEP_PREFIXES = ['desktop', 'start9', 'start9/runtime'] as const
+export type PackagingDepPrefix = (typeof PACKAGING_DEP_PREFIXES)[number]
+export const PACKAGING_LOCK_STAMP_NAME = '.bcc-lock-sha256'
+
+export interface PackagingDepCommandResult {
+  code: number | null
+  timedOut: boolean
+}
+
+export interface EnsurePackagingDepsOptions {
+  repoRoot?: string
+  outDir: string
+  prefixes?: readonly string[]
+  tracker?: ChildTracker
+  isAborted?: () => boolean
+  runInstall?: (prefix: string, logFile: string) => Promise<PackagingDepCommandResult>
+}
+
+export interface EnsurePackagingDepsOutcome {
+  installed: string[]
+  reused: string[]
+  logFile: string
+}
+
+function sha256FileHex(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+export async function ensurePackagingDependencies(
+  options: EnsurePackagingDepsOptions,
+): Promise<EnsurePackagingDepsOutcome> {
+  const repoRoot = options.repoRoot ?? REPO_ROOT
+  const prefixes = options.prefixes ?? PACKAGING_DEP_PREFIXES
+  const logFile = join(options.outDir, 'packaging-deps.log')
+  const installed: string[] = []
+  const reused: string[] = []
+  mkdirSync(options.outDir, { recursive: true })
+  writeFileSync(logFile, `${utcNow()} ensurePackagingDependencies (${prefixes.join(', ')})\n`)
+
+  for (const prefix of prefixes) {
+    if (options.isAborted?.() === true) {
+      appendFileSync(logFile, `${utcNow()} aborted before ${prefix}\n`)
+      break
+    }
+    const prefixDir = join(repoRoot, prefix)
+    const lockFile = join(prefixDir, 'package-lock.json')
+    if (!existsSync(lockFile)) {
+      const msg = `Packaging dependency install failed for ${prefix}: missing ${lockFile}`
+      appendFileSync(logFile, `${utcNow()} ${msg}\n`)
+      throw new Error(msg)
+    }
+    const lockHash = sha256FileHex(lockFile)
+    const nodeModulesDir = join(prefixDir, 'node_modules')
+    const stampFile = join(nodeModulesDir, PACKAGING_LOCK_STAMP_NAME)
+    const canReuse =
+      existsSync(nodeModulesDir) &&
+      statSync(nodeModulesDir).isDirectory() &&
+      existsSync(stampFile) &&
+      readFileSync(stampFile, 'utf8').trim() === lockHash
+
+    if (canReuse) {
+      reused.push(prefix)
+      appendFileSync(logFile, `${utcNow()} Reusing ${prefix}/node_modules (matches package-lock.json)\n`)
+      continue
+    }
+
+    appendFileSync(logFile, `${utcNow()} npm ci --prefix ${prefix} --ignore-scripts\n`)
+    const res =
+      options.runInstall !== undefined
+        ? await options.runInstall(prefix, logFile)
+        : await runToFileAsync('npm', ['ci', '--prefix', prefix, '--ignore-scripts'], {
+            cwd: repoRoot,
+            env: verifyHelperEnv({ NO_COLOR: '1', CI: '1' }),
+            logFile,
+            timeoutMs: 300_000,
+            onSpawn: (child) => {
+              options.tracker?.track(child, `packaging-deps-${prefix.replace(/\//g, '-')}`)
+            },
+          })
+    appendFileSync(logFile, `${utcNow()} ${prefix} exit ${String(res.code)} timedOut=${String(res.timedOut)}\n`)
+    if (res.timedOut || res.code !== 0) {
+      const detail = res.timedOut ? 'timed out' : `exit ${String(res.code)}`
+      throw new Error(`Packaging dependency install failed for ${prefix} (${detail}; see ${logFile})`)
+    }
+    if (!existsSync(nodeModulesDir) || !statSync(nodeModulesDir).isDirectory()) {
+      throw new Error(`Packaging dependency install failed for ${prefix}: ${nodeModulesDir} missing after npm ci`)
+    }
+    writeFileSync(stampFile, lockHash)
+    installed.push(prefix)
+  }
+
+  return { installed, reused, logFile }
+}
+
+export interface Phase1aGatesCallbacks {
+  ensureDeps: () => Promise<void>
+  isAborted?: () => boolean
+  runFormat: () => Promise<GateOutcome>
+  runOxlint: () => Promise<GateOutcome>
+  runLint: () => Promise<GateOutcome>
+  runCheck: () => Promise<GateOutcome>
+  runRoutes: () => Promise<GateOutcome>
+  warmWebCache: () => Promise<void>
+  prepareHelpers: () => Promise<void>
+}
+
+export async function runPhase1aGates(
+  callbacks: Phase1aGatesCallbacks,
+): Promise<[GateOutcome, GateOutcome, GateOutcome, GateOutcome, GateOutcome] | null> {
+  await callbacks.ensureDeps()
+  if (callbacks.isAborted?.() === true) {
+    return null
+  }
+  const [format, oxlint, lint, check, routes] = await Promise.all([
+    callbacks.runFormat(),
+    callbacks.runOxlint(),
+    callbacks.runLint(),
+    callbacks.runCheck(),
+    callbacks.runRoutes(),
+    callbacks.warmWebCache(),
+    callbacks.prepareHelpers(),
+  ])
+  return [format, oxlint, lint, check, routes]
 }
 
 async function runGate(
@@ -846,7 +1353,10 @@ export function createLiveStageState(): LiveStageState {
 }
 
 function readProcessTreeSnapshot(): ProcessTreeSnapshot {
-  const psRes = runCommandResult('ps', ['-axo', 'pid=,ppid=,pgid='], { env: ChildEnv.with() })
+  const psRes = runCommandResult('ps', ['-axo', 'pid=,ppid=,pgid='], {
+    env: ChildEnv.with(),
+    timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+  })
   if (psRes.error !== null || psRes.status !== 0) {
     return { ok: false, detail: `ps failed (status=${String(psRes.status)}): ${psRes.error ?? psRes.stderr.trim()}` }
   }
@@ -966,7 +1476,8 @@ function discoverLiveTmpRuns(tmpRoot: string): LiveRunEntry[] {
 function defaultRunLiveCleanup(runId: string, parentTmp: string): LiveStageCommandOutcome {
   const res = runCommandResult(HELPER_BIN, ['cleanup', '--run', runId], {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv({ TMPDIR: parentTmp }),
+    env: verifyCliHelperEnv({ TMPDIR: parentTmp }),
+    timeoutMs: 120_000,
   })
   return {
     status: res.status,
@@ -1216,10 +1727,33 @@ async function stopLiveStageCleanly(liveStage: LiveStageState): Promise<LiveTear
   return teardownLiveStage(liveStage, { reason: 'interrupt' })
 }
 
+async function warmTrezorCache(logFile: string): Promise<void> {
+  const daemon = captureDockerDaemon()
+  if (daemon.isErr()) {
+    appendFileSync(logFile, `${utcNow()} Trezor warm-up skipped: ${daemon.unwrapErr()}\n`)
+    return
+  }
+  const arch = trezorDockerArch(daemon.unwrap())
+  if (arch.isErr()) {
+    appendFileSync(logFile, `${utcNow()} Trezor warm-up skipped: ${arch.unwrapErr()}\n`)
+    return
+  }
+  const cacheDir = trezorEmuCacheDir()
+  const log = (line: string): void => {
+    appendFileSync(logFile, `${utcNow()} [trezor-warm] ${line}\n`)
+  }
+  await ensureTrezorRuntimeImage({ cacheDir, arch: arch.unwrap(), daemon: daemon.unwrap(), log })
+  for (const model of TREZOR_MODELS) {
+    await ensureTrezorEmu({ cacheDir, arch: arch.unwrap(), model, log })
+  }
+}
+
 async function runLiveSpeculos(outDir: string, liveStage: LiveStageState): Promise<LiveSuiteOutcome> {
   const logFile = join(outDir, 'live.log')
   const jsonFile = join(outDir, 'live.json')
   const liveTmpRoot = mkdtempSync(join(tmpdir(), 'bcc-verify-live-'))
+  writeFileSync(logFile, `${utcNow()} warming Trezor runtime image and binary cache\n`)
+  await warmTrezorCache(logFile)
   const baseline = listBccVerifyContainers('bcc-verify')
   const t0 = Date.now()
   liveStage.started = true
@@ -1232,9 +1766,9 @@ async function runLiveSpeculos(outDir: string, liveStage: LiveStageState): Promi
   liveStage.baselineAuditError = baseline.error
   liveStage.teardownPromise = null
   liveStage.teardownResult = null
-  writeFileSync(
+  appendFileSync(
     logFile,
-    `${utcNow()} BCC_VERIFY_EMULATOR_TESTS=1 corepack pnpm exec vitest run --root tools/verify emulators/ledger-integration.test.ts\n`,
+    `${utcNow()} BCC_VERIFY_EMULATOR_TESTS=1 corepack pnpm exec vitest run --root tools/verify emulators/ledger-integration.test.ts emulators/trezor-integration.test.ts\n`,
   )
   const timeoutState: LiveTimeoutState = { timedOut: false }
   const timeoutHandle = setTimeout(() => {
@@ -1253,6 +1787,7 @@ async function runLiveSpeculos(outDir: string, liveStage: LiveStageState): Promi
         '--root',
         'tools/verify',
         'emulators/ledger-integration.test.ts',
+        'emulators/trezor-integration.test.ts',
         '--reporter=default',
         '--reporter=json',
         `--outputFile.json=${jsonFile}`,
@@ -1266,7 +1801,7 @@ async function runLiveSpeculos(outDir: string, liveStage: LiveStageState): Promi
           if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
             const startedAt = processStartTime(child.pid)
             if (startedAt !== null) {
-              liveStage.recorded = { name: 'live-speculos', pid: child.pid, startedAt }
+              liveStage.recorded = { name: 'live-emulators', pid: child.pid, startedAt }
             }
           }
           child.once('close', () => {
@@ -1307,8 +1842,25 @@ async function runLiveSpeculos(outDir: string, liveStage: LiveStageState): Promi
   }
 }
 
+export type RecordedPidStarts = Map<number, Set<string>>
+export type ReadonlyRecordedPidStarts = ReadonlyMap<number, ReadonlySet<string>>
+
+export function recordPidStart(acc: RecordedPidStarts, pid: number, startedAt: string): void {
+  const trimmed = startedAt.trim()
+  if (trimmed === '') {
+    return
+  }
+  const existing = acc.get(pid)
+  if (existing !== undefined) {
+    existing.add(trimmed)
+  } else {
+    acc.set(pid, new Set([trimmed]))
+  }
+}
+
 interface TrackedRunResources {
   recordedProcesses: Map<string, RecordedProcess>
+  pidStarts: RecordedPidStarts
   leaderPids: Set<number>
   ports: Set<number>
   seenBuildTrees: Set<string>
@@ -1317,10 +1869,16 @@ interface TrackedRunResources {
 function createTrackedRunResources(): TrackedRunResources {
   return {
     recordedProcesses: new Map(),
+    pidStarts: new Map(),
     leaderPids: new Set(),
     ports: new Set(),
     seenBuildTrees: new Set(),
   }
+}
+
+function recordLeaderProcess(acc: TrackedRunResources, proc: { pid: number; startedAt: string }): void {
+  acc.leaderPids.add(proc.pid)
+  recordPidStart(acc.pidStarts, proc.pid, proc.startedAt)
 }
 
 function captureRunResourcesInto(runId: string, acc: TrackedRunResources, log?: (line: string) => void): void {
@@ -1330,6 +1888,7 @@ function captureRunResourcesInto(runId: string, acc: TrackedRunResources, log?: 
     if (procsRes.status === 'ok') {
       for (const proc of procsRes.value) {
         acc.recordedProcesses.set(`${proc.pid}:${proc.startedAt}`, proc)
+        recordPidStart(acc.pidStarts, proc.pid, proc.startedAt)
         acc.leaderPids.add(proc.pid)
       }
     }
@@ -1340,8 +1899,8 @@ function captureRunResourcesInto(runId: string, acc: TrackedRunResources, log?: 
     const state = readJsonOrThrow(readRunState(paths))
     if (state !== null) {
       acc.seenBuildTrees.add(state.build.tree)
-      acc.leaderPids.add(state.sentinel.pid)
-      acc.leaderPids.add(state.fakes.pid)
+      recordLeaderProcess(acc, state.sentinel)
+      recordLeaderProcess(acc, state.fakes)
       acc.ports.add(state.sentinel.port)
       acc.ports.add(state.fakes.electrumPort)
       acc.ports.add(state.fakes.mempoolPort)
@@ -1351,7 +1910,7 @@ function captureRunResourcesInto(runId: string, acc: TrackedRunResources, log?: 
       for (const emulator of state.emulators ?? []) {
         acc.ports.add(emulator.apiPort)
         if (emulator.bridge !== undefined) {
-          acc.leaderPids.add(emulator.bridge.pid)
+          recordLeaderProcess(acc, emulator.bridge)
           acc.ports.add(emulator.bridge.port)
           acc.ports.add(emulator.bridge.controlPort)
         }
@@ -1385,7 +1944,7 @@ export function auditPerRunCleanup(
   const survivors = recordedProcesses.filter((proc) => isOurProcess(proc)).map((proc) => proc.pid)
 
   const leaderSet = new Set(leaderPids)
-  const listenersResult = strictListeningPidsByPort()
+  const listenersResult = strictListeningPidsByPort(AUDIT_COMMAND_TIMEOUT_MS)
   const ownListeningPorts: number[] = []
   if (listenersResult.isErr()) {
     errors.push(listenersResult.unwrapErr())
@@ -1424,31 +1983,133 @@ export function auditPerRunCleanup(
   return { clean, detail, errors }
 }
 
-function watchdogTimeoutFor(recipe: string): number {
-  if (recipe === 'add-ledger' || recipe === 'manual-flex' || recipe === 'manual-nanosp') {
-    return 300_000
+const DEFAULT_JOURNEY_CEILING_MS = 180_000
+
+export const RECIPE_CEILING_MS = {
+  'account-detail': DEFAULT_JOURNEY_CEILING_MS,
+  'account-detail-more': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-archive': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-archive-offline': 240_000,
+  'accounts-empty': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-list': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-no-price': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-rename': DEFAULT_JOURNEY_CEILING_MS,
+  'accounts-sync-electrum': 240_000,
+  'acknowledged-uncertain': DEFAULT_JOURNEY_CEILING_MS,
+  'add-account-chooser': DEFAULT_JOURNEY_CEILING_MS,
+  'add-bitkey': DEFAULT_JOURNEY_CEILING_MS,
+  'add-etf-holding': DEFAULT_JOURNEY_CEILING_MS,
+  'add-ledger': 360_000,
+  'add-manual-holding': DEFAULT_JOURNEY_CEILING_MS,
+  'add-track-xpub': DEFAULT_JOURNEY_CEILING_MS,
+  'app-shell': DEFAULT_JOURNEY_CEILING_MS,
+  'desktop-shell': DEFAULT_JOURNEY_CEILING_MS,
+  'desktop-web-shutdown': DEFAULT_JOURNEY_CEILING_MS,
+  'duplicate-launch': DEFAULT_JOURNEY_CEILING_MS,
+  'hardware-test-page': DEFAULT_JOURNEY_CEILING_MS,
+  'hardware-test-page-trezor': DEFAULT_JOURNEY_CEILING_MS,
+  'add-trezor': 600_000,
+  'help-link': DEFAULT_JOURNEY_CEILING_MS,
+  'home-empty-states': DEFAULT_JOURNEY_CEILING_MS,
+  'home-no-price': DEFAULT_JOURNEY_CEILING_MS,
+  'home-price-chart': DEFAULT_JOURNEY_CEILING_MS,
+  'home-price-chart-error': DEFAULT_JOURNEY_CEILING_MS,
+  'home-recent-statements': DEFAULT_JOURNEY_CEILING_MS,
+  'home-summary': DEFAULT_JOURNEY_CEILING_MS,
+  'home-sync-electrum': 240_000,
+  'interrupt-launch': DEFAULT_JOURNEY_CEILING_MS,
+  'killed-bridge': DEFAULT_JOURNEY_CEILING_MS,
+  lifecycle: DEFAULT_JOURNEY_CEILING_MS,
+  'manual-flex': 300_000,
+  'manual-nanosp': 300_000,
+  'multisig-create': DEFAULT_JOURNEY_CEILING_MS,
+  'multisig-verify-trezor': 300_000,
+  'not-found': DEFAULT_JOURNEY_CEILING_MS,
+  'notices-dismiss': DEFAULT_JOURNEY_CEILING_MS,
+  'notices-public-server': DEFAULT_JOURNEY_CEILING_MS,
+  'notices-release': DEFAULT_JOURNEY_CEILING_MS,
+  onboarding: DEFAULT_JOURNEY_CEILING_MS,
+  'onboarding-server-own-node': DEFAULT_JOURNEY_CEILING_MS,
+  'onboarding-server-public': DEFAULT_JOURNEY_CEILING_MS,
+  'onboarding-server-tor': 240_000,
+  'packaged-smoke': 270_000,
+  'packaged-sign-trezor': 300_000,
+  'packaged-sign-ledger': 300_000,
+  'pending-claim-resume': DEFAULT_JOURNEY_CEILING_MS,
+  'pin-lock': 240_000,
+  'pin-reset': DEFAULT_JOURNEY_CEILING_MS,
+  'portfolio-filter': DEFAULT_JOURNEY_CEILING_MS,
+  'portfolio-history': DEFAULT_JOURNEY_CEILING_MS,
+  'portfolio-monthly': DEFAULT_JOURNEY_CEILING_MS,
+  'quarantine-cleanup': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-electrum': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-electrum-tor': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-name': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-price': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-price-last-known': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-security': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-statement-source': DEFAULT_JOURNEY_CEILING_MS,
+  'stale-process': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-details': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-details-failed': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-form': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-generate-options': DEFAULT_JOURNEY_CEILING_MS,
+  'statement-pdf-download': DEFAULT_JOURNEY_CEILING_MS,
+  statements: DEFAULT_JOURNEY_CEILING_MS,
+  'statements-empty': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-failed': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-list': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-list-empty': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-list-pending': DEFAULT_JOURNEY_CEILING_MS,
+  'statements-slow': DEFAULT_JOURNEY_CEILING_MS,
+  'unconfirmed-stop': DEFAULT_JOURNEY_CEILING_MS,
+} as const satisfies Readonly<Record<string, number>>
+
+const RECIPE_CEILING_MAP = new Map<string, number>(Object.entries(RECIPE_CEILING_MS))
+
+export const ADD_LEDGER_WATCHDOG_MS = RECIPE_CEILING_MS['add-ledger']
+
+export function watchdogTimeoutFor(recipe: string): number {
+  const ceiling = RECIPE_CEILING_MAP.get(recipe)
+  if (ceiling === undefined) {
+    throw new Error(`No journey ceiling entry in RECIPE_CEILING_MS for recipe "${recipe}"`)
   }
-  if (recipe === 'pin-lock' || recipe === 'onboarding-server-tor' || recipe === 'packaged-smoke') {
-    return 240_000
-  }
-  return 180_000
+  return ceiling
 }
 
 interface WatchdogState {
   timedOut: boolean
+  disarmed: boolean
   cleanup: Promise<void> | null
+}
+
+export interface WatchdogControl {
+  disarm: () => void
 }
 
 export async function withWatchdog<T>(
   ms: number,
   label: string,
-  work: () => Promise<T>,
+  work: (control: WatchdogControl) => Promise<T>,
   onTimeout?: () => Promise<void>,
 ): Promise<T> {
   let timer: NodeJS.Timeout | undefined
-  const state: WatchdogState = { timedOut: false, cleanup: null }
+  const state: WatchdogState = { timedOut: false, disarmed: false, cleanup: null }
+  const disarm = (): void => {
+    if (state.timedOut || state.disarmed) {
+      return
+    }
+    state.disarmed = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
+      if (state.disarmed) {
+        return
+      }
       state.timedOut = true
       const cleanup = (async (): Promise<void> => {
         try {
@@ -1464,7 +2125,7 @@ export async function withWatchdog<T>(
     }, ms)
   })
   try {
-    const value = await Promise.race([work(), timeout])
+    const value = await Promise.race([work({ disarm }), timeout])
     if (state.timedOut) {
       await state.cleanup
       throw new Error(`Watchdog timed out after ${ms}ms on ${label}`)
@@ -1481,6 +2142,138 @@ export async function withWatchdog<T>(
       clearTimeout(timer)
     }
   }
+}
+
+export const SHARED_BROWSER_CLOSE_TIMEOUT_MS = 5_000
+
+export interface CloseableBrowser {
+  close: () => Promise<void>
+  pid: number | null
+  kill?: (signal: NodeJS.Signals) => boolean
+}
+
+export interface ManagedBrowser extends CloseableBrowser {
+  browser: Browser
+}
+
+export function resolveChromiumExecutablePath(): string | undefined {
+  if (existsSync(CHROME_EXECUTABLE)) {
+    return CHROME_EXECUTABLE
+  }
+  const bundled = chromium.executablePath()
+  if (bundled !== '' && existsSync(bundled)) {
+    return bundled
+  }
+  return undefined
+}
+
+export async function launchManagedChromium(): Promise<ManagedBrowser> {
+  const executablePath = resolveChromiumExecutablePath()
+  const launchOptions: Parameters<typeof chromium.launchServer>[0] = {
+    headless: true,
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
+    args: [
+      '--disable-background-networking',
+      '--no-first-run',
+      '--host-resolver-rules=MAP trezor.io ~NOTFOUND, MAP *.trezor.io ~NOTFOUND',
+    ],
+  }
+  if (executablePath !== undefined) {
+    launchOptions.executablePath = executablePath
+  }
+  const server = await chromium.launchServer(launchOptions)
+  const proc = server.process()
+  const pid = proc.pid ?? null
+  try {
+    const browser = await chromium.connect(server.wsEndpoint())
+    return {
+      browser,
+      pid,
+      close: async () => {
+        await browser.close().catch(() => {})
+        await server.close().catch(() => {})
+      },
+      kill: (signal) => proc.kill(signal),
+    }
+  } catch (error) {
+    await server.close().catch(() => {})
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      void pid
+    }
+    throw error
+  }
+}
+
+export interface BrowserCloseOutcome {
+  timedOut: boolean
+  killedPid: number | null
+  signalSent: boolean
+}
+
+export async function closeBrowserBounded(
+  target: CloseableBrowser,
+  options: {
+    timeoutMs?: number
+    log?: (line: string) => void
+    killProcess?: (pid: number, signal: NodeJS.Signals) => void
+  } = {},
+): Promise<BrowserCloseOutcome> {
+  const timeoutMs = options.timeoutMs ?? SHARED_BROWSER_CLOSE_TIMEOUT_MS
+  let timer: NodeJS.Timeout | undefined
+  const closePromise = target
+    .close()
+    .catch(() => {})
+    .then(() => 'closed' as const)
+  const timeoutPromise = new Promise<'timeout'>((done) => {
+    timer = setTimeout(() => {
+      done('timeout')
+    }, timeoutMs)
+  })
+  let outcome: 'closed' | 'timeout'
+  try {
+    outcome = await Promise.race([closePromise, timeoutPromise])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+  if (outcome === 'closed') {
+    return { timedOut: false, killedPid: null, signalSent: false }
+  }
+  const pid = target.pid
+  let signalSent = false
+  if (pid !== null) {
+    try {
+      if (options.killProcess !== undefined) {
+        options.killProcess(pid, 'SIGKILL')
+      } else {
+        process.kill(pid, 'SIGKILL')
+      }
+      signalSent = true
+    } catch {
+      try {
+        signalSent = target.kill?.('SIGKILL') === true
+      } catch {
+        signalSent = false
+      }
+    }
+  } else if (target.kill !== undefined) {
+    try {
+      signalSent = target.kill('SIGKILL')
+    } catch {
+      signalSent = false
+    }
+  }
+  if (signalSent) {
+    options.log?.(`Browser close timed out after ${timeoutMs}ms; sent SIGKILL to PID ${String(pid)}`)
+  } else {
+    options.log?.(`Browser close timed out after ${timeoutMs}ms; unable to SIGKILL (PID ${String(pid)})`)
+  }
+  return { timedOut: true, killedPid: signalSent ? pid : null, signalSent }
 }
 
 interface EvidenceCheckResult {
@@ -1503,7 +2296,8 @@ function verifyRunEvidence(entry: RunLedgerEntry, mappedSet: ReadonlySet<string>
       return { ok: false, detail: `Invalid smoke.json in ${runDir}` }
     }
     const smoke = parsed.unwrap()
-    const stepOk = smoke.steps[smoke.steps.length - 1]?.detail.includes('0 survivors, 0 open ports') ?? false
+    const lastStepDetail = smoke.steps[smoke.steps.length - 1]?.detail
+    const stepOk = lastStepDetail !== undefined && isCleanShutdownStepDetail(lastStepDetail)
     if (smoke.status !== 'pass' || !smoke.cleanedUp || !stepOk) {
       return { ok: false, detail: `smoke.json did not pass cleanliness contract in ${runDir}` }
     }
@@ -1573,6 +2367,44 @@ function verifyRunEvidence(entry: RunLedgerEntry, mappedSet: ReadonlySet<string>
   return { ok: true, detail: 'evidence verified' }
 }
 
+export interface AdmissionResult {
+  aborted: boolean
+  heldMs: number
+}
+
+export async function awaitLaneAdmission(
+  stallProbe: StallProbe | undefined,
+  isAborted: () => boolean,
+  maxHoldMs = 60_000,
+): Promise<AdmissionResult> {
+  if (isAborted()) {
+    return { aborted: true, heldMs: 0 }
+  }
+  if (stallProbe === undefined) {
+    return { aborted: false, heldMs: 0 }
+  }
+  const heldMs = await stallProbe.waitForAdmission(maxHoldMs)
+  return { aborted: isAborted(), heldMs }
+}
+
+export function initializeJourneyLog(
+  logFile: string,
+  runId: string,
+  recipe: string,
+  variant: string,
+  lane: RoundLane,
+  loadAvg1m: number,
+  admissionHoldMs = 0,
+): void {
+  const lines = [
+    `${utcNow()} START ${runId} recipe=${recipe} variant=${variant} lane=${lane} load1m=${loadAvg1m.toFixed(2)}`,
+  ]
+  if (admissionHoldMs > 0) {
+    lines.push(`${utcNow()} ADMISSION HOLD: waited ${admissionHoldMs}ms for host stall probe before starting ${runId}`)
+  }
+  writeFileSync(logFile, `${lines.join('\n')}\n`)
+}
+
 async function executePlannedRun(
   planned: PlannedRun,
   options: RoundOptions,
@@ -1581,17 +2413,20 @@ async function executePlannedRun(
   sharedBrowser: Browser | undefined,
   startedRunIds: Set<string>,
   allPorts: Set<number>,
-  allPids: Set<number>,
+  allPids: RecordedPidStarts,
   abortRef: AbortState,
   tracker: ChildTracker,
   mappedSet: ReadonlySet<string>,
+  stallProbe?: StallProbe,
+  admissionHoldMs = 0,
 ): Promise<RunLedgerEntry> {
   const { runId, recipe, variant, phase, lane } = planned
   const logFile = join(options.outDir, `w${planned.index}.log`)
   const log = (line: string): void => {
     appendFileSync(logFile, `${utcNow()} ${line}\n`)
   }
-  writeFileSync(logFile, `${utcNow()} START ${runId} recipe=${recipe} variant=${variant} lane=${lane}\n`)
+  const loadAvg1m = Number((loadavg()[0] ?? 0).toFixed(2))
+  initializeJourneyLog(logFile, runId, recipe, variant, lane, loadAvg1m, admissionHoldMs)
   const paths = runPaths(runId)
   if (existsSync(paths.runDir) || existsSync(join(EVIDENCE_ROOT, runId))) {
     throw new Error(`Run ID ${runId} is not fresh (already exists)`)
@@ -1606,12 +2441,25 @@ async function executePlannedRun(
   let releaseTraceOk: boolean | undefined
   const retryState: RunRetryState = { retried: false }
   let cleanupClean = false
+  let journeyHelperSpawns = 0
   const tracked = createTrackedRunResources()
   const runGroups = new Map<number, RecordedProcess>()
-  const stopRunGroups = async (): Promise<void> => {
+  const stopRunGroups = async (logInFlight = false): Promise<void> => {
     const groups = [...runGroups.values()]
     runGroups.clear()
     if (groups.length > 0) {
+      if (logInFlight) {
+        for (const group of groups) {
+          const ps = runCommandResult('ps', ['-o', 'pid=,etime=,command=', '-g', String(group.pid)], {
+            env: ChildEnv.with(),
+            timeoutMs: PROBE_COMMAND_TIMEOUT_MS,
+          })
+          const detail = ps.stdout.trim()
+          if (detail !== '') {
+            log(`In-flight children of ${group.name} (PGID ${group.pid}):\n${detail}`)
+          }
+        }
+      }
       await stopRecordedGroups(groups, stopProcess, { confirmMs: 1_500 }).catch(() => {})
     }
   }
@@ -1631,11 +2479,15 @@ async function executePlannedRun(
     })
   }
   const runWatchdogMs = options.injectWatchdogMs ?? watchdogTimeoutFor(recipe)
-  const helperOpts = (timeoutMs = runWatchdogMs): HelperCallOptions => ({
-    timeoutMs: Math.min(timeoutMs, runWatchdogMs),
+  const journeyStartedAtMs = Date.now()
+  const budgetTracker = { startedAtMs: journeyStartedAtMs, budgetMs: runWatchdogMs }
+  const helperOpts = (explicitTimeoutMs?: number): HelperCallOptions => ({
+    timeoutMs: explicitTimeoutMs !== undefined ? Math.min(explicitTimeoutMs, runWatchdogMs) : undefined,
+    maxTimeoutMs: runWatchdogMs,
     log,
     onSpawn,
     logOutput: MANUAL_CLI_TRANSCRIPT_RECIPES.has(recipe),
+    budgetTracker,
   })
   const snapshotRun = (): void => {
     captureRunResourcesInto(runId, tracked, log)
@@ -1645,7 +2497,7 @@ async function executePlannedRun(
     await withWatchdog(
       runWatchdogMs,
       `${runId} ${recipe}`,
-      async () => {
+      async ({ disarm }) => {
         if (options.injectFailRecipe === recipe) {
           throw new Error(`Injected failure for negative test on ${recipe}`)
         }
@@ -1654,16 +2506,20 @@ async function executePlannedRun(
           if (existsSync(appBundle)) {
             smokeArgs.push('--app', appBundle)
           }
-          const smokeOut = await runHelperChecked(smokeArgs, helperOpts(240_000))
-          log(smokeOut.trim())
           const smokeJsonPath = join(EVIDENCE_ROOT, runId, 'smoke.json')
-          const parsed = parseUnknown(SmokeJsonSchema, JSON.parse(readFileSync(smokeJsonPath, 'utf8')))
+          let smoke: z.infer<typeof SmokeJsonSchema> | null = null
+          try {
+            const smokeOut = await runHelperChecked(smokeArgs, helperOpts(270_000))
+            log(smokeOut.trim())
+          } finally {
+            smoke = applySmokeJsonFileToRetryState(smokeJsonPath, retryState)
+          }
+          const lastStepDetail = smoke?.steps[smoke.steps.length - 1]?.detail
           const okSmoke =
-            parsed.isOk() &&
-            parsed.unwrap().status === 'pass' &&
-            parsed.unwrap().cleanedUp &&
-            (parsed.unwrap().steps[parsed.unwrap().steps.length - 1]?.detail.includes('0 survivors, 0 open ports') ??
-              false)
+            smoke?.status === 'pass' &&
+            smoke.cleanedUp &&
+            lastStepDetail !== undefined &&
+            isCleanShutdownStepDetail(lastStepDetail)
           smokeClean = okSmoke
           doctorPassed = okSmoke
           if (!okSmoke) {
@@ -1692,7 +2548,7 @@ async function executePlannedRun(
           recipe === 'quarantine-cleanup' ||
           LEDGER_MAPPED_RECIPES.has(recipe)
         ) {
-          const model = variant === 'nanosp' || recipe === 'manual-nanosp' ? 'nanosp' : 'flex'
+          const model = recipe === 'manual-nanosp' ? 'nanosp' : (LEDGER_MODELS.find((m) => m === variant) ?? 'flex')
           const launchFlags = ['launch', '--emulator', 'ledger', '--ledger-model', model, '--run', runId]
           if (recipe === 'manual-flex' || recipe === 'manual-nanosp') {
             launchFlags.push('--auto-approve')
@@ -1716,6 +2572,8 @@ async function executePlannedRun(
             onBrowser: tracker.onBrowser,
             onBrowserClosed: tracker.onBrowserClosed,
             onTrackRunState: snapshotRun,
+            onRecipeCompleted: disarm,
+            journeyBudget: { startedAtMs: journeyStartedAtMs, timeoutMs: runWatchdogMs },
           }
           if (recipe === 'add-ledger') {
             await runAddLedgerRecipe(exCtx)
@@ -1744,6 +2602,68 @@ async function executePlannedRun(
             await runHelperChecked(['doctor', '--run', runId], helperOpts())
             doctorPassed = true
           }
+        } else if (PACKAGED_EMULATOR_RECIPES.has(recipe)) {
+          const spec = launchSpecForMappedRecipe(recipe, appBundle)
+          const launchArgs = ['launch', ...spec.flags, '--run', runId]
+          const launchOut = await runHelperChecked(launchArgs, helperOpts())
+          log(launchOut.trim())
+          snapshotRun()
+          await runHelperChecked(['seed', '--run', runId], helperOpts())
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          await runHelperChecked(['evidence', 'start', '--run', runId], helperOpts())
+          const exCtx = {
+            runId,
+            driveUrl: '',
+            log,
+            onSpawn,
+            onBrowser: tracker.onBrowser,
+            onBrowserClosed: tracker.onBrowserClosed,
+            onTrackRunState: snapshotRun,
+            onRecipeCompleted: disarm,
+            journeyBudget: { startedAtMs: journeyStartedAtMs, timeoutMs: runWatchdogMs },
+          }
+          if (recipe === 'packaged-sign-trezor') {
+            await runPackagedSignTrezorRecipe(exCtx)
+          } else if (recipe === 'packaged-sign-ledger') {
+            await runPackagedSignLedgerRecipe(exCtx)
+          } else {
+            throw new Error(`Unhandled packaged emulator recipe: ${recipe}`)
+          }
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          doctorPassed = true
+        } else if (TREZOR_MAPPED_RECIPES.has(recipe)) {
+          const launchFlags = buildTrezorLaunchArgs(recipe, runId, appBundle)
+          const launchOut = await runHelperChecked(launchFlags, helperOpts())
+          log(launchOut.trim())
+          snapshotRun()
+          await runHelperChecked(['seed', '--run', runId], helperOpts())
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          await runHelperChecked(['evidence', 'start', '--run', runId], helperOpts())
+          const urlMatch = /open:\s*(http:\/\/\S+)/i.exec(launchOut)
+          const driveUrl = urlMatch?.[1]?.replace(/\/$/, '') ?? ''
+          const exCtx = {
+            runId,
+            driveUrl,
+            log,
+            sharedBrowser,
+            onSpawn,
+            onBrowser: tracker.onBrowser,
+            onBrowserClosed: tracker.onBrowserClosed,
+            onTrackRunState: snapshotRun,
+            onRecipeCompleted: disarm,
+            journeyBudget: { startedAtMs: journeyStartedAtMs, timeoutMs: runWatchdogMs },
+          }
+          if (recipe === 'hardware-test-page-trezor') {
+            await runHardwareTestPageTrezorRecipe(exCtx)
+          } else if (recipe === 'add-trezor') {
+            await runAddTrezorRecipe(exCtx)
+          } else if (recipe === 'multisig-verify-trezor') {
+            await runMultisigVerifyTrezorRecipe(exCtx)
+          } else {
+            throw new Error(`Unhandled Trezor mapped recipe: ${recipe}`)
+          }
+          await runHelperChecked(['doctor', '--run', runId], helperOpts())
+          doctorPassed = true
         } else {
           const spec = launchSpecForMappedRecipe(recipe, appBundle)
           const launchArgs = ['launch', ...spec.flags, '--run', runId]
@@ -1778,6 +2698,9 @@ async function executePlannedRun(
               onSpawn,
               onBrowser: tracker.onBrowser,
               onBrowserClosed: tracker.onBrowserClosed,
+              onRecipeCompleted: stepRecipe === recipe ? disarm : undefined,
+              budgetTracker,
+              maxHelperTimeoutMs: runWatchdogMs,
             })
             if (stepRecipe === recipe) {
               doctorPassed = outcome.doctorAfterPassed
@@ -1805,7 +2728,7 @@ async function executePlannedRun(
       },
       async () => {
         log(`WATCHDOG EXPIRED after ${runWatchdogMs}ms; stopping active helper groups`)
-        await stopRunGroups()
+        await stopRunGroups(true)
       },
     )
   } catch (error) {
@@ -1816,8 +2739,32 @@ async function executePlannedRun(
     try {
       await stopRunGroups()
       snapshotRun()
-      for (const pid of tracked.leaderPids) {
-        allPids.add(pid)
+      const statsFile = join(paths.logsDir, 'helper-stats.jsonl')
+      if (existsSync(statsFile)) {
+        try {
+          const rawStats = readFileSync(statsFile, 'utf8')
+          for (const line of rawStats.split('\n')) {
+            const trimmed = line.trim()
+            if (trimmed === '') {
+              continue
+            }
+            const parsedStat = parseUnknown(HelperStatRecordSchema, JSON.parse(trimmed))
+            if (parsedStat.isOk()) {
+              journeyHelperSpawns += parsedStat.unwrap().spawns
+              appendFileSync(
+                join(options.outDir, 'helper-stats.jsonl'),
+                `${JSON.stringify({ run: runId, recipe, ...parsedStat.unwrap() })}\n`,
+              )
+            }
+          }
+        } catch {
+          void statsFile
+        }
+      }
+      for (const [pid, starts] of tracked.pidStarts.entries()) {
+        for (const startedAt of starts) {
+          recordPidStart(allPids, pid, startedAt)
+        }
       }
       for (const port of tracked.ports) {
         allPorts.add(port)
@@ -1877,6 +2824,11 @@ async function executePlannedRun(
     reason = `${reason}${reason === '' ? '' : '; '}run build.tree diverged: [${[...tracked.seenBuildTrees].join(',')}] != ${expectedCodeTree}`
   }
 
+  const endMs = Date.now()
+  const durationMs = endMs - t0
+  const headroomMs = Math.max(0, runWatchdogMs - durationMs)
+  const headroomPct = runWatchdogMs > 0 ? Number((((runWatchdogMs - durationMs) / runWatchdogMs) * 100).toFixed(1)) : 0
+  const hostStall = stallProbe?.overlaps(t0, endMs) === true
   const provisionalEntry: RunLedgerEntry = {
     run: runId,
     recipe,
@@ -1885,14 +2837,22 @@ async function executePlannedRun(
     lane,
     result,
     reason,
-    durationMs: Date.now() - t0,
+    durationMs,
+    budgetMs: runWatchdogMs,
+    headroomMs,
+    headroomPct,
     doctorPassed,
     evidenceExists: false,
     cleanupClean,
     logFileExists: existsSync(logFile) && statSync(logFile).size > 0,
     buildTreeMatch,
+    spawns: journeyHelperSpawns,
+    loadAvg1m,
     logFile,
     time: utcNow(),
+  }
+  if (hostStall) {
+    provisionalEntry.hostStall = true
   }
   const evidenceCheck = verifyRunEvidence(provisionalEntry, mappedSet)
   provisionalEntry.evidenceExists = evidenceCheck.ok
@@ -1938,38 +2898,35 @@ async function runLanePool(
   expectedCodeTree: string,
   startedRunIds: Set<string>,
   allPorts: Set<number>,
-  allPids: Set<number>,
+  allPids: RecordedPidStarts,
   abortRef: { aborted: boolean },
   tracker: ChildTracker,
   mappedSet: ReadonlySet<string>,
+  stallProbe?: StallProbe,
+  dockerSemaphore?: SlotSemaphore,
+  journeySemaphore?: SlotSemaphore,
 ): Promise<RunLedgerEntry[]> {
   const queue = [...items].sort((a, b) => b.priority - a.priority || a.index - b.index)
   const results: RunLedgerEntry[] = []
   let cursor = 0
   const workerCount = Math.max(1, Math.min(concurrency, queue.length))
 
+  const logBrowserClose = (line: string): void => {
+    appendFileSync(join(options.outDir, 'browser-close.log'), `${utcNow()} [${lane}] ${line}\n`)
+  }
   const isWorkerAborted = (): boolean => abortRef.aborted
   const runWorker = async (): Promise<void> => {
     if (isWorkerAborted()) {
       return
     }
-    const sharedBrowser =
-      lane === 'electron'
-        ? undefined
-        : await chromium.launch({
-            executablePath: CHROME_EXECUTABLE,
-            headless: true,
-            handleSIGINT: false,
-            handleSIGTERM: false,
-            handleSIGHUP: false,
-            args: ['--disable-background-networking', '--no-first-run'],
-          })
-    if (sharedBrowser !== undefined) {
+    const managedBrowser = lane === 'electron' ? undefined : await launchManagedChromium()
+    const sharedBrowser = managedBrowser?.browser
+    if (managedBrowser !== undefined) {
       if (isWorkerAborted()) {
-        await sharedBrowser.close().catch(() => {})
+        await closeBrowserBounded(managedBrowser, { log: logBrowserClose })
         return
       }
-      tracker.onBrowser(sharedBrowser)
+      tracker.onBrowser(managedBrowser.browser, managedBrowser)
     }
     try {
       for (;;) {
@@ -1981,6 +2938,25 @@ async function runLanePool(
         const item = queue[index]
         if (item === undefined) {
           return
+        }
+        const admission = await awaitLaneAdmission(stallProbe, isWorkerAborted, 60_000)
+        if (admission.aborted) {
+          return
+        }
+        let releaseDockerSlot: (() => void) | null = null
+        let releaseJourneySlot: (() => void) | null = null
+        if (dockerSemaphore !== undefined && usesDockerEmulator(item)) {
+          releaseDockerSlot = await dockerSemaphore.acquire(isWorkerAborted)
+          if (releaseDockerSlot === null) {
+            return
+          }
+        }
+        if (journeySemaphore !== undefined) {
+          releaseJourneySlot = await journeySemaphore.acquire(isWorkerAborted)
+          if (releaseJourneySlot === null) {
+            releaseDockerSlot?.()
+            return
+          }
         }
         try {
           const entry = await executePlannedRun(
@@ -1995,6 +2971,8 @@ async function runLanePool(
             abortRef,
             tracker,
             mappedSet,
+            stallProbe,
+            admission.heldMs,
           )
           results.push(entry)
         } catch (error) {
@@ -2020,12 +2998,15 @@ async function runLanePool(
           }
           appendFileSync(join(options.outDir, 'results.jsonl'), `${JSON.stringify(failedEntry)}\n`)
           results.push(failedEntry)
+        } finally {
+          releaseJourneySlot?.()
+          releaseDockerSlot?.()
         }
       }
     } finally {
-      if (sharedBrowser !== undefined) {
-        await sharedBrowser.close().catch(() => {})
-        tracker.onBrowserClosed(sharedBrowser)
+      if (managedBrowser !== undefined) {
+        await closeBrowserBounded(managedBrowser, { log: logBrowserClose })
+        tracker.onBrowserClosed(managedBrowser.browser)
       }
     }
   }
@@ -2037,11 +3018,79 @@ async function runLanePool(
   return results
 }
 
+const REPO_TOOL_PATTERN =
+  /tools\/verify\/(?:launch|doctor|fakes|smoke|emulator|seed|cleanup)\.ts|verify-output\/\.helpers\/[^/\s]+\/(?:launch|seed|doctor|query|fault|evidence|cleanup|smoke|emulator)\.mjs|(?:ledger|trezor)-bridge-daemon\.ts|vitest.*tools\/verify|speculos/
+
+export interface AuditProcessInfo {
+  ppid: number
+  pgid: number
+  lstart: string
+  cmd: string
+}
+
+const PS_AUDIT_LINE =
+  /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/
+
+export function isRecordedProcessIdentity(
+  pid: number,
+  pgid: number,
+  lstart: string,
+  recordedPids: ReadonlyRecordedPidStarts,
+  byPid: ReadonlyMap<number, Pick<AuditProcessInfo, 'lstart'>>,
+): boolean {
+  const pidStarts = recordedPids.get(pid)
+  if (pidStarts?.has(lstart) === true) {
+    return true
+  }
+  const leaderStarts = recordedPids.get(pgid)
+  if (leaderStarts === undefined || leaderStarts.size === 0) {
+    return false
+  }
+  const leaderInfo = byPid.get(pgid)
+  return leaderInfo === undefined || leaderStarts.has(leaderInfo.lstart)
+}
+
+export function isLeftoverRoundProcess(
+  cmd: string,
+  pid: number,
+  pgid: number,
+  lstart: string,
+  prefix: string,
+  recordedPids: ReadonlyRecordedPidStarts,
+  byPid: ReadonlyMap<number, Pick<AuditProcessInfo, 'lstart'>>,
+  repoRoot: string = REPO_ROOT,
+): boolean {
+  const prefixPattern = new RegExp(`\\b${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-w\\d+\\b`)
+  const belongsToThisRepo = cmd.includes(repoRoot) || prefixPattern.test(cmd)
+  const isYes = /(?:^|\/)yes(?:\s|$)/.test(cmd.trim())
+  const isRecorded = isRecordedProcessIdentity(pid, pgid, lstart, recordedPids, byPid)
+  return prefixPattern.test(cmd) || isYes || isRecorded || (belongsToThisRepo && REPO_TOOL_PATTERN.test(cmd))
+}
+
+export function isOwnedRoundListener(
+  pid: number,
+  prefix: string,
+  recordedPids: ReadonlyRecordedPidStarts,
+  byPid: ReadonlyMap<number, AuditProcessInfo>,
+  repoRoot: string = REPO_ROOT,
+): boolean {
+  const info = byPid.get(pid)
+  if (info === undefined) {
+    return false
+  }
+  const prefixPattern = new RegExp(`\\b${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-w\\d+\\b`)
+  return (
+    isRecordedProcessIdentity(pid, info.pgid, info.lstart, recordedPids, byPid) ||
+    prefixPattern.test(info.cmd) ||
+    info.cmd.includes(repoRoot)
+  )
+}
+
 export function auditGlobalLeftovers(
   prefix: string,
   startedRunIds: ReadonlySet<string>,
   allPorts: ReadonlySet<number>,
-  allPids: ReadonlySet<number>,
+  allPids: ReadonlyRecordedPidStarts,
 ): LeftoversAuditResult {
   const auditErrors: string[] = []
   const scratchRemaining: string[] = []
@@ -2052,15 +3101,29 @@ export function auditGlobalLeftovers(
     }
   }
 
-  const psRes = runCommandResult('ps', ['-axo', 'pid=,ppid=,pgid=,command='], { env: ChildEnv.with() })
-  const byPid = new Map<number, { ppid: number; pgid: number; cmd: string }>()
+  const psRes = runCommandResult('ps', ['-axo', 'pid=,ppid=,pgid=,lstart=,command='], {
+    env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+    timeoutMs: AUDIT_COMMAND_TIMEOUT_MS,
+  })
+  const byPid = new Map<number, AuditProcessInfo>()
   if (psRes.error !== null || psRes.status !== 0) {
     auditErrors.push(`ps failed (status=${String(psRes.status)}): ${psRes.error ?? psRes.stderr.trim()}`)
   } else {
     for (const line of psRes.stdout.split('\n')) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line)
-      if (match?.[1] !== undefined && match[2] !== undefined && match[3] !== undefined && match[4] !== undefined) {
-        byPid.set(Number(match[1]), { ppid: Number(match[2]), pgid: Number(match[3]), cmd: match[4] })
+      const match = PS_AUDIT_LINE.exec(line)
+      if (
+        match?.[1] !== undefined &&
+        match[2] !== undefined &&
+        match[3] !== undefined &&
+        match[4] !== undefined &&
+        match[5] !== undefined
+      ) {
+        byPid.set(Number(match[1]), {
+          ppid: Number(match[2]),
+          pgid: Number(match[3]),
+          lstart: match[4].trim(),
+          cmd: match[5],
+        })
       }
     }
   }
@@ -2076,17 +3139,11 @@ export function auditGlobalLeftovers(
   }
 
   const roundProcesses: string[] = []
-  const prefixPattern = new RegExp(`\\b${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-w\\d+\\b`)
-  const repoToolPattern =
-    /tools\/verify\/(?:launch|doctor|fakes|smoke|emulator|seed|cleanup)\.ts|ledger-bridge-daemon\.ts|vitest.*tools\/verify|speculos/
   for (const [pid, info] of byPid.entries()) {
     if (skipPids.has(pid)) {
       continue
     }
-    const belongsToThisRepo = info.cmd.includes(REPO_ROOT) || prefixPattern.test(info.cmd)
-    const isYes = /(?:^|\/)yes(?:\s|$)/.test(info.cmd.trim())
-    const isRecorded = allPids.has(pid) || allPids.has(info.pgid)
-    if (prefixPattern.test(info.cmd) || isYes || isRecorded || (belongsToThisRepo && repoToolPattern.test(info.cmd))) {
+    if (isLeftoverRoundProcess(info.cmd, pid, info.pgid, info.lstart, prefix, allPids, byPid, REPO_ROOT)) {
       roundProcesses.push(`PID ${pid} (PGID ${info.pgid}): ${info.cmd.slice(0, 140)}`)
     }
   }
@@ -2096,7 +3153,7 @@ export function auditGlobalLeftovers(
     auditErrors.push(containerAudit.error)
   }
 
-  const listenersResult = strictListeningPidsByPort()
+  const listenersResult = strictListeningPidsByPort(AUDIT_COMMAND_TIMEOUT_MS)
   const roundListeners: string[] = []
   if (listenersResult.isErr()) {
     auditErrors.push(listenersResult.unwrapErr())
@@ -2105,12 +3162,8 @@ export function auditGlobalLeftovers(
     for (const port of allPorts) {
       const holders = listenersByPort.get(port) ?? []
       for (const pid of holders) {
-        const info = byPid.get(pid)
-        const owned =
-          allPids.has(pid) ||
-          (info !== undefined &&
-            (allPids.has(info.pgid) || prefixPattern.test(info.cmd) || info.cmd.includes(REPO_ROOT)))
-        if (owned) {
+        if (isOwnedRoundListener(pid, prefix, allPids, byPid, REPO_ROOT)) {
+          const info = byPid.get(pid)
           roundListeners.push(`port ${port} PID ${pid} (${info?.cmd.slice(0, 80) ?? 'unknown'})`)
         }
       }
@@ -2260,6 +3313,26 @@ function safeCodeBuildStamp(): RunState['build'] {
   }
 }
 
+export async function runElectronLaneWithTrailingSmokes<T>(options: {
+  otherItems: readonly PlannedRun[]
+  smokeItems: readonly PlannedRun[]
+  electronConcurrency: number
+  isAborted: () => boolean
+  runPool: (items: readonly PlannedRun[], concurrency: number) => Promise<T[]>
+  onSmokesEnd?: (durationMs: number, startedAt: string, finishedAt: string) => void
+}): Promise<{ otherResults: T[]; smokeResults: T[] }> {
+  const otherResults = await options.runPool(options.otherItems, options.electronConcurrency)
+  if (options.smokeItems.length === 0 || options.isAborted()) {
+    return { otherResults, smokeResults: [] }
+  }
+  const orderedSmokes = [...options.smokeItems].sort((a, b) => a.index - b.index)
+  const smokeStart = utcNow()
+  const smokeT0 = Date.now()
+  const smokeResults = await options.runPool(orderedSmokes, 1)
+  options.onSmokesEnd?.(Date.now() - smokeT0, smokeStart, utcNow())
+  return { otherResults, smokeResults }
+}
+
 export async function runVerificationRound(options: RoundOptions): Promise<{
   summary: RoundSummary
   parity: RoundParityReport
@@ -2315,9 +3388,15 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   if (hasInjection) {
     partialReasons.push('diagnostic --inject-* active')
   }
-  if (options.webConcurrency > 6 || options.ledgerConcurrency > 3 || options.electronConcurrency > 2) {
+  const trezorConcurrency = options.trezorConcurrency ?? DEFAULT_TREZOR_CONCURRENCY
+  if (
+    options.webConcurrency > 4 ||
+    options.ledgerConcurrency > 2 ||
+    trezorConcurrency > DEFAULT_TREZOR_CONCURRENCY ||
+    options.electronConcurrency > 2
+  ) {
     partialReasons.push(
-      `concurrency above defaults (web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, electron=${options.electronConcurrency})`,
+      `concurrency above defaults (web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency})`,
     )
   }
   if (options.allowPartial === true && partialReasons.length === 0) {
@@ -2334,6 +3413,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   const summaryOptions: RoundSummaryOptions = {
     webConcurrency: options.webConcurrency,
     ledgerConcurrency: options.ledgerConcurrency,
+    trezorConcurrency,
     electronConcurrency: options.electronConcurrency,
     onlyRecipes: options.onlyRecipes,
     skipGates: options.skipGates === true,
@@ -2364,9 +3444,9 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   const phaseTimings: PhaseTiming[] = []
   const startedRunIds = new Set<string>()
   const allPorts = new Set<number>()
-  const allPids = new Set<number>()
+  const allPids: RecordedPidStarts = new Map()
   const activeGroups = new Map<number, RecordedProcess>()
-  const activeBrowsers = new Set<Browser>()
+  const activeBrowsers = new Map<Browser, CloseableBrowser>()
   const abortRef: AbortState = { aborted: false }
   const isAborted = (): boolean => abortRef.aborted
   let leakedRecorded: RecordedProcess | null = null
@@ -2375,6 +3455,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   const signalState: SignalShutdownState = { promise: null }
   const activeSignalShutdown = (): Promise<never> | null => signalState.promise
   const liveStage: LiveStageState = createLiveStageState()
+  let activeDockerSemaphore: SlotSemaphore | null = null
+  let activeJourneySemaphore: SlotSemaphore | null = null
 
   const tracker: ChildTracker = {
     track: (child, name) => {
@@ -2391,8 +3473,14 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         activeGroups.delete(pid)
       })
     },
-    onBrowser: (browser) => {
-      activeBrowsers.add(browser)
+    onBrowser: (browser, handle) => {
+      activeBrowsers.set(
+        browser,
+        handle ?? {
+          close: async () => browser.close(),
+          pid: null,
+        },
+      )
     },
     onBrowserClosed: (browser) => {
       activeBrowsers.delete(browser)
@@ -2419,7 +3507,15 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       if (groups.length > 0) {
         await stopRecordedGroups(groups, stopProcess, { confirmMs: 1_500 }).catch(() => {})
       }
-      await Promise.all([...activeBrowsers].map(async (browser) => browser.close().catch(() => {})))
+      await Promise.all(
+        [...activeBrowsers.values()].map(async (browserHandle) =>
+          closeBrowserBounded(browserHandle, {
+            log: (line) => {
+              appendFileSync(join(options.outDir, 'browser-close.log'), `${utcNow()} [abort] ${line}\n`)
+            },
+          }),
+        ),
+      )
       activeBrowsers.clear()
       if (activeGroups.size === 0 && activeBrowsers.size === 0) {
         break
@@ -2480,6 +3576,8 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     }
     signalHandled = true
     abortRef.aborted = true
+    activeDockerSemaphore?.cancelWaiters()
+    activeJourneySemaphore?.cancelWaiters()
     console.error(`Round interrupted (${signal}); stopping active children and cleaning up started runs...`)
     signalState.promise = (async (): Promise<never> => {
       try {
@@ -2531,6 +3629,7 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
             runBuildTreeMismatches: [],
           },
           parityFailures: [`Interrupted by ${signal}`],
+          pendingCoverage: [],
         }
         writeFileSync(join(options.outDir, 'round-summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
         writeFileSync(
@@ -2548,6 +3647,24 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
   process.on('SIGINT', onSignal)
   process.on('SIGTERM', onSignal)
 
+  let decoyServer: TcpServer | null = null
+  let decoyBound = false
+  let decoyConnections: number | undefined
+  let decoyNote: string | undefined
+
+  const closeDecoy = async (): Promise<void> => {
+    if (decoyServer === null) {
+      return
+    }
+    const server = decoyServer
+    decoyServer = null
+    await new Promise<void>((done) => {
+      server.close(() => {
+        done()
+      })
+    })
+  }
+
   try {
     if (existsSync(options.outDir) && readdirSync(options.outDir).length > 0) {
       throw new RoundUsageError(`Output directory ${options.outDir} is not empty; pass a fresh --out directory`)
@@ -2558,6 +3675,28 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       }
     }
     mkdirSync(options.outDir, { recursive: true })
+
+    try {
+      const candidate = createTcpServer((socket) => {
+        decoyConnections = (decoyConnections ?? 0) + 1
+        socket.destroy()
+      })
+      await new Promise<void>((resolveBind, rejectBind) => {
+        candidate.once('error', rejectBind)
+        candidate.listen(21_335, '127.0.0.1', () => {
+          candidate.off('error', rejectBind)
+          resolveBind()
+        })
+      })
+      decoyServer = candidate
+      decoyBound = true
+      decoyConnections = 0
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? String(err.code) : 'unknown'
+      decoyBound = false
+      decoyConnections = undefined
+      decoyNote = `port 21335 unavailable (${code}): quit Trezor Suite Desktop and rerun`
+    }
 
     if (process.platform === 'darwin') {
       try {
@@ -2585,36 +3724,80 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     )
     writeFileSync(join(options.outDir, 'start.status'), startRoundStamp.status)
 
+    const prepareHelperBundles = async (): Promise<void> => {
+      try {
+        const res = await ensureHelperBundles(startRoundStamp.tree, {
+          onSpawn: (child) => {
+            tracker.track(child, 'helper-bundle')
+          },
+        })
+        setActiveHelperBundle({ dir: res.bundleDir, stamp: startRoundStamp.tree })
+        const pruned = pruneStaleHelperBundles(startRoundStamp.tree)
+        appendFileSync(
+          join(options.outDir, 'start.log'),
+          `helperBundle=${res.bundleDir} hit=${String(res.hit)} durationMs=${res.durationMs} pruned=${pruned}\n`,
+        )
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        appendFileSync(join(options.outDir, 'start.log'), `helperBundleError=${detail}\n`)
+      }
+    }
+
     if (options.skipGates !== true && !isAborted()) {
-      const s1aStart = utcNow()
-      const s1aT0 = Date.now()
-      const [format, oxlint, lint, check, routes] = await Promise.all([
-        runGate('format', 'corepack', ['pnpm', 'format:check'], options.outDir, tracker),
-        runGate(
-          'oxlint',
-          'corepack',
-          ['pnpm', 'exec', 'oxlint', '--deny-warnings', 'tools/verify'],
-          options.outDir,
-          tracker,
-        ),
-        runGate('lint', 'corepack', ['pnpm', 'lint'], options.outDir, tracker, { TURBO_FORCE: 'true' }),
-        runGate('check', 'corepack', ['pnpm', 'check'], options.outDir, tracker),
-        runGate(
-          'routes',
-          'corepack',
-          ['pnpm', 'exec', 'vitest', 'run', '--root', 'apps/control-center', 'src/routes.test.tsx'],
-          options.outDir,
-          tracker,
-        ),
-        warmWebBuildCache(options.outDir, startCodeBuild, tracker),
-      ])
-      gates.push(format, oxlint, lint, check, routes)
-      phaseTimings.push({
-        phase: '1a. Parallel gates + web cache warm',
-        durationMs: Date.now() - s1aT0,
-        startedAt: s1aStart,
-        finishedAt: utcNow(),
+      let s1aStart = utcNow()
+      let s1aT0 = Date.now()
+      const phase1a = await runPhase1aGates({
+        ensureDeps: async () => {
+          const depsStart = utcNow()
+          const depsT0 = Date.now()
+          await ensurePackagingDependencies({
+            outDir: options.outDir,
+            tracker,
+            isAborted,
+          })
+          phaseTimings.push({
+            phase: '1a-0. Ensure packaging dependencies',
+            durationMs: Date.now() - depsT0,
+            startedAt: depsStart,
+            finishedAt: utcNow(),
+          })
+          s1aStart = utcNow()
+          s1aT0 = Date.now()
+        },
+        isAborted,
+        runFormat: async () => runGate('format', 'corepack', ['pnpm', 'format:check'], options.outDir, tracker),
+        runOxlint: async () =>
+          runGate(
+            'oxlint',
+            'corepack',
+            ['pnpm', 'exec', 'oxlint', '--deny-warnings', 'tools/verify'],
+            options.outDir,
+            tracker,
+          ),
+        runLint: async () =>
+          runGate('lint', 'corepack', ['pnpm', 'lint'], options.outDir, tracker, { TURBO_FORCE: 'true' }),
+        runCheck: async () => runGate('check', 'corepack', ['pnpm', 'check'], options.outDir, tracker),
+        runRoutes: async () =>
+          runGate(
+            'routes',
+            'corepack',
+            ['pnpm', 'exec', 'vitest', 'run', '--root', 'apps/control-center', 'src/routes.test.tsx'],
+            options.outDir,
+            tracker,
+          ),
+        warmWebCache: async () => warmWebBuildCache(options.outDir, startCodeBuild, tracker),
+        prepareHelpers: async () => prepareHelperBundles(),
       })
+      if (phase1a !== null) {
+        const [format, oxlint, lint, check, routes] = phase1a
+        gates.push(format, oxlint, lint, check, routes)
+        phaseTimings.push({
+          phase: '1a. Parallel gates + web cache warm',
+          durationMs: Date.now() - s1aT0,
+          startedAt: s1aStart,
+          finishedAt: utcNow(),
+        })
+      }
 
       if (!isAborted()) {
         const s1bStart = utcNow()
@@ -2667,109 +3850,134 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         })
       }
     } else if (!isAborted()) {
-      await warmWebBuildCache(options.outDir, startCodeBuild, tracker)
+      await Promise.all([warmWebBuildCache(options.outDir, startCodeBuild, tracker), prepareHelperBundles()])
     }
 
-    let stage4aClean: boolean | undefined
-    let stage4aDetail: string | undefined
+    const stallProbe = createStallProbe()
+    const roundSpawnsBefore = processSpawnCount()
     if (!isAborted()) {
       const s4Start = utcNow()
       const s4T0 = Date.now()
       const appBundle = packageBuild?.appBundle ?? DEFAULT_APP_BUNDLE
       const webItems = selectedPlanned.filter((item) => item.lane === 'web')
       const ledgerItems = selectedPlanned.filter((item) => item.lane === 'ledger')
+      const trezorItems = selectedPlanned.filter((item) => item.lane === 'trezor')
       const electronItems = selectedPlanned.filter((item) => item.lane === 'electron')
       const smokeItems = electronItems.filter((item) => item.recipe === 'packaged-smoke')
       const otherElectronItems = electronItems.filter((item) => item.recipe !== 'packaged-smoke')
+      let smokePhaseTiming: PhaseTiming | undefined
 
-      await Promise.all([
-        runLanePool(
-          'web',
-          webItems,
-          options.webConcurrency,
-          options,
-          appBundle,
-          startCodeBuild.tree,
-          startedRunIds,
-          allPorts,
-          allPids,
-          abortRef,
-          tracker,
-          mappedSet,
-        ),
-        runLanePool(
-          'ledger',
-          ledgerItems,
-          options.ledgerConcurrency,
-          options,
-          appBundle,
-          startCodeBuild.tree,
-          startedRunIds,
-          allPorts,
-          allPids,
-          abortRef,
-          tracker,
-          mappedSet,
-        ),
-        runLanePool(
-          'electron',
-          otherElectronItems,
-          options.electronConcurrency,
-          options,
-          appBundle,
-          startCodeBuild.tree,
-          startedRunIds,
-          allPorts,
-          allPids,
-          abortRef,
-          tracker,
-          mappedSet,
-        ),
-      ])
-      const s4aEnd = utcNow()
-      phaseTimings.push({
-        phase: `4a. Parallel journeys (${webItems.length + ledgerItems.length + otherElectronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, electron=${options.electronConcurrency})`,
-        durationMs: Date.now() - s4T0,
-        startedAt: s4Start,
-        finishedAt: s4aEnd,
-      })
+      const hostCpusForSlots = options.laneCapsInfo?.inputs.cpus ?? Math.max(1, osCpus().length)
+      const dockerCpusForSlots = options.laneCapsInfo?.inputs.dockerCpus ?? hostCpusForSlots
+      const dockerSlots = dockerEmulatorSlotsFor(dockerCpusForSlots)
+      const journeySlots = globalJourneySlotsFor(hostCpusForSlots)
+      const dockerSemaphore = createSlotSemaphore(dockerSlots)
+      const journeySemaphore = createSlotSemaphore(journeySlots)
+      activeDockerSemaphore = dockerSemaphore
+      activeJourneySemaphore = journeySemaphore
 
-      if (smokeItems.length > 0 && !isAborted()) {
-        const interim = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
-        stage4aClean =
-          interim.scratchRemaining.length === 0 &&
-          interim.roundProcesses.length === 0 &&
-          interim.containers.length === 0 &&
-          interim.roundListeners.length === 0 &&
-          interim.auditErrors.length === 0
-        stage4aDetail = `${interim.scratchRemaining.length} scratch, ${interim.roundProcesses.length} procs, ${interim.containers.length} containers, ${interim.roundListeners.length} listeners, ${interim.auditErrors.length} errors`
-        writeFileSync(
-          join(options.outDir, 'stage4a-leftovers.log'),
-          `${utcNow()}\nStage 4a interim: ${stage4aDetail}\nscratch=[${interim.scratchRemaining.join(', ')}]\nprocs=[${interim.roundProcesses.join(', ')}]\ncontainers=[${interim.containers.join(', ')}]\nlisteners=[${interim.roundListeners.join(', ')}]\nerrors=[${interim.auditErrors.join('; ')}]\n`,
-        )
-
-        const s4bStart = utcNow()
-        const s4bT0 = Date.now()
-        await runLanePool(
-          'electron',
-          smokeItems,
-          1,
-          options,
-          appBundle,
-          startCodeBuild.tree,
-          startedRunIds,
-          allPorts,
-          allPids,
-          abortRef,
-          tracker,
-          mappedSet,
-        )
+      stallProbe.start()
+      try {
+        await Promise.all([
+          runLanePool(
+            'web',
+            webItems,
+            options.webConcurrency,
+            options,
+            appBundle,
+            startCodeBuild.tree,
+            startedRunIds,
+            allPorts,
+            allPids,
+            abortRef,
+            tracker,
+            mappedSet,
+            stallProbe,
+            dockerSemaphore,
+            journeySemaphore,
+          ),
+          runLanePool(
+            'ledger',
+            ledgerItems,
+            options.ledgerConcurrency,
+            options,
+            appBundle,
+            startCodeBuild.tree,
+            startedRunIds,
+            allPorts,
+            allPids,
+            abortRef,
+            tracker,
+            mappedSet,
+            stallProbe,
+            dockerSemaphore,
+            journeySemaphore,
+          ),
+          runLanePool(
+            'trezor',
+            trezorItems,
+            trezorConcurrency,
+            options,
+            appBundle,
+            startCodeBuild.tree,
+            startedRunIds,
+            allPorts,
+            allPids,
+            abortRef,
+            tracker,
+            mappedSet,
+            stallProbe,
+            dockerSemaphore,
+            journeySemaphore,
+          ),
+          runElectronLaneWithTrailingSmokes({
+            otherItems: otherElectronItems,
+            smokeItems,
+            electronConcurrency: options.electronConcurrency,
+            isAborted,
+            runPool: async (items, concurrency) =>
+              runLanePool(
+                'electron',
+                items,
+                concurrency,
+                options,
+                appBundle,
+                startCodeBuild.tree,
+                startedRunIds,
+                allPorts,
+                allPids,
+                abortRef,
+                tracker,
+                mappedSet,
+                stallProbe,
+                dockerSemaphore,
+                journeySemaphore,
+              ),
+            onSmokesEnd: (durationMs, startedAt, finishedAt) => {
+              smokePhaseTiming = {
+                phase: `4b. Packaged Electron smoke (${smokeItems.length}x sequential in electron lane)`,
+                durationMs,
+                startedAt,
+                finishedAt,
+              }
+            },
+          }),
+        ])
         phaseTimings.push({
-          phase: `4b. Packaged Electron smoke (${smokeItems.length}x isolated sequential)`,
-          durationMs: Date.now() - s4bT0,
-          startedAt: s4bStart,
+          phase: `4. Parallel journeys + trailing packaged smokes (${webItems.length + ledgerItems.length + trezorItems.length + electronItems.length} runs: web=${options.webConcurrency}, ledger=${options.ledgerConcurrency}, trezor=${trezorConcurrency}, electron=${options.electronConcurrency}, dockerSlots=${dockerSlots}, journeySlots=${journeySlots})`,
+          durationMs: Date.now() - s4T0,
+          startedAt: s4Start,
           finishedAt: utcNow(),
         })
+        if (smokePhaseTiming !== undefined) {
+          phaseTimings.push(smokePhaseTiming)
+        }
+      } finally {
+        journeySemaphore.cancelWaiters()
+        activeJourneySemaphore = null
+        dockerSemaphore.cancelWaiters()
+        activeDockerSemaphore = null
+        stallProbe.stop()
       }
     }
 
@@ -2781,9 +3989,9 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     if (!isAborted() && options.injectLeakedProcess === true) {
       const child = spawnDetached('sleep', ['30'], { env: ChildEnv.with(), stdio: 'ignore' })
       if (child.pid !== undefined) {
-        allPids.add(child.pid)
         const startedAt = processStartTime(child.pid)
         if (startedAt !== null) {
+          recordPidStart(allPids, child.pid, startedAt)
           leakedRecorded = { name: 'injected-leak', pid: child.pid, startedAt }
         }
       }
@@ -2798,10 +4006,6 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
     const s5T0 = Date.now()
     const diskLedger = readLedgerFromDisk(join(options.outDir, 'results.jsonl'), mappedSet)
     const leftovers = auditGlobalLeftovers(options.prefix, startedRunIds, allPorts, allPids)
-    if (stage4aClean !== undefined) {
-      leftovers.stage4aClean = stage4aClean
-      leftovers.stage4aDetail = stage4aDetail
-    }
     if (diskLedger.errors.length > 0) {
       leftovers.auditErrors.push(...diskLedger.errors)
     }
@@ -2838,8 +4042,16 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       concurrency: {
         web: options.webConcurrency,
         ledger: options.ledgerConcurrency,
+        trezor: trezorConcurrency,
         electron: options.electronConcurrency,
       },
+    }
+    leftovers.decoyPort21335Bound = decoyBound
+    if (decoyConnections !== undefined) {
+      leftovers.decoyPort21335Connections = decoyConnections
+    }
+    if (decoyNote !== undefined) {
+      leftovers.decoyPort21335Note = decoyNote
     }
 
     const isSelectedScope = options.onlyRecipes !== undefined
@@ -2880,6 +4092,31 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
 
     const wallTimeMs = Date.now() - roundStartMs
     const finishedAt = utcNow()
+    const totalHelperSpawns = diskLedger.entries.reduce((acc, entry) => acc + (entry.spawns ?? 0), 0)
+    const totalRoundSpawns = Math.max(0, processSpawnCount() - roundSpawnsBefore) + totalHelperSpawns
+    const spawnsPerSecond = wallTimeMs > 0 ? Number((totalRoundSpawns / (wallTimeMs / 1_000)).toFixed(2)) : 0
+    const loadAvgAtJourneyStarts = diskLedger.entries
+      .map((entry) => entry.loadAvg1m)
+      .filter((value): value is number => value !== undefined)
+    const lowHeadroomJourneys: LowHeadroomJourney[] = diskLedger.entries
+      .filter((entry) => entry.budgetMs !== undefined && entry.headroomPct !== undefined && entry.headroomPct < 25)
+      .map((entry) => ({
+        run: entry.run,
+        recipe: entry.recipe,
+        variant: entry.variant,
+        budgetMs: entry.budgetMs ?? 0,
+        elapsedMs: entry.durationMs,
+        headroomMs: entry.headroomMs ?? 0,
+        headroomPct: entry.headroomPct ?? 0,
+      }))
+    const resolvedLaneCaps: HostLaneCapsInfo =
+      options.laneCapsInfo ??
+      resolveLaneConcurrency(detectHostLaneCaps(), {
+        web: options.webConcurrency,
+        ledger: options.ledgerConcurrency,
+        trezor: trezorConcurrency,
+        electron: options.electronConcurrency,
+      })
     const summary: RoundSummary = {
       prefix: options.prefix,
       outDir: options.outDir,
@@ -2902,6 +4139,13 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
       leftovers,
       stamps,
       parityFailures: parity.failures,
+      pendingCoverage: parity.pendingCoverage,
+      hostStalls: [...stallProbe.intervals()],
+      totalHelperSpawns,
+      spawnsPerSecond,
+      loadAvgAtJourneyStarts,
+      lowHeadroomJourneys,
+      laneCaps: resolvedLaneCaps,
     }
 
     writeFileSync(
@@ -2982,10 +4226,13 @@ export async function runVerificationRound(options: RoundOptions): Promise<{
         runBuildTreeMismatches: [],
       },
       parityFailures: [`Round crashed: ${message}`],
+      pendingCoverage: [],
     }
     writeFileSync(join(options.outDir, 'round-summary.json'), `${JSON.stringify(crashSummary, null, 2)}\n`)
     throw error
   } finally {
+    await closeDecoy().catch(() => {})
+    setActiveHelperBundle(undefined)
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
     if (leakedRecorded !== null) {

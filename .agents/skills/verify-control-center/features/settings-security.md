@@ -27,6 +27,6 @@ Preconditions: a seeded run launched with `helpers/verify launch --pin`, so the 
 ## Gotchas
 
 - Change the PIN back before any helper command. Until then the doctor and seed fail, and each failed sign-in counts as a wrong PIN toward the next wait.
-- Change PIN shows no toast; `PIN accepted.` shows for a moment before the dialog closes.
+- Change PIN shows the toast `PIN changed`; `PIN accepted.` is a screen-reader announcement that shows for a moment before the dialog closes.
 - Wrong PINs here count toward the same wait as sign-in. Stop at three.
 - A screenshot can show the frame before the last action. Wait a second before capturing, and trust the page's text over the picture.

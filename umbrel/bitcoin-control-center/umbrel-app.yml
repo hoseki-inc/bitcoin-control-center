@@ -1,5 +1,7 @@
 # umbrel/build.sh sets `version` from the shared release version (start9/scripts/version.mjs umbrel).
 # Add `submission` (the getumbrel/umbrel-apps pull request URL) when submitting.
+# Never add `storage: dataRoot`: Sentinel's SQLite database uses WAL, which is unsafe on the network shares
+# Umbrel can move app data to.
 manifestVersion: 2.0
 id: bitcoin-control-center
 category: bitcoin
@@ -22,5 +24,6 @@ support: https://github.com/hoseki-inc/bitcoin-control-center/issues
 port: 3400
 gallery: []
 path: ''
+# Ledger (WebHID) and camera QR scanning need a secure context, so this needs umbrelOS 2.0 or newer.
 requiresHttps: true
 submitter: Hoseki

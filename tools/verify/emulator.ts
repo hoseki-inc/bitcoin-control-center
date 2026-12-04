@@ -7,11 +7,22 @@ import {
   type DriveOutcome,
   classifyScreen,
   drivePrompt,
+  ledgerModelOf,
   observedFromEvidence,
   pressOnce,
   speculosApi,
 } from './emulators/ledger-driver'
 import { type LedgerLaunch, startLedger } from './emulators/ledger-launch'
+import { trezorApiFor, trezorApiUrl, withTrezorDriveLock } from './emulators/trezor'
+import { type TrezorBridgeControl, trezorBridgeControl } from './emulators/trezor-bridge'
+import {
+  type TrezorAgentApi,
+  type TrezorDriveOutcome,
+  classifyTrezorScreen,
+  driveTrezorPrompt,
+  pressTrezorOnce,
+} from './emulators/trezor-driver'
+import { type TrezorLaunch, startTrezor } from './emulators/trezor-launch'
 import { RecordSchema } from './evidence-record'
 import { EMULATOR_ACTIONS, nextShotName, parseEmulatorCommand, screenshotFolder } from './rules'
 import {
@@ -22,42 +33,55 @@ import {
   type EmulatorDevice,
   type EmulatorState,
   HELPER,
+  LEDGER_MODELS,
   type LedgerModel,
   type RecordedProcess,
   type RunPaths,
   type RunTracking,
+  TREZOR_MODELS,
+  TrezorAgentRecordSchema,
+  type TrezorModel,
   bridgeRecordFile,
   checkId,
   fail,
   inspectTracked,
   invalidMessage,
-  isOurProcess,
+  isDeferredTrezorBridge,
   isPathInside,
   ledgerElfCacheDir,
   liveStartProblem,
-  portOwnedBy,
+  ownsProcessOnPort,
   readContainersFile,
   readIntentsFile,
   readJsonFile,
   readProcessesFile,
   readReservation,
   readRunState,
+  readUnresolvedTrezorBridge,
   removeRunContainers,
   requireJsonFile,
   reservationOwnerAlive,
+  resolveUnresolvedTrezorBridge,
+  retireDeferredTrezorBridges,
   runPaths,
   selectRunId,
   stopRecordedGroups,
   trackContainers,
+  trackHelperStats,
+  trezorAgentRecordFile,
+  trezorBridgeRecordFile,
+  trezorEmuCacheDir,
   withRunLock,
 } from './run'
 
-// Controls a run's hardware wallet emulators (Ledger via Speculos + bridge; Trezor/Coldcard exit 1 until implemented).
+const emulatorStatsStart = trackHelperStats('emulator')
+
+// Controls a run's hardware wallet emulators (Ledger via Speculos + bridge; Trezor via core emulator; Coldcard exits 1 until implemented).
 // Usage: helpers/verify emulator start|stop|status|press|reject|screenshot|disconnect|fault [--run <id>]
-//          --device ledger|trezor|coldcard [--seed primary|secondary|empty] [--model flex|nanosp] [--bridge]
+//          --device ledger|trezor|coldcard [--seed primary|secondary|empty] [--model <ledger or trezor model>] [--bridge]
 //          [--auto-approve] [--button <button>] [--recipe <id>] [--step <name>] [--mode <mode>]
 
-const USAGE = `Usage: ${HELPER} emulator ${EMULATOR_ACTIONS.join('|')} [--run <id>] [--device ${EMULATOR_DEVICES.join('|')}] [--seed primary|secondary|empty] [--model flex|nanosp] [--bridge] [--auto-approve] [--button <button>] [--recipe <id>] [--step <name>] [--mode <mode>]`
+const USAGE = `Usage: ${HELPER} emulator ${EMULATOR_ACTIONS.join('|')} [--run <id>] [--device ${EMULATOR_DEVICES.join('|')}] [--seed primary|secondary|empty] [--model ${[...LEDGER_MODELS, ...TREZOR_MODELS].join('|')}] [--bridge] [--auto-approve] [--button <button>] [--account normal|segwit|legacy] [--index <n>] [--cancel] [--recipe <id>] [--step <name>] [--mode <mode>]`
 
 const DEVICE_LABELS: Readonly<Record<EmulatorDevice, string>> = {
   ledger: 'Ledger',
@@ -95,18 +119,29 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
         ? [{ name: emulator.bridge.name, pid: emulator.bridge.pid, startedAt: emulator.bridge.startedAt }]
         : [],
   )
-  if (device === 'ledger') {
+  let processesFileOk = false
+  if (device === 'ledger' || device === 'trezor') {
+    const bridgeName = device === 'ledger' ? 'ledger-bridge' : 'trezor-bridge'
     const journal = readProcessesFile(paths)
     if (journal.status === 'invalid') {
-      return [`${invalidMessage(journal)}; it may name a Ledger bridge, so nothing was stopped.`]
+      return [`${invalidMessage(journal)}; it may name a ${DEVICE_LABELS[device]} bridge, so nothing was stopped.`]
     }
-    bridges.push(
-      ...(journal.status === 'ok' ? journal.value : []).filter((recorded) => recorded.name === 'ledger-bridge'),
-    )
+    processesFileOk = journal.status === 'ok'
+    bridges.push(...(journal.status === 'ok' ? journal.value : []).filter((recorded) => recorded.name === bridgeName))
   }
-  const { gone, unresolved } = await stopRecordedGroups(bridges)
-  if (device === 'ledger' && gone.length > 0) {
-    tracking.forgetLedgerBridges(gone)
+  const unresolvedTrezorRecord = device === 'trezor' ? readUnresolvedTrezorBridge(paths) : null
+  const deferredBridges: RecordedProcess[] = []
+  const genericBridges: RecordedProcess[] = []
+  for (const bridge of bridges) {
+    if (unresolvedTrezorRecord !== null && isDeferredTrezorBridge(bridge, unresolvedTrezorRecord)) {
+      deferredBridges.push(bridge)
+    } else {
+      genericBridges.push(bridge)
+    }
+  }
+  const { gone, unresolved } = await stopRecordedGroups(genericBridges)
+  if ((device === 'ledger' || device === 'trezor') && gone.length > 0) {
+    tracking.forgetEmulatorBridges(gone)
   }
   if (unresolved.length > 0) {
     // Its page could still reach the device: keep its journal entry, control record, reservation and containers.
@@ -114,19 +149,42 @@ async function stopDevice(paths: RunPaths, tracking: RunTracking, device: Emulat
       `${unresolved.map(({ recorded, detail }) => `${recorded.name} (PID ${recorded.pid}): ${detail}`).join('; ')}; nothing else was removed. Stop it, then run emulator stop again.`,
     ]
   }
+  if (device === 'trezor') {
+    const state = stateResult.status === 'ok' ? stateResult.value : null
+    const unresolvedRecovery = await resolveUnresolvedTrezorBridge(paths, {
+      beforeUnlink: () => {
+        retireDeferredTrezorBridges(tracking, state, processesFileOk, deferredBridges)
+      },
+    })
+    if (!unresolvedRecovery.ok) {
+      return [`${unresolvedRecovery.error}; nothing else was removed.`]
+    }
+  }
   if (device === 'ledger') {
     rmSync(bridgeRecordFile(paths), { force: true })
+  } else if (device === 'trezor') {
+    rmSync(trezorBridgeRecordFile(paths), { force: true })
   }
-  // A start whose process died can't finish; its containers are removed below like any other.
-  tracking.writeReservation(null)
   const { results, errors } = removeRunContainers(paths, tracking, {
     select: (recorded) => recorded === name,
     log: (line) => {
       console.log(line)
     },
   })
+  let clearedReservation = false
+  if (errors.length === 0) {
+    const reservation = readReservation(paths)
+    if (reservation.status === 'ok' && reservation.value.name === name) {
+      tracking.writeReservation(null)
+      clearedReservation = true
+    }
+  }
   if (results.length === 0 && errors.length === 0) {
-    console.log(`No ${device} emulator recorded for run ${paths.runId}.`)
+    if (clearedReservation) {
+      console.log(`Cleared interrupted ${device} start reservation for run ${paths.runId}.`)
+    } else {
+      console.log(`No ${device} emulator recorded for run ${paths.runId}.`)
+    }
   }
   return errors
 }
@@ -147,7 +205,45 @@ function recordedLedger(paths: RunPaths, needsBridge = false): EmulatorState & {
       `The Ledger emulator's container ${ledger.containerId} is ${formatContainerState(inspected)}; stop it and start it again.`,
     )
   }
-  return { ...ledger, model: ledger.model === 'nanosp' ? 'nanosp' : 'flex' }
+  return { ...ledger, model: ledgerModelOf(ledger.model) }
+}
+
+/** A recorded or requested Trezor model, or the Safe 5 (the default) when none is given. */
+function trezorModelOf(model: string | undefined): TrezorModel {
+  return TREZOR_MODELS.find((candidate) => candidate === model) ?? 'safe5'
+}
+
+interface RecordedTrezor {
+  emulator: EmulatorState & { model: TrezorModel }
+  api: TrezorAgentApi
+}
+
+/** The run's Trezor emulator and authenticated agent client, once its container is running on its daemon; otherwise a failure. */
+function recordedTrezor(paths: RunPaths): RecordedTrezor {
+  const state = requireJsonFile(readRunState(paths)) ?? fail(`Run ${paths.runId} has no run.json.`)
+  const trezor = (state.emulators ?? []).find((emulator) => emulator.device === 'trezor')
+  if (trezor === undefined) {
+    fail(
+      `No Trezor emulator is running for run ${paths.runId}. Start one with ${HELPER} emulator start --device trezor.`,
+    )
+  }
+  const containers = requireJsonFile(readContainersFile(paths)) ?? []
+  const trezorAgent = requireJsonFile(readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths)))
+  const inspected = inspectTracked(
+    trezor.containerId,
+    trackContainers(containers, [trezor], trezorAgent).get(trezor.containerId),
+  )
+  if (inspected.state !== 'running') {
+    fail(
+      `The Trezor emulator's container ${trezor.containerId} is ${formatContainerState(inspected)}; stop it and start it again.`,
+    )
+  }
+  const apiResult = trezorApiFor(paths, trezor)
+  if (apiResult.isErr()) {
+    fail(`Cannot connect to Trezor agent: ${apiResult.unwrapErr()}`)
+  }
+  const model = trezorModelOf(trezor.model)
+  return { emulator: { ...trezor, model }, api: apiResult.unwrap() }
 }
 
 /**
@@ -159,22 +255,38 @@ function controlOf(paths: RunPaths, bridge: NonNullable<EmulatorState['bridge']>
   if (record.status !== 'ok' || record.value.pid !== bridge.pid || record.value.controlPort !== bridge.controlPort) {
     throw new Error(`the bridge (PID ${bridge.pid}) left no usable ${bridgeRecordFile(paths)}`)
   }
-  if (!portOwnedBy(bridge.controlPort, bridge.pid)) {
+  const ownership = ownsProcessOnPort(bridge, bridge.controlPort)
+  if (!ownership.portOwned) {
     throw new Error(`control port ${bridge.controlPort} is not held by the bridge (PID ${bridge.pid})`)
   }
-  if (!isOurProcess(bridge)) {
+  if (!ownership.processOurs) {
     throw new Error(`the bridge (PID ${bridge.pid}) is not this run's process`)
   }
   return bridgeControl(record.value)
 }
 
-function saveDiagnosticShot(paths: RunPaths, what: string, screenshot: string | null): string {
+function trezorControlOf(paths: RunPaths, bridge: NonNullable<EmulatorState['bridge']>): TrezorBridgeControl {
+  const record = readJsonFile(BridgeRecordSchema, trezorBridgeRecordFile(paths))
+  if (record.status !== 'ok' || record.value.pid !== bridge.pid || record.value.controlPort !== bridge.controlPort) {
+    throw new Error(`the Trezor bridge (PID ${bridge.pid}) left no usable ${trezorBridgeRecordFile(paths)}`)
+  }
+  const ownership = ownsProcessOnPort(bridge, bridge.controlPort)
+  if (!ownership.portOwned) {
+    throw new Error(`control port ${bridge.controlPort} is not held by the Trezor bridge (PID ${bridge.pid})`)
+  }
+  if (!ownership.processOurs) {
+    throw new Error(`the Trezor bridge (PID ${bridge.pid}) is not this run's process`)
+  }
+  return trezorBridgeControl(record.value)
+}
+
+function saveDiagnosticShot(paths: RunPaths, device: EmulatorDevice, what: string, screenshot: string | null): string {
   if (screenshot === null) {
     return ''
   }
   try {
     mkdirSync(paths.logsDir, { recursive: true })
-    const file = join(paths.logsDir, `ledger-${what}-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
+    const file = join(paths.logsDir, `${device}-${what}-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
     writeFileSync(file, Buffer.from(screenshot, 'base64'))
     return ` Screen saved to ${file}`
   } catch (error) {
@@ -183,6 +295,25 @@ function saveDiagnosticShot(paths: RunPaths, what: string, screenshot: string | 
     )
     return ''
   }
+}
+
+function reportTrezor(paths: RunPaths, what: string, outcome: TrezorDriveOutcome): never {
+  for (const line of outcome.trace) {
+    console.log(`  ${line}`)
+  }
+  const describe = (s: { kind: string; mainComponent: string; texts: string[] }): string =>
+    s.kind === 'idle' ? 'its idle screen' : `a ${s.kind} screen (${s.mainComponent}) ${JSON.stringify(s.texts)}`
+  if (outcome.kind === 'decided') {
+    const verb = outcome.action === 'approve' ? 'approved' : 'rejected'
+    console.log(`Trezor: ${verb} the prompt (${outcome.steps} step(s)). It now shows ${describe(outcome.ended)}.`)
+    process.exit(0)
+  }
+  if (outcome.kind === 'stepped') {
+    console.log(`Trezor: pressed ${outcome.button}. It now shows ${describe(outcome.ended)}.`)
+    process.exit(0)
+  }
+  const saved = saveDiagnosticShot(paths, 'trezor', what, outcome.screenshot)
+  fail(`Trezor ${what} stopped: ${outcome.detail}.${saved}`)
 }
 
 function report(paths: RunPaths, what: string, stepLabel: string, outcome: DriveOutcome): never {
@@ -206,7 +337,7 @@ function report(paths: RunPaths, what: string, stepLabel: string, outcome: Drive
     console.log(`Ledger: ${stepLabel}. It now shows ${describe(outcome.ended)}.`)
     process.exit(0)
   }
-  const saved = saveDiagnosticShot(paths, what, outcome.screenshot)
+  const saved = saveDiagnosticShot(paths, 'ledger', what, outcome.screenshot)
   if (outcome.kind === 'uncertain') {
     const ackPhrase = outcome.last.ack === 'acked' ? 'last input acknowledged' : 'last input delivery unknown'
     console.error(
@@ -229,6 +360,28 @@ const { values, positionals } = readArgs(
     mode: { type: 'string' },
     recipe: { type: 'string' },
     step: { type: 'string' },
+    account: { type: 'string' },
+    index: { type: 'string' },
+    cancel: { type: 'boolean' },
+  },
+  {
+    usage: USAGE.replace('Usage: ', ''),
+    flags: {
+      run: 'Run to act on; needed when this checkout has more than one.',
+      device: 'ledger, trezor or coldcard.',
+      seed: 'start: primary, secondary or empty (Ledger default primary, Trezor default secondary).',
+      model: 'start: the device model (Ledger default flex, Trezor default safe5).',
+      bridge: 'start: also start the bridge the app reaches the device through.',
+      'auto-approve': 'start --bridge: approve every prompt until the first press or reject (takeover also ends it).',
+      button:
+        'press: one control instead of carrying the prompt through (Ledger left|right|both|next|approve|dismiss; Trezor yes|no|info|next|back|middle).',
+      mode: 'fault: ok clears faults and replugs; Ledger locked|wrong-app|bad-sig; Trezor suite-cancel|suite-deny|suite-down|bad-sig|no-xpub|missing-path|invalid-path.',
+      recipe: 'screenshot: the recipe whose open attempt gets the image.',
+      step: 'screenshot: the step name in the file name.',
+      account: 'pick (Trezor): normal, segwit or legacy.',
+      index: 'pick (Trezor): account index.',
+      cancel: 'pick (Trezor): cancel the waiting account pick.',
+    },
   },
   1,
 )
@@ -244,6 +397,9 @@ const parsed = parseEmulatorCommand({
   mode: values.mode,
   recipe: values.recipe,
   step: values.step,
+  account: values.account,
+  index: values.index,
+  cancel: values.cancel,
 })
 
 if (!parsed.ok) {
@@ -253,6 +409,7 @@ if (!parsed.ok) {
 
 if (values.run !== undefined) {
   checkId('Run', values.run)
+  emulatorStatsStart(values.run)
 }
 
 const { command } = parsed
@@ -264,17 +421,34 @@ switch (command.action) {
     const paths = runPaths(selectRunId(values.run))
     const stateResult = readRunState(paths)
     const containersResult = readContainersFile(paths)
+    const intents = readIntentsFile(paths)
+    const reservation = readReservation(paths)
+    const checkTrezorAgent = command.device === undefined || command.device === 'trezor'
+    const trezorAgentResult = checkTrezorAgent
+      ? readJsonFile(TrezorAgentRecordSchema, trezorAgentRecordFile(paths))
+      : ({ status: 'missing', file: trezorAgentRecordFile(paths) } as const)
     if (stateResult.status === 'invalid') {
       fail(`${invalidMessage(stateResult)}.`)
     }
     if (containersResult.status === 'invalid') {
       fail(`${invalidMessage(containersResult)}.`)
     }
+    if (intents.status === 'invalid') {
+      fail(`${invalidMessage(intents)}.`)
+    }
+    if (reservation.status === 'invalid') {
+      fail(`${invalidMessage(reservation)}.`)
+    }
+    if (trezorAgentResult.status === 'invalid') {
+      fail(`${invalidMessage(trezorAgentResult)}.`)
+    }
     const state = stateResult.status === 'ok' ? stateResult.value : null
     const recordedContainers = containersResult.status === 'ok' ? containersResult.value : []
-    const tracked = trackContainers(recordedContainers, state?.emulators ?? [])
-    const intents = readIntentsFile(paths)
-    const reservation = readReservation(paths)
+    const tracked = trackContainers(
+      recordedContainers,
+      state?.emulators ?? [],
+      trezorAgentResult.status === 'ok' ? trezorAgentResult.value : null,
+    )
     // A create journaled but not yet recorded, and a start in progress, show before anything is running.
     const pending = [
       ...(intents.status === 'ok' ? intents.value : [])
@@ -297,7 +471,8 @@ switch (command.action) {
       (entry) => command.device === undefined || entry.device === command.device,
     )
     const coveredIds = new Set(emulators.map((entry) => entry.containerId))
-    const extraContainers = recordedContainers.filter((entry) => {
+    const imagesByContainerId = new Map(recordedContainers.map((entry) => [entry.containerId, entry.image]))
+    const extraContainers = [...tracked.values()].filter((entry) => {
       if (coveredIds.has(entry.containerId)) {
         return false
       }
@@ -319,12 +494,24 @@ switch (command.action) {
       const inspected = inspectTracked(emulator.containerId, tracked.get(emulator.containerId))
       let screen = ''
       if (emulator.device === 'ledger' && inspected.state === 'running') {
-        const model = emulator.model === 'nanosp' ? 'nanosp' : 'flex'
+        const model = ledgerModelOf(emulator.model)
         try {
           const shown = classifyScreen(model, await speculosApi(emulatorApiUrl(emulator)).screen())
           screen = ` screen=${shown.kind} ${JSON.stringify(shown.texts)}`
         } catch (error) {
           screen = ` screen=unreadable (${error instanceof Error ? error.message : String(error)})`
+        }
+      } else if (emulator.device === 'trezor' && inspected.state === 'running') {
+        const apiResult = trezorApiFor(paths, emulator)
+        if (apiResult.isErr()) {
+          screen = ` screen=unreadable (${apiResult.unwrapErr()})`
+        } else {
+          try {
+            const shown = classifyTrezorScreen(await apiResult.unwrap().screen())
+            screen = ` screen=${shown.kind} (${shown.mainComponent}) ${JSON.stringify(shown.texts)}`
+          } catch (error) {
+            screen = ` screen=unreadable (${error instanceof Error ? error.message : String(error)})`
+          }
         }
       }
       const modelPart = emulator.model !== undefined ? ` model=${emulator.model}` : ''
@@ -333,13 +520,23 @@ switch (command.action) {
         let mode: string
         let extra = ''
         try {
-          const status = await controlOf(paths, emulator.bridge).status()
-          mode = `${status.mode}${status.inFlight === null ? '' : `, APDU waiting ${status.inFlight.seconds} s`}`
-          const q =
-            status.quarantine === null ? 'none' : `${status.quarantine.reason}(gen ${status.quarantine.generation})`
-          const awaiting =
-            status.awaitingContinuation === null ? '' : ` awaiting-continuation=${status.awaitingContinuation.seconds}s`
-          extra = ` fault=${status.fault} attached=${status.attached ? 'yes' : 'no'} generation=${status.generation} quarantine=${q}${awaiting}`
+          if (emulator.device === 'trezor') {
+            const status = await trezorControlOf(paths, emulator.bridge).status()
+            mode = `${status.mode}${status.inFlight === null ? '' : `, call=${status.inFlight}`}`
+            const q =
+              status.quarantine === null ? 'none' : `${status.quarantine.reason}(gen ${status.quarantine.generation})`
+            extra = ` awaiting-pick=${status.awaitingPick ? 'yes' : 'no'} calls=${status.calls.length} fault=${status.fault} attached=${status.attached ? 'yes' : 'no'} generation=${status.generation} quarantine=${q}`
+          } else {
+            const status = await controlOf(paths, emulator.bridge).status()
+            mode = `${status.mode}${status.inFlight === null ? '' : `, APDU waiting ${status.inFlight.seconds} s`}`
+            const q =
+              status.quarantine === null ? 'none' : `${status.quarantine.reason}(gen ${status.quarantine.generation})`
+            const awaiting =
+              status.awaitingContinuation === null
+                ? ''
+                : ` awaiting-continuation=${status.awaitingContinuation.seconds}s`
+            extra = ` fault=${status.fault} attached=${status.attached ? 'yes' : 'no'} generation=${status.generation} quarantine=${q}${awaiting}`
+          }
         } catch (error) {
           mode = `not answering: ${error instanceof Error ? error.message : String(error)}`
         }
@@ -350,9 +547,11 @@ switch (command.action) {
       )
     }
     for (const container of extraContainers) {
-      const inspected = inspectTracked(container.containerId, tracked.get(container.containerId))
+      const inspected = inspectTracked(container.containerId, container)
+      const image = imagesByContainerId.get(container.containerId)
+      const imagePart = image !== undefined ? ` image=${image}` : ''
       console.log(
-        `${container.name}: container=${container.containerId} (${formatContainerState(inspected)}) image=${container.image}`,
+        `${container.name}: container=${container.containerId} (${formatContainerState(inspected)})${imagePart}`,
       )
     }
     process.exit(conflicted ? 1 : 0)
@@ -373,13 +572,43 @@ switch (command.action) {
   }
 
   case 'start': {
+    if (command.device === 'trezor') {
+      const model = trezorModelOf(command.model)
+      try {
+        trezorEmuCacheDir()
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error))
+      }
+      const paths = runPaths(selectRunId(values.run))
+      const state =
+        requireJsonFile(readRunState(paths)) ??
+        fail(`Run ${paths.runId} has no run.json. Launch it first with ${HELPER} launch.`)
+      const launch: TrezorLaunch = { model, seed: command.seed }
+      if (command.bridge !== null) {
+        launch.bridge = { mode: command.bridge, target: state.url }
+      }
+      const started = await startTrezor(paths, launch)
+      if (started.isErr()) {
+        fail(`Trezor emulator did not start: ${started.unwrapErr()}`)
+      }
+      const emulator = started.unwrap()
+      console.log(
+        `Trezor ${model} is ready: container ${emulator.containerId.slice(0, 12)}, agent API ${trezorApiUrl(emulator)} (seed ${emulator.seed})`,
+      )
+      if (emulator.bridge !== undefined) {
+        console.log(
+          `Open Control Center at ${emulator.bridge.url} to reach the Trezor (bridge ${emulator.bridge.mode}).`,
+        )
+      }
+      process.exit(0)
+    }
     if (command.device !== 'ledger') {
       const modelSuffix = command.model !== undefined ? `, model: ${command.model}` : ''
       fail(
         `${DEVICE_LABELS[command.device]} emulator runner is not implemented yet (seed: ${command.seed}${modelSuffix}).`,
       )
     }
-    const model: LedgerModel = command.model === 'nanosp' ? 'nanosp' : 'flex'
+    const model = ledgerModelOf(command.model)
     try {
       ledgerElfCacheDir()
     } catch (error) {
@@ -409,6 +638,30 @@ switch (command.action) {
 
   case 'press':
   case 'reject': {
+    if (command.device === 'trezor') {
+      const paths = runPaths(selectRunId(values.run))
+      const { emulator, api } = recordedTrezor(paths)
+      const button = command.action === 'press' ? command.button : undefined
+      const what = command.action === 'reject' ? 'reject' : button === undefined ? 'approve' : `press-${button}`
+      let outcome: TrezorDriveOutcome
+      if (emulator.bridge !== undefined) {
+        try {
+          const control = trezorControlOf(paths, emulator.bridge)
+          outcome = await (command.action === 'reject' ? control.reject() : control.press(button))
+        } catch (error) {
+          fail(`Trezor ${what} stopped: ${error instanceof Error ? error.message : String(error)}.`)
+        }
+      } else {
+        outcome = await withTrezorDriveLock(paths, async () =>
+          command.action === 'reject'
+            ? driveTrezorPrompt(api, 'reject')
+            : button === undefined
+              ? driveTrezorPrompt(api, 'approve')
+              : pressTrezorOnce(api, button),
+        )
+      }
+      reportTrezor(paths, what, outcome)
+    }
     if (command.device !== 'ledger') {
       notYet(command.device, command.action)
     }
@@ -451,12 +704,53 @@ switch (command.action) {
     report(paths, what, stepLabel, outcome)
   }
 
+  case 'pick': {
+    const paths = runPaths(selectRunId(values.run))
+    const { emulator } = recordedTrezor(paths)
+    if (emulator.bridge === undefined) {
+      fail(
+        `Trezor pick needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+      )
+    }
+    try {
+      const control = trezorControlOf(paths, emulator.bridge)
+      const decision = command.cancel
+        ? ({ cancel: true } as const)
+        : ({ accountType: command.accountType, index: command.index } as const)
+      await control.pick(decision)
+      if (command.cancel) {
+        console.log('Trezor: cancelled account selection.')
+      } else {
+        console.log(`Trezor: picked ${command.accountType} account index ${command.index}.`)
+      }
+      process.exit(0)
+    } catch (error) {
+      fail(`Trezor pick failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  case 'takeover': {
+    const paths = runPaths(selectRunId(values.run))
+    const { emulator } = recordedTrezor(paths)
+    if (emulator.bridge === undefined) {
+      fail(
+        `Trezor takeover needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+      )
+    }
+    try {
+      const status = await trezorControlOf(paths, emulator.bridge).takeover()
+      console.log(`Trezor: manual takeover active (mode=${status.mode}).`)
+      process.exit(0)
+    } catch (error) {
+      fail(`Trezor takeover failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   case 'screenshot': {
-    if (command.device !== 'ledger') {
+    if (command.device !== 'ledger' && command.device !== 'trezor') {
       notYet(command.device, command.action)
     }
     const paths = runPaths(selectRunId(values.run))
-    const ledger = recordedLedger(paths)
     const runFolder = join(EVIDENCE_ROOT, paths.runId)
     const record = requireJsonFile(readJsonFile(RecordSchema, join(runFolder, 'evidence.json')))
     const target = screenshotFolder(record?.attempts ?? [], command.recipe)
@@ -469,21 +763,57 @@ switch (command.action) {
     }
     // The screen first, so a failed read leaves no empty folder behind.
     let png: Buffer
-    try {
-      png = await (ledger.bridge === undefined
-        ? speculosApi(emulatorApiUrl(ledger)).screenshot()
-        : controlOf(paths, ledger.bridge).screenshot())
-    } catch (error) {
-      fail(`Could not read the Ledger screen: ${error instanceof Error ? error.message : String(error)}`)
+    if (command.device === 'trezor') {
+      const { emulator, api } = recordedTrezor(paths)
+      try {
+        png = await (emulator.bridge === undefined
+          ? api.screenshot()
+          : trezorControlOf(paths, emulator.bridge).screenshot())
+      } catch (error) {
+        fail(`Could not read the Trezor screen: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } else {
+      const ledger = recordedLedger(paths)
+      try {
+        png = await (ledger.bridge === undefined
+          ? speculosApi(emulatorApiUrl(ledger)).screenshot()
+          : controlOf(paths, ledger.bridge).screenshot())
+      } catch (error) {
+        fail(`Could not read the Ledger screen: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     mkdirSync(folder, { recursive: true })
-    const file = join(folder, nextShotName(readdirSync(folder), command.step))
+    const file = join(folder, nextShotName(readdirSync(folder), command.step, command.device))
     writeFileSync(file, png)
     console.log(file)
     process.exit(0)
   }
 
   case 'disconnect': {
+    if (command.device === 'trezor') {
+      const paths = runPaths(selectRunId(values.run))
+      const { emulator } = recordedTrezor(paths)
+      if (emulator.bridge === undefined) {
+        fail(
+          `Trezor disconnect needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+        )
+      }
+      try {
+        const status = await trezorControlOf(paths, emulator.bridge).disconnect()
+        if (status.quarantine !== null) {
+          console.log(
+            `Trezor disconnected and quarantined (${status.quarantine.reason}, generation ${status.quarantine.generation}). Restart it with ${HELPER} emulator stop --device trezor, then ${HELPER} emulator start --device trezor --bridge.`,
+          )
+        } else {
+          console.log(
+            `Trezor disconnected: fault=${status.fault}, attached=${status.attached ? 'yes' : 'no'}, generation=${status.generation}. Plug it back in with ${HELPER} emulator fault --device trezor --mode ok.`,
+          )
+        }
+        process.exit(0)
+      } catch (error) {
+        fail(`Trezor disconnect failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     if (command.device !== 'ledger') {
       notYet(command.device, command.action)
     }
@@ -517,6 +847,24 @@ switch (command.action) {
   }
 
   case 'fault': {
+    if (command.device === 'trezor') {
+      const paths = runPaths(selectRunId(values.run))
+      const { emulator } = recordedTrezor(paths)
+      if (emulator.bridge === undefined) {
+        fail(
+          `Trezor fault needs the bridge. Stop the Trezor and start it again with ${HELPER} emulator stop --device trezor && ${HELPER} emulator start --device trezor --bridge.`,
+        )
+      }
+      try {
+        const status = await trezorControlOf(paths, emulator.bridge).fault(command.mode)
+        console.log(
+          `Trezor fault=${status.fault}, attached=${status.attached ? 'yes' : 'no'}, generation=${status.generation}.`,
+        )
+        process.exit(0)
+      } catch (error) {
+        fail(`Trezor fault failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     if (command.device !== 'ledger') {
       notYet(command.device, command.action)
     }

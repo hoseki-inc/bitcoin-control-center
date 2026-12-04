@@ -18,7 +18,7 @@ Preconditions: the baseline, with no fault on.
 
 - **Synced**: on `/accounts`, the header reads `1.79999000 BTC`, `1 Verified`, `2 Unverified` and `Synced`.
 - **Down**: `helpers/verify fault electrum down`. Sentinel reuses balances for a minute, so the header still reads `Synced` until then.
-- **Last synced**: a minute or more after the last scan, reload `/accounts`. The header reads `Last synced 1 minute ago` (or more minutes) with the scan's date and time below it, and every card keeps its balance: `0.05000000 BTC`, `1.00000000 BTC` and `0.74999000 BTC`.
+- **Last synced**: a minute or more after the last scan, reload `/accounts`. The header reads `Last synced 1 minute ago` (or more minutes) with the scan's date and time as screen-reader text beside it, and every card keeps its balance: `0.05000000 BTC`, `1.00000000 BTC` and `0.74999000 BTC`.
 - **Stored proof**: `helpers/verify query --sql "SELECT account_id, MAX(timestamp) AS last_snapshot FROM balance_snapshots GROUP BY account_id"` into `stored.json`: no snapshot is newer than the outage.
 - **Back**: `helpers/verify fault electrum ok`. Within a minute, without a reload, the header reads `Synced` again with the same balances.
 

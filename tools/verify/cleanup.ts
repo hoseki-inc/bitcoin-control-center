@@ -1,11 +1,20 @@
 import { readArgs } from './args'
-import { type CleanupSummary, cleanupRunResources, fail, runPaths, selectRunId } from './run'
+import { type CleanupSummary, cleanupRunResources, fail, runPaths, selectRunId, trackHelperStats } from './run'
 
-// Stops the processes and Docker containers this run started, keeps its logs as evidence, and removes its scratch
-// folder. Never kills by name or port: only the process groups and container IDs recorded for this run.
-// Usage: helpers/verify cleanup [--run <id>]
-
-const paths = runPaths(selectRunId(readArgs({ run: { type: 'string' } }).values.run))
+const recordHelperStats = trackHelperStats('cleanup')
+const paths = runPaths(
+  selectRunId(
+    readArgs(
+      { run: { type: 'string' } },
+      {
+        usage:
+          "helpers/verify cleanup [--run <id>]. Stops the run's processes and containers, keeps its logs and removes its scratch folder.",
+        flags: { run: 'Run to act on; needed when this checkout has more than one.' },
+      },
+    ).values.run,
+  ),
+)
+recordHelperStats(paths.runId)
 let summary: CleanupSummary
 try {
   summary = await cleanupRunResources(paths)

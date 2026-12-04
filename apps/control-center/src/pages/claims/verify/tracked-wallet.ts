@@ -12,13 +12,15 @@ const keyAndBranch = /([a-zA-Z]pub[1-9A-HJ-NP-Za-km-z]+)([^,)]*)/g
 
 /**
  * A descriptor as Control Center saves it: no checksum or key origins, and each key followed by its receive and change
- * branches. Null unless every key uses the same receive or change branch, written as /0/*, /1/*, /<0;1>/* or /**,
- * since each address combines every key's key at the same position.
+ * branches. Null unless every key uses the same receive or change branch, written as /0/*, /1/*, /<0;1>/*, /**, or
+ * omitted when allowBranchless is true, since each address combines every key's key at the same position.
  */
-function asSaved(descriptor: string): string | null {
+function asSaved(descriptor: string, allowBranchless = false): string | null {
   const body = (descriptor.split('#')[0] ?? '').replace(/\[[^\]]*\]/g, '')
   const branches = new Set(
-    Array.from(body.matchAll(keyAndBranch), ([, , branch]) => branch?.replace('/**', '/<0;1>/*')),
+    Array.from(body.matchAll(keyAndBranch), ([, , branch]) =>
+      allowBranchless && branch === '' ? '/<0;1>/*' : branch?.replace('/**', '/<0;1>/*'),
+    ),
   )
   const [branch] = branches
   const isTrackable = branches.size === 1 && ['/0/*', '/1/*', '/<0;1>/*'].includes(branch ?? '')
@@ -66,8 +68,9 @@ export function parseTrackedWallet(
   // A receive descriptor and its change descriptor can be pasted together; the first says enough.
   const first = text.split(/\s+/)[0] ?? text
   if (first.includes('(')) {
-    const account = SingleSigAccount.fromDescriptor(first).unwrapOr(null)
-    const saved = asSaved(first)
+    const candidate = asSaved(first) !== null ? first : text
+    const account = SingleSigAccount.fromDescriptor(candidate).unwrapOr(null)
+    const saved = asSaved(candidate, true)
     return account !== null && saved !== null && saved === asSaved(account.descriptor())
       ? { kind: 'singlesig', account }
       : null

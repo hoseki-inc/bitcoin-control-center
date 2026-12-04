@@ -6,11 +6,12 @@ import { encodeHwAppBtcSignature } from '@hoseki/packages/ui/wallet-ui/ledger/le
 import LedgerBtcApp from '@ledgerhq/hw-app-btc'
 import TransportWebHID from '@ledgerhq/hw-transport-webhid'
 import { Verifier } from 'bip322-js'
-import { type Browser, chromium } from 'playwright-core'
+import { type Browser, type Page, chromium } from 'playwright-core'
 import { z } from 'zod'
+import { VERIFY_PIN } from '../client'
 import { bridgeControl } from '../emulators/ledger-bridge'
 import { LEDGER_VENDOR_ID, installWebHidShim } from '../emulators/webhid-shim'
-import { ChildEnv, type ChildProcess, runCommandResult, spawnDetached, verifyHelperEnv } from '../process'
+import { ChildEnv, type ChildProcess, runCommandResult, spawnDetached, verifyCliHelperEnv } from '../process'
 import {
   BridgeRecordSchema,
   EVIDENCE_ROOT,
@@ -34,11 +35,15 @@ import {
   CHROME_EXECUTABLE,
   HELPER_BIN,
   type HelperCallOptions,
+  RECIPE_TEARDOWN_TIMEOUT_MS,
   type SqlRow,
+  fillPinInput,
   queryRunDatabase,
+  runBoundedTeardown,
   runHelperAsync,
   runHelperChecked,
 } from './context'
+import { formatSentinelSignedMessage, verifyStoredSignatureOracle } from './signature-oracle'
 
 const APP_MESSAGE =
   'I, the owner, affirm sole control of this account. No other third-party claims/access permitted. Ownership revocable solely by me. ID=9nQurUa5DFGSQVgVEYE9Y'
@@ -47,6 +52,17 @@ const PRIMARY_NATIVE_SEGWIT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fy
 const SpeculosEventsSchema = z.object({
   events: z.array(z.object({ text: z.string().optional() })),
 })
+
+export interface JourneyBudget {
+  startedAtMs: number
+  timeoutMs: number
+}
+
+export function formatJourneyPhaseBudget(phase: string, budget: JourneyBudget, nowMs = Date.now()): string {
+  const elapsedMs = Math.max(0, nowMs - budget.startedAtMs)
+  const remainingMs = Math.max(0, budget.timeoutMs - elapsedMs)
+  return `[phase:${phase}] elapsed=${(elapsedMs / 1000).toFixed(1)}s remaining=${(remainingMs / 1000).toFixed(1)}s budget=${(budget.timeoutMs / 1000).toFixed(1)}s`
+}
 
 export interface LedgerExerciseContext {
   runId: string
@@ -57,6 +73,8 @@ export interface LedgerExerciseContext {
   onBrowser?: (browser: Browser) => void
   onBrowserClosed?: (browser: Browser) => void
   onTrackRunState?: () => void
+  onRecipeCompleted?: () => void
+  journeyBudget?: JourneyBudget
 }
 
 function helperOptsFor(ctx: Pick<LedgerExerciseContext, 'log' | 'onSpawn'>): HelperCallOptions {
@@ -95,7 +113,7 @@ interface ChildCloseOutcome {
 async function waitChildClose(
   child: ChildProcess,
   recorded: RecordedProcess | null,
-  timeoutMs = 15_000,
+  timeoutMs = 30_000,
 ): Promise<ChildCloseOutcome> {
   return new Promise((done) => {
     let settled = false
@@ -127,7 +145,7 @@ async function waitForBridgeDriveIdle(runId: string): Promise<void> {
   if (record.status !== 'ok') {
     throw new Error(`Missing bridge record for ${runId}`)
   }
-  await bridgeControl(record.value, 15_000).screenshot()
+  await bridgeControl(record.value, 30_000).screenshot()
 }
 
 async function readBridgeStatusMode(runId: string, log: (line: string) => void): Promise<string> {
@@ -271,6 +289,78 @@ export async function waitForDeviceState(options: WaitForDeviceStateOptions): Pr
   }
 }
 
+export interface ProveControlPage {
+  isProveControlVisible: () => Promise<boolean>
+  isNextVisible: () => Promise<boolean>
+  clickNext: (timeoutMs: number) => Promise<void>
+}
+
+export interface AdvanceToProveControlOptions {
+  page: ProveControlPage
+  timeoutMs?: number
+  pollMs?: number
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+  onNextClick?: () => void
+}
+
+function createProveControlPage(page: Page): ProveControlPage {
+  const proveButton = page.getByRole('button', { name: 'Prove Control', exact: true }).first()
+  const nextButton = page.getByRole('button', { name: 'Next', exact: true }).first()
+  return {
+    isProveControlVisible: async () => proveButton.isVisible(),
+    isNextVisible: async () => nextButton.isVisible(),
+    clickNext: async (timeoutMs: number) => {
+      await nextButton.click({ timeout: timeoutMs })
+    },
+  }
+}
+
+export async function advanceToProveControlStep(options: AdvanceToProveControlOptions): Promise<number> {
+  const timeoutMs = options.timeoutMs ?? 30_000
+  const pollMs = options.pollMs ?? 150
+  const sleep = options.sleep ?? wait
+  const now = options.now ?? Date.now
+  const deadline = now() + timeoutMs
+  let nextClicks = 0
+  let lastClickErrorMessage: string | null = null
+
+  const timeoutError = (): Error => {
+    const detail = lastClickErrorMessage !== null ? ` (last Next click error: ${lastClickErrorMessage})` : ''
+    return new Error(
+      `Timed out waiting for Prove Control button within ${timeoutMs}ms after ${nextClicks} Next clicks${detail}`,
+    )
+  }
+
+  for (;;) {
+    if (await options.page.isProveControlVisible()) {
+      return nextClicks
+    }
+    const remaining = deadline - now()
+    if (remaining <= 0) {
+      throw timeoutError()
+    }
+    if (await options.page.isNextVisible()) {
+      try {
+        await options.page.clickNext(Math.min(5_000, remaining))
+        nextClicks += 1
+        lastClickErrorMessage = null
+        options.onNextClick?.()
+      } catch (error) {
+        lastClickErrorMessage = error instanceof Error ? error.message : String(error)
+      }
+      if (await options.page.isProveControlVisible()) {
+        return nextClicks
+      }
+    }
+    const afterRemaining = deadline - now()
+    if (afterRemaining <= 0) {
+      throw timeoutError()
+    }
+    await sleep(Math.min(pollMs, afterRemaining))
+  }
+}
+
 function runQuerySql(runId: string, sql: string): SqlRow[] {
   const paths = runPaths(runId)
   const state = readJsonOrThrow(readRunState(paths))
@@ -293,6 +383,12 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
 
   let shot = 0
   const traceLines: string[] = ['# Trace: add-ledger (Playwright with Chrome)']
+  const journeyBudget: JourneyBudget = ctx.journeyBudget ?? { startedAtMs: Date.now(), timeoutMs: 360_000 }
+  const logPhase = (phase: string): void => {
+    const line = formatJourneyPhaseBudget(phase, journeyBudget)
+    log(line)
+    traceLines.push(`- ${line}`)
+  }
   const ownBrowser =
     sharedBrowser === undefined
       ? await chromium.launch({
@@ -326,6 +422,10 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await page.getByRole(role, { name, exact: true }).first().click({ timeout: 30_000 })
     traceLines.push(`- clicked ${role} ${name}`)
   }
+  const seeButton = async (name: string): Promise<void> => {
+    await page.getByRole('button', { name, exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    traceLines.push(`- saw: button ${name}`)
+  }
   const doctorExpect = async (expectPass: boolean): Promise<void> => {
     const res = await runHelperAsync(['doctor', '--run', runId, '--save', attemptDir], helperOpts)
     if ((res.code === 0) !== expectPass) {
@@ -334,10 +434,15 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       )
     }
   }
-  const proveFlow = async (): Promise<void> => {
-    await click('button', 'Next')
-    await click('button', 'Next')
-    await seeText('Proving Control With Your Ledger')
+  const proveFlow = async (beforeProve?: () => Promise<void>): Promise<void> => {
+    await advanceToProveControlStep({
+      page: createProveControlPage(page),
+      onNextClick: () => {
+        traceLines.push('- clicked button Next')
+      },
+    })
+    traceLines.push('- saw: button Prove Control')
+    await beforeProve?.()
     await click('button', 'Prove Control')
     await waitForDeviceState({
       runId,
@@ -357,28 +462,35 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       await click('button', 'Retry')
     }
     await page.waitForLoadState('load')
-    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
   }
   const buildSql = (id: string, withAddress: boolean): string =>
     `SELECT a.id, a.status, k.derivation_path, c.id AS challenge_id, s.id AS message_id, c.is_satisfied, length(s.signature) AS signature_length, s.signed_at${withAddress ? ', s.address' : ''} FROM accounts a JOIN keystores k ON k.account_id = a.id JOIN challenges c ON c.account_id = a.id JOIN signed_messages s ON s.challenge_id = c.id AND s.keystore_id = k.id WHERE a.id = '${id}' AND k.wallet = 'ledger'`
   const queryClaim = (id: string, file: string, withAddress = false): SqlRow => {
     const rows = runQuerySql(runId, buildSql(id, withAddress))
     writeFileSync(join(attemptDir, file), `${JSON.stringify(rows, null, 2)}\n`)
+    assert.equal(rows.length, 1, `Expected one claim row in ${file}`)
     const first = rows[0]
     assert.ok(first !== undefined, `Expected claim row in ${file}`)
     return first
   }
 
+  let recipeFailed = false
   try {
+    logPhase('start')
     let url = ctx.driveUrl
     await page.goto(`${url}/accounts`)
     await click('link', 'Add Account')
     await page.getByText('Ledger', { exact: true }).first().click()
     await seeText('Verifying Ownership With Your Ledger')
+    await seeButton('Back')
+    await seeButton('Next')
 
+    logPhase('fault-locked')
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'locked', '--run', runId], helperOpts)
     await click('button', 'Next')
     await seeText('Locked device. Unlock the device and click retry.')
+    await seeButton('Retry')
     await snap('locked')
     await waitForDeviceState({
       runId,
@@ -388,16 +500,24 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     })
     await doctorExpect(false)
 
+    logPhase('fault-wrong-app')
     await runHelperChecked(
       ['emulator', 'fault', '--device', 'ledger', '--mode', 'wrong-app', '--run', runId],
       helperOpts,
     )
     await click('button', 'Retry')
-    await page.waitForTimeout(800)
+    await Promise.race([
+      page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 }),
+      page
+        .getByText('Wrong app open. Please open the Bitcoin app on your device and click retry.', { exact: true })
+        .first()
+        .waitFor({ state: 'visible', timeout: 30_000 }),
+    ])
     if ((await page.getByRole('button', { name: 'Next', exact: true }).count()) > 0) {
       await click('button', 'Next')
     }
     await seeText('Wrong app open. Please open the Bitcoin app on your device and click retry.')
+    await seeButton('Retry')
     await snap('wrong-app')
     await doctorExpect(false)
     await waitForDeviceState({
@@ -407,14 +527,21 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       helperOpts,
     })
 
+    logPhase('scan-and-connect')
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId], helperOpts)
     await doctorExpect(true)
     await click('button', 'Retry')
-    await page.waitForTimeout(800)
+    await Promise.race([
+      page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 60_000 }),
+      page.getByText('Scan complete!', { exact: true }).first().waitFor({ state: 'visible', timeout: 60_000 }),
+    ])
     if ((await page.getByRole('button', { name: 'Next', exact: true }).count()) > 0) {
       await click('button', 'Next')
     }
     await seeText('Scan complete!', 60_000)
+    await seeText('0.05000000 BTC')
+    await seeText('0.15000000 BTC')
+    assert.equal(await page.getByRole('button', { name: 'Select Bitcoin 1', exact: true }).count(), 3)
     await snap('scan-complete')
     const card = page
       .locator('div')
@@ -422,24 +549,26 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       .filter({ has: page.getByRole('button', { name: 'Select Bitcoin 1' }) })
       .last()
     await card.getByRole('button', { name: 'Select Bitcoin 1' }).click()
+    await seeText('Continue verification with the selected account?')
+    await seeButton('No, Cancel')
     await click('button', 'Yes, Continue')
     await page.waitForURL(/\/accounts\/[^/]+\/signing/, { timeout: 30_000 })
     const claimId = new URL(page.url()).pathname.split('/')[2] ?? ''
-    await click('button', 'Next')
-    await click('button', 'Next')
-    await seeText('Proving Control With Your Ledger')
-    const before = queryClaim(claimId, 'stored-connect.json')
+    const onSigning = async (): Promise<void> => {
+      await page.waitForURL(new RegExp(`/accounts/${claimId}/signing$`), { timeout: 30_000 })
+    }
+    let before: SqlRow | undefined
+    await proveFlow(async () => {
+      await seeText('Proving Control With Your Ledger')
+      await seeText(PRIMARY_NATIVE_SEGWIT_ADDRESS)
+      await seeText("m/84'/0'/0'/0/0")
+      before = queryClaim(claimId, 'stored-connect.json')
+    })
+    assert.ok(before !== undefined)
+    assert.equal(before['derivation_path'], 'm/84h/0h/0h')
     const triple = (row: SqlRow): string =>
       `${String(row['id'])}|${String(row['challenge_id'])}|${String(row['message_id'])}`
     const expectedTriple = triple(before)
-
-    await click('button', 'Prove Control')
-    await waitForDeviceState({
-      runId,
-      label: 'review prompt',
-      predicate: (statusText) => /screen=review\b/.test(statusText),
-      helperOpts,
-    })
     await snap('before-unplug')
     await runHelperChecked(
       [
@@ -457,9 +586,12 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       helperOpts,
     )
 
+    logPhase('disconnect-recovery')
     await runHelperChecked(['emulator', 'disconnect', '--device', 'ledger', '--run', runId], helperOpts)
-    await seeText('Ledger device disconnected', 15_000)
-    await seeText('An unknown error occurred when connecting to your Ledger. Please try again.', 15_000)
+    await seeText('Ledger device disconnected', 30_000)
+    await seeText('An unknown error occurred when connecting to your Ledger. Please try again.', 30_000)
+    await seeText('Plug in your device and click in retry.')
+    await seeButton('Retry')
     await snap('disconnect-toast-and-error')
     await waitForDeviceState({
       runId,
@@ -486,31 +618,44 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await doctorExpect(false)
     const disc = queryClaim(claimId, 'stored-disconnected.json')
 
+    logPhase('reject-recovery')
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId], helperOpts)
+    await waitForDeviceState({
+      runId,
+      label: 'attached after replug',
+      predicate: (statusText) => /attached=yes\b/.test(statusText),
+      helperOpts,
+    })
     await doctorExpect(true)
     await retryThen()
+    await onSigning()
     await proveFlow()
     await runHelperChecked(['emulator', 'reject', '--device', 'ledger', '--run', runId], helperOpts)
     await seeText('The user rejected the the action on the device.')
+    await seeButton('Retry')
     await snap('user-reject')
     const rej = queryClaim(claimId, 'stored-rejected.json')
 
+    logPhase('bad-sig-recovery')
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'bad-sig', '--run', runId], helperOpts)
     await doctorExpect(false)
     await click('button', 'Retry')
-    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await onSigning()
     await proveFlow()
     await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
     await seeText('Unknown error: Invalid signature')
+    await seeButton('Retry')
     await snap('bad-sig')
     const bad = queryClaim(claimId, 'stored-bad-signature.json')
 
+    logPhase('flex-verify-and-details')
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId], helperOpts)
     await waitForDeviceState({
       runId,
       label: 'idle before sign',
       predicate: (statusText) => /screen=idle\b/.test(statusText),
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       helperOpts,
     }).catch(async () => {
       await runHelperAsync(
@@ -520,11 +665,19 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     })
     await doctorExpect(true)
     await click('button', 'Retry')
-    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 15_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await onSigning()
     await proveFlow()
     await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
-    await page.waitForURL(/\/accounts\/verify\/receipt\//, { timeout: 30_000 })
+    await page.waitForURL(new RegExp(`/accounts/verify/receipt/${claimId}$`), { timeout: 30_000 })
     await seeText('Ledger Verified!')
+    await seeText('0.20000000')
+    await page
+      .getByText(/^verified$/i)
+      .first()
+      .waitFor({ state: 'visible', timeout: 30_000 })
+    await page.getByText('Generate Statement', { exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await seeButton('View Ledger')
     await page.waitForTimeout(1_000)
     await snap('verified-receipt')
     const okRow = queryClaim(claimId, 'stored-verified.json', true)
@@ -548,9 +701,15 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     assert.equal(okRow['address'], PRIMARY_NATIVE_SEGWIT_ADDRESS)
     await click('button', 'View Ledger')
     await seeText('Bitcoin Native Segwit 1')
-    await seeText('0.20000000')
+    await seeText('0.20000000 BTC')
+    await page
+      .getByText(/^verified$/i)
+      .first()
+      .waitFor({ state: 'visible', timeout: 30_000 })
+    await seeText('Native SegWit (P2WPKH)')
     await snap('account-details')
 
+    logPhase('empty-seed-scan')
     ctx.onTrackRunState?.()
     await runHelperChecked(['emulator', 'stop', '--device', 'ledger', '--run', runId], helperOpts)
     const emptyStart = await runHelperChecked(
@@ -564,8 +723,17 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await page.goto(`${url}/accounts/verify/ledger`)
     await click('button', 'Next')
     await seeText('No wallets found', 60_000)
+    await seeButton('Back')
+    assert.equal(
+      runQuerySql(
+        runId,
+        "SELECT a.id FROM accounts a JOIN keystores k ON k.account_id = a.id WHERE k.wallet = 'ledger'",
+      ).length,
+      1,
+    )
     await snap('no-wallets')
 
+    logPhase('nanosp-start-and-scan')
     ctx.onTrackRunState?.()
     await runHelperChecked(['emulator', 'stop', '--device', 'ledger', '--run', runId], helperOpts)
     const nanoStart = await runHelperChecked(
@@ -587,10 +755,13 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     await nanoCard.getByRole('button', { name: 'Select Bitcoin 1' }).click()
     await click('button', 'Yes, Continue')
     await page.waitForURL(/\/accounts\/[^/]+\/signing/, { timeout: 30_000 })
+    logPhase('nanosp-prove-and-press')
     await proveFlow()
     await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
+    logPhase('nanosp-verify-and-db')
     await page.waitForURL(/\/accounts\/verify\/receipt\//, { timeout: 60_000 })
     await seeText('Ledger Verified!')
+    await seeText('0.15000000')
     await page.waitForTimeout(1_000)
     await snap('nanosp-verified')
     const finalRows = runQuerySql(
@@ -598,21 +769,21 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
       "SELECT a.status, k.derivation_path FROM accounts a JOIN keystores k ON k.account_id = a.id WHERE k.wallet = 'ledger' ORDER BY k.derivation_path",
     )
     writeFileSync(join(attemptDir, 'stored-final.json'), `${JSON.stringify(finalRows, null, 2)}\n`)
-    assert.equal(
-      finalRows.some((row) => row['status'] === 'verified' && row['derivation_path'] === 'm/49h/0h/0h'),
-      true,
-      `Missing verified m/49h/0h/0h row: ${JSON.stringify(finalRows)}`,
-    )
-    assert.equal(
-      finalRows.some((row) => row['status'] === 'verified' && row['derivation_path'] === 'm/84h/0h/0h'),
-      true,
-      `Missing verified m/84h/0h/0h row: ${JSON.stringify(finalRows)}`,
+    assert.deepEqual(
+      finalRows.map((row) => [row['status'], row['derivation_path']]),
+      [
+        ['verified', 'm/49h/0h/0h'],
+        ['verified', 'm/84h/0h/0h'],
+      ],
     )
     await doctorExpect(true)
+    logPhase('complete')
     writeFileSync(join(attemptDir, 'trace.md'), `${traceLines.join('\n')}\n`)
     await runHelperChecked(['evidence', 'record', 'add-ledger', '--status', 'verified', '--run', runId], helperOpts)
+    ctx.onRecipeCompleted?.()
     log('add-ledger verified')
   } catch (error) {
+    recipeFailed = true
     await snap('failure').catch(() => {})
     await runHelperAsync(
       [
@@ -630,10 +801,21 @@ export async function runAddLedgerRecipe(ctx: LedgerExerciseContext): Promise<vo
     )
     throw error
   } finally {
-    await browserCtx.close().catch(() => {})
-    if (ownBrowser !== null) {
-      await ownBrowser.close().catch(() => {})
-      ctx.onBrowserClosed?.(ownBrowser)
+    const teardownWork = async (): Promise<void> => {
+      await browserCtx.close().catch(() => {})
+      if (ownBrowser !== null) {
+        await ownBrowser.close().catch(() => {})
+        ctx.onBrowserClosed?.(ownBrowser)
+      }
+    }
+    if (recipeFailed) {
+      try {
+        await runBoundedTeardown(RECIPE_TEARDOWN_TIMEOUT_MS, `${runId} add-ledger`, teardownWork)
+      } catch (teardownErr) {
+        log(teardownErr instanceof Error ? teardownErr.message : String(teardownErr))
+      }
+    } else {
+      await runBoundedTeardown(RECIPE_TEARDOWN_TIMEOUT_MS, `${runId} add-ledger`, teardownWork)
     }
   }
 }
@@ -682,13 +864,37 @@ export async function runHardwareTestPageRecipe(ctx: LedgerExerciseContext): Pro
     }
   }
   const box = page.locator('textarea').first()
+  const BoxValuesSchema = z.array(z.string())
+  /** Records every value the box shows, so a click that clears it and prints the same model still counts. */
+  const watchBox = async (): Promise<void> => {
+    await box.evaluate((el) => {
+      const seen: string[] = []
+      el.dataset['verifySeen'] = '[]'
+      new MutationObserver(() => {
+        if (el instanceof HTMLTextAreaElement) {
+          seen.push(el.value)
+          el.dataset['verifySeen'] = JSON.stringify(seen)
+        }
+      }).observe(el, { childList: true, characterData: true, subtree: true })
+    })
+  }
+  const boxValues = async (): Promise<string[]> =>
+    parseUnknown(BoxValuesSchema, JSON.parse((await box.getAttribute('data-verify-seen')) ?? '[]')).expect('box values')
+  const freshPage = async (): Promise<void> => {
+    await page.getByText('Hardware Wallet Test Page').first().waitFor({ state: 'visible', timeout: 30_000 })
+    await page
+      .getByRole('button', { name: 'Show Trezor Device Details', exact: true })
+      .waitFor({ state: 'visible', timeout: 30_000 })
+    await page.waitForTimeout(800)
+    assert.equal(await box.inputValue(), '')
+  }
   const clickDetails = async (expected: RegExp): Promise<void> => {
     const prev = await box.inputValue()
     await page
       .getByRole('button', { name: 'Show Ledger Device Details', exact: true })
       .first()
       .click({ timeout: 30_000 })
-    const deadline = Date.now() + 15_000
+    const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       const value = await box.inputValue()
       if (value !== prev && value.trim() !== '') {
@@ -703,8 +909,7 @@ export async function runHardwareTestPageRecipe(ctx: LedgerExerciseContext): Pro
 
   try {
     await page.goto(`${driveUrl}/test/hardware-wallets`)
-    await page.getByText('Hardware Wallet Test Page').first().waitFor({ state: 'visible', timeout: 30_000 })
-    await page.waitForTimeout(800)
+    await freshPage()
     await clickDetails(/"model": "Unknown"/)
     await snap('first-click-unknown')
     await clickDetails(/"model": "Ledger\sFlex"/)
@@ -718,14 +923,20 @@ export async function runHardwareTestPageRecipe(ctx: LedgerExerciseContext): Pro
 
     await runHelperChecked(['emulator', 'disconnect', '--device', 'ledger', '--run', runId], helperOpts)
     await page.waitForTimeout(500)
+    await watchBox()
     await page.getByRole('button', { name: 'Show Ledger Device Details', exact: true }).first().click()
-    await page.waitForTimeout(3_000)
-    assert.match(await box.inputValue(), /Ledger\sFlex/)
+    const cachedDeadline = Date.now() + 10_000
+    let values = await boxValues()
+    while (Date.now() < cachedDeadline && !(values.includes('') && /Ledger\sFlex/.test(values.at(-1) ?? ''))) {
+      await wait(50)
+      values = await boxValues()
+    }
+    assert.equal(values.includes(''), true, `Expected the click to clear the box first, saw ${JSON.stringify(values)}`)
+    assert.match(await box.inputValue(), /"model": "Ledger\sFlex"/)
     await snap('same-page-disconnect')
 
     await page.reload()
-    await page.getByText('Hardware Wallet Test Page').first().waitFor({ state: 'visible', timeout: 30_000 })
-    await page.waitForTimeout(800)
+    await freshPage()
     await waitForDeviceState({
       runId,
       label: 'detached after disconnect',
@@ -738,8 +949,7 @@ export async function runHardwareTestPageRecipe(ctx: LedgerExerciseContext): Pro
 
     await runHelperChecked(['emulator', 'fault', '--device', 'ledger', '--mode', 'ok', '--run', runId], helperOpts)
     await page.reload()
-    await page.getByText('Hardware Wallet Test Page').first().waitFor({ state: 'visible', timeout: 30_000 })
-    await page.waitForTimeout(800)
+    await freshPage()
     await clickDetails(/"model": "Unknown"/)
     await clickDetails(/"model": "Ledger\sFlex"/)
     await snap('replug-recovered')
@@ -872,7 +1082,41 @@ export async function runQuarantineExercise(ctx: LedgerExerciseContext, restart:
   }
 }
 
-async function waitForControlConnection(runId: string, isDone?: () => boolean, timeoutMs = 15_000): Promise<void> {
+const PRESS_RECEIVED_LINE = 'control /press received, reply pending'
+
+function countPressReceived(logFile: string): number {
+  if (!existsSync(logFile)) {
+    return 0
+  }
+  return readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.endsWith(` ${PRESS_RECEIVED_LINE}`)).length
+}
+
+/**
+ * Waits until the bridge logs that it has a new press whose reply is still pending. A TCP connection on the control
+ * port is not enough: under load the press can still be checking port ownership when one shows up.
+ */
+async function waitForPressReceived(
+  logFile: string,
+  before: number,
+  isDone: () => boolean,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (countPressReceived(logFile) > before) {
+      return
+    }
+    if (isDone()) {
+      throw new Error(`emulator press finished before the bridge logged "${PRESS_RECEIVED_LINE}" in ${logFile}`)
+    }
+    await wait(50)
+  }
+  throw new Error(`The bridge did not log "${PRESS_RECEIVED_LINE}" in ${logFile} within ${timeoutMs} ms`)
+}
+
+async function waitForControlConnection(runId: string, isDone?: () => boolean, timeoutMs = 30_000): Promise<void> {
   const state = readJsonOrThrow(readRunState(runPaths(runId)))
   const controlPort = state?.emulators?.[0]?.bridge?.controlPort
   assert.ok(controlPort !== undefined, `Missing bridge controlPort for ${runId}`)
@@ -884,6 +1128,7 @@ async function waitForControlConnection(runId: string, isDone?: () => boolean, t
     }
     const conn = runCommandResult('lsof', ['-nP', `-iTCP:${controlPort}`, '-sTCP:ESTABLISHED', '-t'], {
       env: ChildEnv.with(),
+      timeoutMs: 30_000,
     })
     const externalPids = conn.stdout
       .split(/\s+/)
@@ -996,11 +1241,11 @@ export async function runManualExercise(ctx: LedgerExerciseContext, model: 'flex
   log(`$ helpers/verify emulator press --device ledger --run ${runId}`)
   const waitPress = spawnDetached(HELPER_BIN, ['emulator', 'press', '--device', 'ledger', '--run', runId], {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv(),
+    env: verifyCliHelperEnv(),
   })
   ctx.onSpawn?.(waitPress)
   const waitPressRecorded = captureSpawnedGroup(waitPress, `${runId}-wait-press`)
-  const waitPressExit = waitChildClose(waitPress, waitPressRecorded, 15_000)
+  const waitPressExit = waitChildClose(waitPress, waitPressRecorded, 30_000)
   await waitForControlConnection(runId)
   assert.equal(signalVerifiedGroup(waitPress, waitPressRecorded, 'SIGINT'), true)
   const intOutcome = await waitPressExit
@@ -1049,11 +1294,11 @@ export async function runManualExercise(ctx: LedgerExerciseContext, model: 'flex
   log(`$ helpers/verify emulator press --device ledger --run ${runId}`)
   const navDriver = spawnDetached(HELPER_BIN, ['emulator', 'press', '--device', 'ledger', '--run', runId], {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv(),
+    env: verifyCliHelperEnv(),
   })
   ctx.onSpawn?.(navDriver)
   const navDriverRecorded = captureSpawnedGroup(navDriver, `${runId}-nav-press`)
-  const navExit = waitChildClose(navDriver, navDriverRecorded, 15_000)
+  const navExit = waitChildClose(navDriver, navDriverRecorded, 30_000)
   let changedScreen = initialScreen
   for (let i = 0; i < 600; i += 1) {
     const current = JSON.stringify(await readSpeculosScreen(healthUrl))
@@ -1169,7 +1414,10 @@ function verifyBridgeListenerIdentity(
   assert.equal(isOurProcess(bridge), true, `Bridge leader PID ${bridge.pid} identity mismatch`)
   const targetPgid = processGroups([targetPid]).get(targetPid)
   assert.equal(targetPgid, bridge.pid, `Control listener PID ${targetPid} PGID ${String(targetPgid)} !== ${bridge.pid}`)
-  const cmdCheck = runCommandResult('ps', ['-p', String(targetPid), '-o', 'command='], { env: ChildEnv.with() })
+  const cmdCheck = runCommandResult('ps', ['-p', String(targetPid), '-o', 'command='], {
+    env: ChildEnv.with(),
+    timeoutMs: 30_000,
+  })
   assert.equal(cmdCheck.error, null, `ps failed for listener PID ${targetPid}`)
   assert.equal(cmdCheck.status, 0, `ps exited ${String(cmdCheck.status)} for listener PID ${targetPid}`)
   assert.equal(
@@ -1195,6 +1443,7 @@ export async function runKilledBridgeExercise(ctx: LedgerExerciseContext): Promi
   assert.match(preKillStatus, /\bmanual\b/, preKillStatus)
   const psCheck = runCommandResult('ps', ['-p', String(bridge.pid), '-o', 'lstart=,command='], {
     env: ChildEnv.with({ TZ: 'UTC', LC_ALL: 'C' }),
+    timeoutMs: 30_000,
   })
   assert.equal(psCheck.error === null && psCheck.status === 0, true)
   assert.equal(psCheck.stdout.includes(bridge.startedAt) && psCheck.stdout.includes('ledger-bridge-daemon'), true)
@@ -1205,8 +1454,13 @@ export async function runKilledBridgeExercise(ctx: LedgerExerciseContext): Promi
   assert.ok(targetPid !== undefined)
   verifyBridgeListenerIdentity(bridge, targetPid, runId)
   log(`Verified control listener PID ${targetPid} (PGID ${bridge.pid}) for run ${runId}`)
-  const pressPromise = runHelperAsync(['emulator', 'press', '--device', 'ledger', '--run', runId], opts)
-  await waitForControlConnection(runId)
+  const bridgeLog = join(runPaths(runId).logsDir, 'ledger-bridge.log')
+  const receivedBefore = countPressReceived(bridgeLog)
+  let pressDone = false
+  const pressPromise = runHelperAsync(['emulator', 'press', '--device', 'ledger', '--run', runId], opts).finally(() => {
+    pressDone = true
+  })
+  await waitForPressReceived(bridgeLog, receivedBefore, () => pressDone)
   verifyBridgeListenerIdentity(bridge, targetPid, runId)
   process.kill(targetPid, 'SIGKILL')
   const pressOut = await pressPromise
@@ -1288,7 +1542,7 @@ export async function runInterruptLaunchExercise(
   log(`$ helpers/verify launch --emulator ledger --run ${runId}`)
   const child = spawnDetached(HELPER_BIN, ['launch', '--emulator', 'ledger', '--run', runId], {
     cwd: REPO_ROOT,
-    env: verifyHelperEnv(),
+    env: verifyCliHelperEnv(),
   })
   onSpawn?.(child)
   const childRecorded = captureSpawnedGroup(child, `${runId}-interrupt-launch`)
@@ -1329,4 +1583,196 @@ export async function runInterruptLaunchExercise(
   assert.equal(outcome.timedOut, false)
   assert.equal(outcome.code === 1 || outcome.code === 130 || outcome.signal === 'SIGINT', true, output)
   assert.match(output, /Launch was interrupted/, output)
+}
+
+const LedgerClaimRowSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+  is_satisfied: z.number(),
+  address: z.string().nullable(),
+  message_id: z.string(),
+  message_text: z.string(),
+  signature: z.string().nullable(),
+  signed_at: z.string().nullable(),
+})
+
+const SECONDARY_NATIVE_SEGWIT_ADDRESS = 'bc1qannfxke2tfd4l7vhepehpvt05y83v3qsf6nfkk'
+
+export async function runPackagedSignLedgerRecipe(ctx: LedgerExerciseContext): Promise<void> {
+  const { runId, log } = ctx
+  const helperOpts = helperOptsFor(ctx)
+  const paths = runPaths(runId)
+  const stateResult = readRunState(paths)
+  if (stateResult.status !== 'ok' || !stateResult.value.electron || stateResult.value.cdpPort === undefined) {
+    throw new Error(`Run ${runId} is not a running packaged Electron run`)
+  }
+  const { cdpPort } = stateResult.value
+
+  const beginOut = await runHelperChecked(['evidence', 'begin', 'packaged-sign-ledger', '--run', runId], helperOpts)
+  const attemptFolderMatch = /verify-output\/\S+/.exec(beginOut)
+  const attemptDir =
+    attemptFolderMatch !== null
+      ? join(EVIDENCE_ROOT, attemptFolderMatch[0].replace(/^verify-output\//, ''))
+      : join(EVIDENCE_ROOT, runId, 'packaged-sign-ledger', 'attempt-1')
+  mkdirSync(attemptDir, { recursive: true })
+
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`, { timeout: 30_000 })
+  ctx.onBrowser?.(browser)
+  let shotIndex = 0
+  const snap = async (page: Page, label: string): Promise<string> => {
+    shotIndex += 1
+    const file = join(attemptDir, `${String(shotIndex).padStart(2, '0')}-${label}.png`)
+    await page.screenshot({ path: file })
+    return file
+  }
+
+  const queryLedgerClaim = (claimId: string, file: string): z.infer<typeof LedgerClaimRowSchema> => {
+    const sql = `SELECT a.id, a.status, c.is_satisfied, s.address, s.id AS message_id, s.message_text, s.signature, s.signed_at FROM accounts a JOIN keystores k ON k.account_id = a.id JOIN challenges c ON c.account_id = a.id JOIN signed_messages s ON s.challenge_id = c.id AND s.keystore_id = k.id WHERE a.id = '${claimId}' AND k.wallet = 'ledger'`
+    const rows = runQuerySql(runId, sql)
+    writeFileSync(join(attemptDir, file), `${JSON.stringify(rows, null, 2)}\n`)
+    const parsed = parseUnknown(LedgerClaimRowSchema, rows[0])
+    if (parsed.isErr()) {
+      throw new Error(`Expected Ledger claim row in ${file}: ${parsed.unwrapErr().message}`)
+    }
+    return parsed.unwrap()
+  }
+
+  try {
+    const context = browser.contexts()[0]
+    if (context === undefined) {
+      throw new Error(`Packaged Electron CDP on port ${cdpPort} has no browser context`)
+    }
+    const page = context.pages()[0]
+    if (page === undefined) {
+      throw new Error(`Packaged Electron CDP on port ${cdpPort} has no page`)
+    }
+
+    const unlockPinIfVisible = async (): Promise<void> => {
+      if (
+        await page
+          .getByText('Set up your PIN', { exact: true })
+          .first()
+          .isVisible()
+          .catch(() => false)
+      ) {
+        await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
+      }
+      const pinInput = page.locator('input[aria-label="PIN, 6 digits"]')
+      const enterPin = page.getByText('Enter your PIN', { exact: true })
+      const showedPin = await enterPin.isVisible().catch(() => false)
+      if (!showedPin) {
+        await Promise.race([enterPin.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined), wait(500)])
+      }
+      if (await enterPin.isVisible().catch(() => false)) {
+        await fillPinInput(pinInput, VERIFY_PIN)
+        await enterPin.waitFor({ state: 'hidden', timeout: 30_000 })
+      }
+    }
+
+    const shimActive = await page.evaluate((): boolean => {
+      const hasDesktop = Object.getOwnPropertyDescriptor(window, 'desktop') !== undefined
+      const hasShim = Symbol.for('bcc-verify.webhid-shim') in navigator
+      return hasDesktop && hasShim
+    })
+    assert.equal(shimActive, true, 'Expected first packaged Electron window to have desktop preload and WebHID shim')
+    await unlockPinIfVisible()
+
+    const addAccountLink = page.getByRole('link', { name: 'Add Account', exact: true }).first()
+    if (!(await addAccountLink.isVisible().catch(() => false))) {
+      await page.getByRole('link', { name: 'Accounts', exact: true }).first().click({ timeout: 30_000 })
+    }
+    await addAccountLink.click({ timeout: 30_000 })
+    await page.getByText('Ledger', { exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('Connect your Ledger', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await page.getByRole('button', { name: 'Connect Ledger', exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('is connected', { exact: false }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await page.getByRole('button', { name: 'Continue', exact: true }).first().click({ timeout: 30_000 })
+    await page.getByText('Scan complete!', { exact: false }).first().waitFor({ state: 'visible', timeout: 60_000 })
+    await snap(page, 'packaged-ledger-scan')
+
+    const card = page
+      .locator('div')
+      .filter({ hasText: '0.20000000 BTC' })
+      .filter({ has: page.getByRole('button', { name: 'Select Bitcoin 1' }) })
+      .last()
+    await card.getByRole('button', { name: 'Select Bitcoin 1' }).click({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Yes, Continue', exact: true }).first().click({ timeout: 30_000 })
+    await page.waitForURL(/\/accounts\/[^/]+\/signing/, { timeout: 20_000 })
+    const claimMatch = /\/accounts\/([^/]+)\/signing/.exec(page.url())
+    assert.ok(claimMatch?.[1] !== undefined, `Expected claim ID in packaged Ledger URL ${page.url()}`)
+    const claimId = claimMatch[1]
+
+    await advanceToProveControlStep({ page: createProveControlPage(page) })
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).first().click({ timeout: 30_000 })
+    await waitForDeviceState({
+      runId,
+      label: 'review prompt for reject',
+      predicate: (statusText) => /screen=review\b/.test(statusText),
+      helperOpts,
+    })
+    await runHelperChecked(['emulator', 'reject', '--device', 'ledger', '--run', runId], helperOpts)
+    await page
+      .getByText('The user rejected the the action on the device.', { exact: true })
+      .first()
+      .waitFor({ state: 'visible', timeout: 20_000 })
+    await snap(page, 'packaged-ledger-reject')
+
+    const afterReject = queryLedgerClaim(claimId, 'packaged-ledger-after-reject.json')
+    assert.equal(afterReject.status, 'pending')
+    assert.equal(afterReject.is_satisfied, 0)
+    assert.equal(afterReject.signature, null)
+
+    await page.getByRole('button', { name: 'Retry', exact: true }).first().click({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'Next', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 })
+    await advanceToProveControlStep({ page: createProveControlPage(page) })
+    await page.getByRole('button', { name: 'Prove Control', exact: true }).first().click({ timeout: 30_000 })
+    await waitForDeviceState({
+      runId,
+      label: 'review prompt for sign',
+      predicate: (statusText) => /screen=review\b/.test(statusText),
+      helperOpts,
+    })
+    await runHelperChecked(['emulator', 'press', '--device', 'ledger', '--run', runId], helperOpts)
+
+    await page.waitForURL(new RegExp(`/accounts/verify/receipt/${claimId}`), { timeout: 30_000 })
+    await page.getByText('Ledger Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+    await snap(page, 'packaged-ledger-receipt')
+
+    const verified = queryLedgerClaim(claimId, 'packaged-ledger-verified.json')
+    assert.equal(verified.status, 'verified')
+    assert.equal(verified.is_satisfied, 1)
+    assert.equal(verified.address, PRIMARY_NATIVE_SEGWIT_ADDRESS)
+    assert.ok(verified.signature !== null && verified.signature.length > 0)
+    verifyStoredSignatureOracle({
+      address: PRIMARY_NATIVE_SEGWIT_ADDRESS,
+      message: formatSentinelSignedMessage(verified.message_id, verified.message_text),
+      signature: verified.signature,
+      otherKeyAddress: SECONDARY_NATIVE_SEGWIT_ADDRESS,
+    })
+
+    await page.reload({ waitUntil: 'networkidle', timeout: 30_000 })
+    await unlockPinIfVisible()
+    await page.getByText('Ledger Verified!', { exact: false }).first().waitFor({ state: 'visible', timeout: 20_000 })
+
+    const traceLines = [
+      '# packaged-sign-ledger',
+      '',
+      `- Run: \`${runId}\``,
+      `- Route: preferred no-product-change SOCKS5 proxy -> Ledger bridge page proxy + WebHID shim`,
+      `- Claim: \`${claimId}\` (Flex, \`0.20000000 BTC\`, on-device reject kept pending, re-sign + BIP-322 oracle + reload verified)`,
+      '',
+    ]
+    writeFileSync(join(attemptDir, 'trace.md'), traceLines.join('\n'))
+
+    await runHelperChecked(['doctor', '--run', runId, '--save', attemptDir], helperOpts)
+    await runHelperChecked(
+      ['evidence', 'record', 'packaged-sign-ledger', '--status', 'verified', '--run', runId],
+      helperOpts,
+    )
+    log(`Packaged Ledger reject + sign complete: claim=${claimId}`)
+    ctx.onRecipeCompleted?.()
+  } finally {
+    await browser.close().catch(() => {})
+    ctx.onBrowserClosed?.(browser)
+  }
 }

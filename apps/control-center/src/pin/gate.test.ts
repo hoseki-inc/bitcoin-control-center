@@ -49,6 +49,14 @@ describe('nextGate', () => {
     expect(nextGate(gate('closed', 3), { type: 'revealed', epoch: 2 })).toEqual(gate('closed', 3))
   })
 
+  it('reveals when sign-in finishes while the lock screen is still covering the app', () => {
+    const revealing = nextGate(gate('covering', 2), { type: 'reveal', epoch: 2 })
+    expect(revealing).toEqual(gate('revealing', 2))
+    expect(nextGate(revealing, { type: 'covered' })).toEqual(gate('revealing', 2))
+    expect(nextGate(revealing, { type: 'revealed', epoch: 2 })).toEqual(gate('open', 2))
+    expect(nextGate(gate('covering', 2), { type: 'reveal', epoch: 1 })).toEqual(gate('covering', 2))
+  })
+
   it('records setup only for the current epoch', () => {
     expect(nextGate(gate('closed', 1), { type: 'pin-set', epoch: 1 }).setupEpoch).toBe(1)
     expect(nextGate(gate('closed', 2), { type: 'pin-set', epoch: 1 }).setupEpoch).toBeNull()

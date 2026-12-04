@@ -118,12 +118,19 @@ async function reveal(minMs = 0): Promise<void> {
   })
   dispatch({ type: 'reveal', epoch })
   await Promise.race([committed, wait(SETTLE_LIMIT_MS)])
-  // Twice, so the mounted app is on screen.
-  await new Promise((resolve) => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(resolve)
-    })
-  })
+  // Twice, so the mounted app is on screen. A background tab pauses rAF, so don't wait indefinitely there.
+  if (!document.hidden) {
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve()
+          })
+        })
+      }),
+      wait(SETTLE_LIMIT_MS),
+    ])
+  }
   let quietSince = performance.now()
   while (performance.now() - start < SETTLE_LIMIT_MS && performance.now() - quietSince < QUIET_MS) {
     if (queryClient.isFetching() > 0) {

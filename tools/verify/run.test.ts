@@ -10,12 +10,13 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { createServer } from 'node:net'
 import { homedir, hostname, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result'
 import { describe, it, vi } from 'vitest'
 import { blockTime, currentPrice, indexChain, tipHeight } from './chain'
-import { ChildEnv, type CommandResult, runAsync, runCommand } from './process'
+import { ChildEnv, type CommandResult, emulatorTestsEnabled, runAsync, runCommand, runCommandResult } from './process'
 import {
   type CleanupDeps,
   type ContainerRemoveResult,
@@ -33,12 +34,14 @@ import {
   type RecordedProcess,
   type RunPaths,
   type RunState,
+  TREZOR_MODELS,
+  boundPort,
   buildStamp,
   captureDockerDaemon,
   cleanupRunResources,
   createTrackedContainer,
   forgetContainer,
-  forgetLedgerBridges,
+  forgetEmulatorBridges,
   groupState,
   inspectContainer,
   invalidMessage,
@@ -47,7 +50,11 @@ import {
   isValidContainerId,
   ledgerElfCacheDir,
   ownsSentinel,
+  parseLsofListeners,
+  parseNetstatListeners,
   parseProcessSnapshot,
+  parseScopedGroupSnapshot,
+  portOwnershipFromSnapshot,
   processIdentity,
   processStartTime,
   quitProcessCleanly,
@@ -69,6 +76,7 @@ import {
   stopOwnGroup,
   stopProcess,
   stopRecordedGroups,
+  tcpListeners,
   trackContainers,
   verifyCapableBundleProblem,
   wait,
@@ -144,6 +152,7 @@ describe('buildStamp', () => {
         cwd: root,
         // The fixture ignores the developer's own git config, such as commit signing or hooks.
         env: ChildEnv.with({ GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }),
+        timeoutMs: 30_000,
       })
     }
     // A git hook exports GIT_DIR; a child that inherited it would act on that repository instead of this one.
@@ -668,11 +677,21 @@ describe('container tracking and cleanup', () => {
     for (const model of LEDGER_MODELS) {
       assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, model }).isOk(), true, model)
     }
-    for (const model of ['nanos', 'stax', 'Flex', '', undefined]) {
+    for (const model of ['nanos', 'apex', 'Flex', '', undefined]) {
       assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, model }).isErr(), true, String(model))
     }
-    // Other devices name their own models; the Ledger list doesn't apply to them.
-    assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, device: 'trezor', model: 'T2T1' }).isOk(), true)
+    for (const model of TREZOR_MODELS) {
+      assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, device: 'trezor', model }).isOk(), true, model)
+    }
+    for (const model of ['T2T1', 'safe7-t3w1', '', undefined]) {
+      assert.equal(
+        parseUnknown(EmulatorStateSchema, { ...ledger, device: 'trezor', model }).isErr(),
+        true,
+        String(model),
+      )
+    }
+    // Other unimplemented devices name their own models.
+    assert.equal(parseUnknown(EmulatorStateSchema, { ...ledger, device: 'coldcard', model: 'mk4' }).isOk(), true)
   })
 
   it('reports a run.json naming another run as a mismatch, not as a file that does not parse', async () => {
@@ -914,6 +933,7 @@ describe('container tracking and cleanup', () => {
           },
           {
             device: 'trezor',
+            model: 'safe5',
             seed: 'secondary',
             containerId: CID_TREZOR,
             daemon: daemonB,
@@ -2110,12 +2130,12 @@ describe('process identity, stopProcess and journal pruning', () => {
     })
   }, 15_000)
 
-  it('forgetLedgerBridges prunes exact (pid, startedAt) ledger-bridge rows only and refuses corrupt files', async () => {
+  it('forgetEmulatorBridges prunes exact (pid, startedAt) ledger-bridge rows only and refuses corrupt files', async () => {
     await withRun('verify-forget-bridges-', 'forget-bridges-run', async (paths) => {
       await recordProcess(paths, { name: 'sentinel', pid: 100, startedAt: 't1' })
       await recordProcess(paths, { name: 'ledger-bridge', pid: 200, startedAt: 't-old' })
       await recordProcess(paths, { name: 'ledger-bridge', pid: 200, startedAt: 't-new' })
-      await forgetLedgerBridges(paths, [
+      await forgetEmulatorBridges(paths, [
         { name: 'sentinel', pid: 100, startedAt: 't1' },
         { name: 'ledger-bridge', pid: 200, startedAt: 't-old' },
       ])
@@ -2125,7 +2145,7 @@ describe('process identity, stopProcess and journal pruning', () => {
       ])
       writeFileSync(paths.processesFile, '{bad')
       await assert.rejects(
-        forgetLedgerBridges(paths, [{ name: 'ledger-bridge', pid: 200, startedAt: 't-new' }]),
+        forgetEmulatorBridges(paths, [{ name: 'ledger-bridge', pid: 200, startedAt: 't-new' }]),
         /processes\.json does not parse/,
       )
     })
@@ -2290,4 +2310,190 @@ describe('process identity, stopProcess and journal pruning', () => {
       )
     })
   }, 15_000)
+
+  it('parses macOS netstat -anv -p tcp LISTEN rows across IPv4, IPv6, wildcard, truncated and spaced names, and fails closed on missing PID or bad header', () => {
+    const header =
+      'Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs'
+    const sample = [
+      header,
+      'tcp4       0      0  127.0.0.1.3400         *.*                    LISTEN                 0            0  131072  131072             node:41001   00100 00000006 000000000274e40b 00000000 00000800      1      0 000000',
+      'tcp6       0      0  ::1.3401               *.*                    LISTEN                 0            0  131072  131072  com.docker.backe:40513  00100 00000006 000000000274e402 00000000 00000800      1      0 000000',
+      'tcp4       0      0  *.6768                 *.*                    LISTEN                 0            0  131072  131072  Bitcoin Control:42002   00100 00000106 000000000272000d 00000001 00000800      1      0 000000',
+      'tcp4       0      0  127.0.0.1.3400         *.*                    LISTEN                 0            0  131072  131072         impostor:49999   00100 00000006 000000000274e40c 00000000 00000800      1      0 000000',
+      'tcp4       0      0  10.144.39.251.57614    160.79.104.10.443      ESTABLISHED        31950         4875  131072  131768          2.1.333:47048   00102 00000008 0000000002756ced 00000081 04000900      2      0 000000',
+    ].join('\n')
+
+    const parsed = parseNetstatListeners(sample)
+    assert.equal(parsed.isOk(), true)
+    const byPort = parsed.expect('netstat sample should parse')
+    assert.deepEqual(byPort.get(3400), [41001, 49999])
+    assert.deepEqual(byPort.get(3401), [40513])
+    assert.deepEqual(byPort.get(6768), [42002])
+    assert.equal(byPort.has(57614), false)
+
+    const groups = new Map<number, number>([
+      [41001, 41001],
+      [49999, 49999],
+    ])
+    const foreignCheck = portOwnershipFromSnapshot(3400, 41001, byPort, groups)
+    assert.equal(foreignCheck.owned, false)
+    assert.deepEqual(foreignCheck.holders, [41001, 49999])
+
+    const missingPid = [
+      header,
+      'tcp4       0      0  127.0.0.1.3400         *.*                    LISTEN                 0            0  131072  131072             node:        00100 00000006 000000000274e40b 00000000 00000800      1      0 000000',
+    ].join('\n')
+    assert.equal(parseNetstatListeners(missingPid).isErr(), true)
+
+    assert.equal(parseNetstatListeners('Unexpected header\ntcp4 0 0 127.0.0.1.3400 *.* LISTEN\n').isErr(), true)
+    assert.equal(
+      parseNetstatListeners(
+        'Active Internet connections (only servers)\nProto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n',
+      ).isErr(),
+      true,
+    )
+  })
+
+  it('uses lsof on Linux and macOS netstat on darwin in tcpListeners, and parses lsof -Fpn LISTEN rows', () => {
+    const lsofSample = [
+      'p41001',
+      'n127.0.0.1:3400',
+      'p40513',
+      'n[::1]:3401',
+      'p42002',
+      'n*:6768',
+      'p49999',
+      'n127.0.0.1:3400',
+    ].join('\n')
+    const parsed = parseLsofListeners(lsofSample)
+    assert.deepEqual(parsed.get(3400), [41001, 49999])
+    assert.deepEqual(parsed.get(3401), [40513])
+    assert.deepEqual(parsed.get(6768), [42002])
+
+    const seenCommands: Array<{ command: string; args: string[] }> = []
+    const linuxRes = tcpListeners(undefined, {
+      platform: 'linux',
+      run: (command, args) => {
+        seenCommands.push({ command, args })
+        return { status: 0, stdout: lsofSample, stderr: '', error: null }
+      },
+    })
+    assert.equal(linuxRes.isOk(), true)
+    assert.deepEqual(seenCommands, [{ command: 'lsof', args: ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'] }])
+    assert.deepEqual(linuxRes.expect('linux lsof should parse').get(3400), [41001, 49999])
+
+    const linuxEmpty = tcpListeners(undefined, {
+      platform: 'linux',
+      run: () => ({ status: 1, stdout: '', stderr: '', error: null }),
+    })
+    assert.equal(linuxEmpty.isOk(), true)
+    assert.equal(linuxEmpty.expect('empty lsof status 1 is empty map').size, 0)
+
+    const linuxErr = tcpListeners(undefined, {
+      platform: 'linux',
+      run: () => ({ status: 1, stdout: '', stderr: 'lsof: permission denied', error: null }),
+    })
+    assert.equal(linuxErr.isErr(), true)
+
+    const darwinCommands: string[] = []
+    const darwinRes = tcpListeners(undefined, {
+      platform: 'darwin',
+      run: (command) => {
+        darwinCommands.push(command)
+        return {
+          status: 0,
+          stdout: [
+            'Active Internet connections (including servers)',
+            'Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs',
+            'tcp4       0      0  127.0.0.1.3400         *.*                    LISTEN                 0            0  131072  131072             node:41001   00100 00000006 000000000274e40b 00000000 00000800      1      0 000000',
+          ].join('\n'),
+          stderr: '',
+          error: null,
+        }
+      },
+    })
+    assert.deepEqual(darwinCommands, ['netstat'])
+    assert.deepEqual(darwinRes.expect('darwin netstat should parse').get(3400), [41001])
+  })
+
+  it('parses scoped ps group snapshots and backs off polling so a 2s exit takes at most 10 samples', async () => {
+    const parsed = parseScopedGroupSnapshot({
+      status: 0,
+      stdout: '  1234  1234 Ss   Tue Dec  1 23:51:26 2026\n  1235  1234 S    Tue Dec  1 23:51:26 2026\n',
+      stderr: '',
+      error: null,
+    })
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.rows.length, 2)
+    assert.equal(parsed.rows[0]?.lstart, 'Tue Dec  1 23:51:26 2026')
+    assert.deepEqual(parseScopedGroupSnapshot({ status: 1, stdout: '', stderr: '', error: null }), {
+      ok: true,
+      rows: [],
+    })
+    assert.deepEqual(
+      parseScopedGroupSnapshot({ status: 1, stdout: '', stderr: 'ps: process id too large: 999999\n', error: null }),
+      { ok: true, rows: [] },
+    )
+    assert.equal(parseScopedGroupSnapshot({ status: 0, stdout: 'bad-row\n', stderr: '', error: null }).ok, false)
+
+    let virtualMs = 0
+    let samples = 0
+    const recorded: RecordedProcess = { name: 'sentinel', pid: 4444, startedAt: 'Tue Dec  1 23:51:26 2026' }
+    const outcome = await stopProcess(recorded, {
+      identify: () => (virtualMs >= 2_000 ? { state: 'exited' } : { state: 'running', startedAt: recorded.startedAt }),
+      snapshot: () => {
+        samples += 1
+        return {
+          ok: true,
+          rows: virtualMs >= 2_000 ? [] : [{ pid: 4444, pgid: 4444, stat: 'Ss' }],
+        }
+      },
+      signalProcess: () => {},
+      signalGroup: () => {},
+      log: () => {},
+      wait: async (ms) => {
+        virtualMs += ms
+      },
+      termGraceMs: 10_000,
+    })
+    assert.deepEqual(outcome, { state: 'stopped' })
+    assert.equal(samples <= 10, true, `Expected <= 10 samples for 2s exit, got ${samples}`)
+  })
+
+  it.skipIf(!emulatorTestsEnabled())(
+    'opt-in live check: netstat tcpListeners matches lsof for a local server port',
+    async () => {
+      const server = createServer()
+      await new Promise<void>((done) => {
+        server.listen(0, '127.0.0.1', done)
+      })
+      const port = boundPort(server.address())
+      try {
+        const netstatRes = tcpListeners()
+        assert.equal(netstatRes.isOk(), true)
+        const netstatHolders = [...(netstatRes.expect('tcpListeners should succeed').get(port) ?? [])].sort(
+          (a, b) => a - b,
+        )
+        const lsofRes = runCommandResult('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], {
+          env: ChildEnv.with(),
+          timeoutMs: 15_000,
+        })
+        assert.equal(lsofRes.error, null)
+        assert.equal(lsofRes.status, 0)
+        const lsofHolders = lsofRes.stdout
+          .split('\n')
+          .filter(Boolean)
+          .map(Number)
+          .sort((a, b) => a - b)
+        assert.deepEqual(netstatHolders, lsofHolders)
+        assert.equal(netstatHolders.includes(process.pid), true)
+      } finally {
+        await new Promise<void>((done) => {
+          server.close(() => {
+            done()
+          })
+        })
+      }
+    },
+  )
 })

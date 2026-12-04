@@ -29,6 +29,10 @@
             "message": "Use '@hoseki/apps/*' instead of a relative path into apps/."
           },
           {
+            "group": ["**/api-armadillo", "**/api-armadillo/**"],
+            "message": "Sentinel is the only backend. Don't import from api-armadillo."
+          },
+          {
             "group": ["**/trpc/init", "**/trpc/init.ts", "./init", "./init.ts"],
             "importNames": ["openProcedure"],
             "message": "Only the sign-in routes in modules/auth/router.ts may skip the PIN. Use protectedProcedure."
@@ -316,6 +320,10 @@
           "error",
           {
             "patterns": [
+              {
+                "group": ["**/api-armadillo", "**/api-armadillo/**"],
+                "message": "Sentinel is the only backend. Don't import from api-armadillo."
+              },
               {
                 "group": ["../**/packages/**", "./**/packages/**"],
                 "message": "Use '@hoseki/packages/*' instead of a relative path into packages/."

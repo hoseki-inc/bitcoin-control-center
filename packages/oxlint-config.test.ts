@@ -457,3 +457,66 @@ it('blocks swallowed signing errors in signing files while allowing refresh catc
     expect(reportedFiles.sort(), result.stdout + result.stderr).toEqual(Object.keys(blockedProbes).sort())
   })
 })
+
+function lintProbes(probes: Record<string, string>): string {
+  for (const [relativePath, source] of Object.entries(probes)) {
+    const path = join(fixture, relativePath)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, `${source}\n`)
+  }
+  const result = spawnSync(
+    process.execPath,
+    [
+      resolve(repository, 'node_modules/oxlint/bin/oxlint'),
+      '--format',
+      'unix',
+      ...Object.keys(probes).map((relativePath) => join(fixture, relativePath)),
+    ],
+    { cwd: fixture, encoding: 'utf8', timeout: 15000 },
+  )
+  expect(result.error).toBeUndefined()
+  return result.stdout
+}
+
+function filesReporting(stdout: string, rule: string): string[] {
+  return stdout
+    .split('\n')
+    .filter((line) => line.includes(rule))
+    .map((line) => line.slice(0, line.indexOf(':')))
+    .sort()
+}
+
+it('lets only the auth router skip the PIN, and keeps api-armadillo out everywhere', async () => {
+  await withTestSetup(async () => {
+    const openImport = "import { openProcedure } from '../trpc/init'\nexport const route = openProcedure\n"
+    const armadilloImport = "import { client } from '../../api-armadillo/client'\nexport const api = client\n"
+    const stdout = lintProbes({
+      'apps/api-sentinel/src/modules/auth/router.ts': openImport,
+      'apps/api-sentinel/src/modules/wallet/router.ts': openImport,
+      'apps/api-sentinel/src/modules/wallet/legacy.ts': armadilloImport,
+      'apps/api-sentinel/src/modules/auth/legacy.ts': armadilloImport,
+    })
+    const reported = filesReporting(stdout, 'no-restricted-imports')
+    expect(reported, stdout).toEqual([
+      'apps/api-sentinel/src/modules/auth/legacy.ts',
+      'apps/api-sentinel/src/modules/wallet/legacy.ts',
+      'apps/api-sentinel/src/modules/wallet/router.ts',
+    ])
+  })
+})
+
+it("asks for parse or parseUnknown instead of Zod's own parsers, except in start9", async () => {
+  await withTestSetup(async () => {
+    const zodCalls =
+      "import { z } from 'zod'\nconst schema = z.string()\nexport const a = schema.parse('x')\nexport const b = schema.safeParse('x')\nexport const c = JSON.parse('1')\n"
+    const stdout = lintProbes({
+      'apps/api-sentinel/src/zod-probe.ts': zodCalls,
+      'start9/startos/zod-probe.ts': zodCalls,
+    })
+    const lines = stdout.split('\n').filter((line) => line.includes('no-restricted-properties'))
+    expect(
+      lines.map((line) => line.slice(0, line.indexOf(':'))),
+      stdout,
+    ).toEqual(['apps/api-sentinel/src/zod-probe.ts', 'apps/api-sentinel/src/zod-probe.ts'])
+  })
+})
