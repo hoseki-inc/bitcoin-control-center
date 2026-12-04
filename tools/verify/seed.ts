@@ -18,7 +18,18 @@ import {
 } from './run'
 
 const recordHelperStats = trackHelperStats('seed')
-const paths = runPaths(selectRunId(readArgs({ run: { type: 'string' } }).values.run))
+const paths = runPaths(
+  selectRunId(
+    readArgs(
+      { run: { type: 'string' } },
+      {
+        usage:
+          'helpers/verify seed [--run <id>]. Adds the baseline accounts and statement (see tools/verify/chain.ts).',
+        flags: { run: 'Run to act on; needed when this checkout has more than one.' },
+      },
+    ).values.run,
+  ),
+)
 recordHelperStats(paths.runId)
 const state =
   requireJsonFile(readRunState(paths)) ?? fail(`Run ${paths.runId} is not running. Run ${HELPER} launch first.`)

@@ -364,6 +364,25 @@ const { values, positionals } = readArgs(
     index: { type: 'string' },
     cancel: { type: 'boolean' },
   },
+  {
+    usage: USAGE.replace('Usage: ', ''),
+    flags: {
+      run: 'Run to act on; needed when this checkout has more than one.',
+      device: 'ledger, trezor or coldcard.',
+      seed: 'start: primary, secondary or empty (Ledger default primary, Trezor default secondary).',
+      model: 'start: the device model (Ledger default flex, Trezor default safe5).',
+      bridge: 'start: also start the bridge the app reaches the device through.',
+      'auto-approve': 'start --bridge: approve every prompt until the first press or reject (takeover also ends it).',
+      button:
+        'press: one control instead of carrying the prompt through (Ledger left|right|both|next|approve|dismiss; Trezor yes|no|info|next|back|middle).',
+      mode: 'fault: ok clears faults and replugs; Ledger locked|wrong-app|bad-sig; Trezor suite-cancel|suite-deny|suite-down|bad-sig|no-xpub|missing-path|invalid-path.',
+      recipe: 'screenshot: the recipe whose open attempt gets the image.',
+      step: 'screenshot: the step name in the file name.',
+      account: 'pick (Trezor): normal, segwit or legacy.',
+      index: 'pick (Trezor): account index.',
+      cancel: 'pick (Trezor): cancel the waiting account pick.',
+    },
+  },
   1,
 )
 

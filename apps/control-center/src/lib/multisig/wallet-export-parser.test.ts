@@ -715,4 +715,12 @@ describe('parseWalletExport', () => {
     const walletResult = parseWalletExport(lines.join('\n'), 'text/plain')
     expect(walletResult.isErr()).toBe(true)
   })
+
+  it('should reject a raw descriptor wallet export with an unsupported key path', () => {
+    const walletResult = parseWalletExport(
+      'wsh(sortedmulti(2,[ac16c6a4/48h/0h/0h/2h]xpub6DppyoduRB3cRe68F7bsKSyZP7djEhPGESSqt3jwqcYsyCZEihVS1ykAqiVyGr8LC7PNfqZLaNRSgV9UiD7iXfmLi2EVrDSWaUmBdh5e6u4/2/*,[016e9edf/48h/0h/0h/2h]xpub6F6RVbNtaYq1ggd6mhXT35JVeGGs5CkxdUWxYRW9AQ52jGGn15R4mphVU8fovuKVcYMjqjPs4bdxYgcZsMbcU492JTq7KLQXSEosrfCnsr8/<0;1>/*))',
+      'text/plain',
+    )
+    expect(walletResult.isErr()).toBe(true)
+  })
 })

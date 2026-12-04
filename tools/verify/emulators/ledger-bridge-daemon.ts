@@ -10,14 +10,28 @@ import { BRIDGE_MODES, bundleShim, startBridge } from './ledger-bridge'
 // Usage: tsx tools/verify/emulators/ledger-bridge-daemon.ts --run <id> --model <ledger model> --speculos <url>
 //          --target <sentinel url> --mode manual|auto
 
-const { values } = readArgs({
-  run: { type: 'string' },
-  model: { type: 'string' },
-  speculos: { type: 'string' },
-  target: { type: 'string' },
-  mode: { type: 'string' },
-  'socks-proxy': { type: 'boolean' },
-})
+const { values } = readArgs(
+  {
+    run: { type: 'string' },
+    model: { type: 'string' },
+    speculos: { type: 'string' },
+    target: { type: 'string' },
+    mode: { type: 'string' },
+    'socks-proxy': { type: 'boolean' },
+  },
+  {
+    usage:
+      'ledger-bridge-daemon.ts --run <id> --model <model> --speculos <url> --target <url> --mode manual|auto. Started by emulator start --bridge.',
+    flags: {
+      run: 'The run this bridge belongs to.',
+      model: 'Device model.',
+      speculos: 'Speculos API URL (loopback).',
+      target: 'Sentinel URL to proxy (loopback).',
+      mode: 'manual or auto approval.',
+      'socks-proxy': "Route outbound requests through the run's SOCKS proxy.",
+    },
+  },
+)
 const model =
   LEDGER_MODELS.find((candidate) => candidate === values.model) ??
   fail(`--model ${LEDGER_MODELS.join('|')} is required`)

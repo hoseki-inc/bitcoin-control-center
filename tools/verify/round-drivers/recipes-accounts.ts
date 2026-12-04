@@ -143,7 +143,9 @@ export const ACCOUNTS_RECIPES = {
     await a.ck('Archive remaining claim', /Archived \(1\)/)
     await a.c(/Archived \(1\)/)
     await a.ck('See archived pending claim', 'Verify Pending Archive')
-    assert.deepEqual(await a.q(), [{ display_name: 'Verify Pending Archive', status: 'pending', archived: 1 }])
+    // add-track-xpub's Verify Pending Track may share the run; the recipe allows it.
+    const rows = (await a.q()).filter((row) => row['display_name'] !== 'Verify Pending Track')
+    assert.deepEqual(rows, [{ display_name: 'Verify Pending Archive', status: 'pending', archived: 1 }])
   },
 
   'add-track-xpub': async (a) => {
@@ -184,7 +186,13 @@ export const ACCOUNTS_RECIPES = {
     await openAddGroup(a, 'Manually Sign')
     const pendingKey = extractRecipeKey(a, 'Make a pending account')
     await a.I(/Display name/i).fill('Verify Pending Track')
-    await a.I(/Account descriptor or extended public key/i).fill(pendingKey)
+    const keyInput = a.I(/Account descriptor or extended public key/i)
+    await keyInput.fill(`wpkh(${pendingKey}/2/*)`)
+    await a.ck('Reject unsupported single-sig key path', /Invalid input, please enter a valid xPub\/yPub\/zPub key/)
+    await a.disabled(a.B('Add Account'))
+    await keyInput.fill(`wpkh(${pendingKey}/<0;1>/*)`)
+    await a.disabled(a.B('Add Account'), false)
+    await keyInput.fill(pendingKey)
     await a.t('Nested SegWit (P2SH)')
     await a.c('Add Account')
     await a.url(/\/signing$/)
@@ -350,6 +358,10 @@ export const ACCOUNTS_RECIPES = {
       if (!repeat) {
         await input.fill('not-a-descriptor')
         await a.ck('Reject invalid descriptor', /Invalid descriptor: Empty multi script type/)
+        await a.disabled(a.B('Verify Descriptor'))
+        const badPathDescriptor = descriptor.replace(/#[^#]+$/, '').replace('/<0;1>/*', '/2/*')
+        await input.fill(badPathDescriptor)
+        await a.ck('Reject unsupported descriptor key path', /Invalid descriptor: Unsupported key path/)
         await a.disabled(a.B('Verify Descriptor'))
       }
       await input.fill(descriptor)
