@@ -164,6 +164,37 @@ export function fakeUsd7dChange(): string {
   return `+${((7 / (usd - 7)) * 100).toFixed(2)}% · 7d`
 }
 
+/** Today in America/New_York as date-fns `PP` writes it, e.g. `Dec 3, 2026`. */
+export function nyShortDate(): string {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(new Date())
+}
+
+/** Today in America/New_York as the account detail page writes it, e.g. `December 3rd, 2026`. */
+export function nyLongDate(): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).formatToParts(new Date())
+  const part = (type: Intl.DateTimeFormatPartTypes): string => parts.find((p) => p.type === type)?.value ?? ''
+  const day = Number(part('day'))
+  const suffix =
+    day % 10 === 1 && day !== 11
+      ? 'st'
+      : day % 10 === 2 && day !== 12
+        ? 'nd'
+        : day % 10 === 3 && day !== 13
+          ? 'rd'
+          : 'th'
+  return `${part('month')} ${day}${suffix}, ${part('year')}`
+}
+
 export const HELPER_STEP_BOUNDS_MS = {
   doctor: 30_000,
   seed: 30_000,
@@ -390,6 +421,10 @@ export interface RecipeDriverApi {
   I: (name: string | RegExp) => Locator
   seen: (target: string | RegExp | Locator, timeout?: number) => Promise<void>
   has: (...items: Array<string | RegExp | Locator>) => Promise<void>
+  /** Waits until nothing matches: for something the step removes, check it was on screen first. */
+  gone: (target: string | RegExp | Locator, timeout?: number) => Promise<void>
+  /** Re-reads until the value equals `expected`, then asserts it. */
+  pollEqual: <T>(read: () => Promise<T>, expected: T, timeoutMs?: number) => Promise<void>
   body: () => Promise<string>
   ck: (label: string, ...items: Array<string | RegExp | Locator>) => Promise<void>
   during: (action: () => Promise<void>, ...markers: Array<string | RegExp | Locator>) => Promise<void>
@@ -642,6 +677,10 @@ export async function runRecipeWithContext(options: {
       await seen(item)
     }
   }
+  const gone = async (target: string | RegExp | Locator, timeout = 25_000): Promise<void> => {
+    const loc = isStringOrRegExp(target) ? T(target) : target
+    await loc.first().waitFor({ state: 'hidden', timeout })
+  }
   const body = async (): Promise<string> => page.locator('body').innerText()
   const ck = async (label: string, ...items: Array<string | RegExp | Locator>): Promise<void> => {
     await has(...items)
@@ -768,6 +807,8 @@ export async function runRecipeWithContext(options: {
     I,
     seen,
     has,
+    gone,
+    pollEqual,
     body,
     ck,
     during,

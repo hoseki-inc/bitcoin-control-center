@@ -8,8 +8,16 @@ import { extractPdfText } from '../pdf-text'
 import { ChildEnv, runAsync } from '../process'
 import { REPO_ROOT, isMacScreenLocked } from '../run'
 import { type PinFillInput, type RecipeDriverApi, type RecipeDriverFn, fillPinInput } from './context'
+import { detailStatus } from './recipes-statements'
 
 const CdpTargetSchema = z.array(z.object({ type: z.string() }))
+const PUBLIC_STRIP = /^Want more privacy\? Look up your wallets on your own node\./
+
+/** Absence checks wait for the page's requests to settle first, so a strip that draws late still counts. */
+async function assertNoStrip(a: RecipeDriverApi): Promise<void> {
+  await a.page.waitForLoadState('networkidle')
+  assert.equal(await a.T(PUBLIC_STRIP).count(), 0)
+}
 const TorElectrumStatusSchema = z.object({
   result: z
     .object({
@@ -85,6 +93,7 @@ async function desktopIntro(a: RecipeDriverApi): Promise<void> {
     }
   } else {
     await a.nav('/')
+    await a.url('/home')
   }
   for (let i = 1; i <= 5; i += 1) {
     await a.ck(`Read desktop onboarding step ${i}`, `Step ${i} of 6`)
@@ -304,13 +313,21 @@ export const DESKTOP_RECIPES = {
     if ((await own.count()) === 0) {
       own = a.page.locator('input[value="own"]')
     }
+    const tor = a.R('checkbox', 'Connect via Tor')
     await a.checked(pub, true)
     await a.checked(own, false)
-    await a.seen(/Hides your IP address from Blockstream/)
+    await a.checked(tor, false)
+    await a.has('Works right away, with nothing to set up.', 'Umbrel, Start9, or another Electrum server you run.')
+    await a.seen('Hides your IP address from Blockstream.')
     await a.t('My own node')
-    await a.ck('Choose own node', /Only your node sees your wallets/)
+    await a.ck('Choose own node', 'Only your node sees your wallets. You’ll enter its address next.')
+    await a.checked(own, true)
+    await a.checked(pub, false)
+    await a.gone(tor)
     await a.t(/Blockstream.s public server/)
-    await a.ck('Restore public choice', /Hides your IP address from Blockstream/)
+    await a.ck('Restore public choice', 'Hides your IP address from Blockstream.')
+    await a.checked(pub, true)
+    await a.checked(tor, false)
     await a.c('Continue')
     await a.ck('Public choice advances', 'Step 6 of 6', 'Start with one account')
     const settings = await a.q()
@@ -319,21 +336,34 @@ export const DESKTOP_RECIPES = {
       false,
     )
     const profiles = await a.q(1, 'profiles')
-    assert.equal(profiles[0]?.['nickname'], 'Current connection')
+    assert.deepEqual(
+      profiles.map((row) => [row['nickname'], row['host'], row['port'], row['protocol'], row['tor_enabled']]),
+      [['Current connection', '127.0.0.1', a.state.fakes.electrumPort, 'tcp', 0]],
+    )
     await a.c('Not Now')
-    await a.ck('Dismiss to empty Home', '0 tracked', a.L('Connect your node'))
+    await a.gone(a.R('dialog'))
+    await a.ck(
+      'Dismiss to empty Home',
+      a.R('heading', 'Your Bitcoin, in one place'),
+      '0 tracked',
+      PUBLIC_STRIP,
+      a.L('Connect your node'),
+    )
   },
 
   'onboarding-server-own-node': async (a) => {
     await desktopIntro(a)
     await a.t('My own node')
     await a.c('Continue')
-    await a.ck('Open own-node form', a.I('Address'), a.B('Back'), a.B('Skip'))
+    const form = a.R('dialog', 'Connect your node')
+    await a.ck('Open own-node form', form, a.I('Address'), a.B('Back'), a.B('Skip'), a.B('Connect'))
     const host = a.I('Address')
     const port = a.R('spinbutton', 'Port')
     const proto = a.R('combobox', 'Protocol')
+    await a.att(host, 'placeholder', 'umbrel.local or 192.168.1.20')
     await a.val(port, '50002')
     await a.val(proto, 'ssl')
+    await a.checked(a.R('checkbox', 'Connect via Tor'), false)
     await a.c('Connect')
     await a.ck('Connect without address', /Enter your node.s address/)
     const badInputs: ReadonlyArray<readonly [string, string, RegExp]> = [
@@ -350,18 +380,30 @@ export const DESKTOP_RECIPES = {
       await a.c('Connect')
       await a.ck(`Reject node details on port ${p}`, expected)
       if (h.includes('.onion')) {
-        await a.seen(a.R('dialog', /Turn on Tor to connect/))
+        const torDialog = a.R('dialog', 'Turn on Tor to connect')
+        await a.seen(torDialog.getByText(/^Tor must be on to connect to an onion address\./))
+        await a.seen(form)
         await a.c('OK')
+        await a.gone(torDialog)
       }
     }
+    await a.seen(
+      a
+        .R('alert')
+        .filter({ hasText: /^Couldn’t connect to 127\.0\.0\.1:1\. Check these details and that your node is on\./ }),
+    )
+    await a.seen('Step 5 of 6')
     const failedSettings = await a.q(0, 'failed settings')
     assert.equal(
       failedSettings.some((row) => row['key'] === 'electrum_host'),
       false,
     )
-    assert.equal((await a.q(1, 'failed profiles')).length, 1)
+    assert.deepEqual(
+      (await a.q(1, 'failed profiles')).map((row) => row['nickname']),
+      ['Current connection'],
+    )
     await port.fill(String(a.state.fakes.electrumPort))
-    await a.c('Connect')
+    await a.during(async () => a.c('Connect'), 'Connected to your node')
     await a.ck('Connect to run fake', 'Step 6 of 6', 'Start with one account')
     const connectedSettings = await a.q(0, 'connected settings')
     assert.equal(
@@ -370,39 +412,66 @@ export const DESKTOP_RECIPES = {
     )
     const connectedProfiles = await a.q(1, 'connected profiles')
     assert.equal(
-      connectedProfiles.some((row) => row['nickname'] === 'My node' && row['port'] === a.state.fakes.electrumPort),
+      connectedProfiles.some(
+        (row) =>
+          row['nickname'] === 'My node' &&
+          row['host'] === '127.0.0.1' &&
+          row['port'] === a.state.fakes.electrumPort &&
+          row['protocol'] === 'tcp',
+      ),
       true,
     )
+    const active = await a.q(
+      0,
+      'active',
+      "SELECT nickname FROM desktop_connection_profiles WHERE id = (SELECT value FROM settings WHERE key='desktop_active_connection')",
+    )
+    assert.equal(active[0]?.['nickname'], 'My node')
     await a.c('Not Now')
     await a.nav('/settings')
-    await a.ck('Settings shows selected node', '2 of 5', a.B(/My node Connected/))
+    await a.ck('Settings shows selected node', '2 of 5', a.B('My node Connected'))
     await a.checked(a.R('radio', /Configured Electrum server/), true)
+    await assertNoStrip(a)
   },
 
   'notices-dismiss': async (a) => {
     await a.nav('/home')
-    await a.ck('Read public server strip', /Want more privacy/, a.L('Connect your node'))
+    await a.ck('Read public server strip', PUBLIC_STRIP, a.L('Connect your node'), a.B('Dismiss'))
     await a.c('Dismiss')
     await a.L('Connect your node').waitFor({ state: 'hidden' })
+    await a.gone(PUBLIC_STRIP)
     await a.snap('Dismiss strip')
-    assert.deepEqual(await a.q(), [{ key: 'electrum_notice_v1', value: 'dismissed' }])
+    // Dismiss hides the strip before the setting is written.
+    await a.pollEqual(
+      async () => JSON.stringify(await a.q()),
+      JSON.stringify([{ key: 'electrum_notice_v1', value: 'dismissed' }]),
+    )
     await a.nav('/settings')
     await a.seen('Personal information')
+    await assertNoStrip(a)
     assert.equal(await a.L('Connect your node').count(), 0)
     await a.snap('Reload Settings without strip')
   },
 
   'notices-public-server': async (a) => {
     await a.nav('/home')
-    await a.ck('Read public server strip', /Want more privacy/, a.B('Dismiss'), a.L('Connect your node'))
+    await a.ck('Read public server strip', PUBLIC_STRIP, a.B('Dismiss'), a.L('Connect your node'))
     assert.equal((await a.q(0, 'before')).length, 0)
     await a.l('Connect your node')
     await a.url('/settings#electrum-server')
-    await a.ck('Follow notice link', '1 of 5', a.B('Current connection Connected'))
+    await a.ck(
+      'Follow notice link',
+      '1 of 5',
+      a.B('Current connection Connected'),
+      `Connected · 127.0.0.1:${a.state.fakes.electrumPort} (TCP)`,
+    )
     await fillDraftConnection(a, 'Verify Fake', a.state.fakes.electrumPort)
+    await a.val(a.R('combobox', 'Start with'), 'custom')
+    await a.checked(a.page.locator('#connection-tor'), false)
     await a.snap('Enter loopback fake connection')
-    await a.c('Save & Connect')
+    await a.during(async () => a.c('Save & Connect'), 'Connection saved')
     await a.ck('Connect and hide notice', '2 of 5', a.B('Verify Fake Connected'))
+    await a.gone(PUBLIC_STRIP)
     const rows = await a.q(0, 'after')
     assert.equal(
       rows.some((row) => row['value'] === '127.0.0.1'),
@@ -414,6 +483,7 @@ export const DESKTOP_RECIPES = {
     )
     await a.nav('/home')
     await a.seen('3 tracked')
+    await assertNoStrip(a)
     assert.equal(await a.L('Connect your node').count(), 0)
     await a.snap('Reload Home without strip')
   },
@@ -423,45 +493,76 @@ export const DESKTOP_RECIPES = {
     const electrumRadio = a.R('radio', /Configured Electrum/)
     const mempoolRadio = a.R('radio', /mempool\.space/)
     await a.seen('Statement data')
+    const fastest = 'Fastest. Your IP address and transaction details are shared with mempool.space.'
+    const slower = 'Slower. Your IP address and transaction details are shared with the server operator.'
     await a.checked(mempoolRadio, true)
-    await a.ck('Read default source', /Fastest\. Your IP address/)
+    await a.ck('Read default source', fastest, 'Fastest · Default')
     await a.t('Configured Electrum server')
-    await a.ck('Choose Electrum', /Slower\. Your IP address/)
-    assert.equal((await a.q(0, 'electrum'))[0]?.['value'], 'electrum')
+    await a.ck('Choose Electrum', slower)
+    await a.checked(electrumRadio, true)
+    await a.pollEqual(async () => (await a.q(0, 'electrum'))[0]?.['value'], 'electrum')
     await a.reload()
     await a.seen('Statement data')
     await a.checked(electrumRadio, true)
     await a.snap('Reload retains Electrum')
-    await a.R('radiogroup').getByText('mempool.space', { exact: true }).click()
-    await a.ck('Return to mempool', /Fastest\. Your IP address/)
-    assert.equal((await a.q(0, 'mempool'))[0]?.['value'], 'mempool')
+    await a.during(
+      async () => a.R('radiogroup').getByText('mempool.space', { exact: true }).click(),
+      'Statement source saved',
+    )
+    await a.ck('Return to mempool', fastest)
+    await a.checked(mempoolRadio, true)
+    await a.pollEqual(async () => (await a.q(0, 'mempool'))[0]?.['value'], 'mempool')
   },
 
   'settings-electrum': async (a) => {
     await a.nav('/settings#electrum-server')
-    await a.ck('Inspect saved connections', '2 of 5', a.B('Verify Fake Connected'))
+    const details = a.R('region', 'Connection details')
+    const fakeStatus = `Connected · 127.0.0.1:${a.state.fakes.electrumPort} (TCP)`
+    await a.ck(
+      'Inspect saved connections',
+      '2 of 5',
+      a.B('Current connection Direct'),
+      a.B('Verify Fake Connected'),
+      details.getByText('Verify Fake', { exact: true }),
+      details.getByText(fakeStatus, { exact: true }),
+    )
     await a.c('Test Connection')
-    await a.ck('Test fake server', /Connection successful/i)
+    await a.ck('Test fake server', a.R('alert').filter({ hasText: /^Connection successful$/ }))
     await fillDraftConnection(a, 'Verify Down', 70_000, 'bad host!')
     for (const button of ['Save', 'Save & Connect', 'Test Connection']) {
       await a.disabled(a.B(button))
     }
+    assert.equal(await a.R('alert').count(), 0)
     await a.snap('Validate out-of-range port')
     const port = a.R('spinbutton', 'Port')
     await port.fill('1')
-    await a.c('Save')
-    await a.ck('Reject invalid host', /Invalid Electrum host/)
+    await a.during(async () => a.c('Save'), a.R('listitem').filter({ hasText: /^Invalid Electrum host$/ }))
+    await a.ck('Reject invalid host', a.R('alert').filter({ hasText: /^Invalid Electrum host$/ }), '2 of 5')
     await a.I('Host').fill('127.0.0.1')
     await a.c('Test Connection')
     await a.ck('Test closed port', /connect ECONNREFUSED 127\.0\.0\.1:1/)
-    await a.c('Save')
-    await a.ck('Save disconnected server', '3 of 5', /Not connected/, a.B('Connect'))
+    await a.during(async () => a.c('Save'), 'Connection saved. Select Connect when you want to use it.')
+    await a.ck('Save disconnected server', '3 of 5', /Not connected/, a.B('Connect'), a.B('Verify Fake Connected'))
     await port.fill('2')
     await a.c('Verify Fake Connected')
-    await a.ck('Guard unsaved edits', /You have unsaved changes/, a.B('Keep editing'))
+    await a.ck(
+      'Guard unsaved edits',
+      /You have unsaved changes\. Discard them to continue\?/,
+      a.B('Keep editing'),
+      a.B('Discard changes'),
+    )
     await a.c('Discard changes')
+    await a.seen(details.getByText('Verify Fake', { exact: true }))
+    await a.seen(details.getByText(fakeStatus, { exact: true }))
     await a.c('Delete Verify Fake')
-    await a.ck('Protect active connection', /You’re connected to this server/)
+    const activeDialog = a.R('alertdialog', 'Delete “Verify Fake”?')
+    await a.ck(
+      'Protect active connection',
+      activeDialog.getByText(
+        'You’re connected to this server. Connect to another saved connection before deleting this one.',
+        { exact: true },
+      ),
+    )
     await a.disabled(a.B('Delete connection'))
     await a.c('Cancel')
     await a.c(/^Verify Down/)
@@ -475,15 +576,23 @@ export const DESKTOP_RECIPES = {
       await a.c('Save')
       await a.ck(`Save extra profile ${i}`, `${3 + i} of 5`)
     }
-    await a.disabled(a.B(/^New connection Limit reached/))
-    assert.equal((await a.q(0, 'at limit')).length, 5)
+    await a.disabled(a.B('New connection Limit reached. Delete one to add another.'))
+    const atLimit = await a.q(0, 'at limit')
+    assert.equal(atLimit.length, 5)
+    assert.equal(
+      atLimit.some((row) => row['nickname'] === 'Verify Closed Port' && row['port'] === 1),
+      true,
+    )
     await a.c('Delete Verify Extra 2')
-    await a.ck('Confirm profile deletion', /This removes the saved connection/)
-    await a.c('Delete connection')
+    await a.ck(
+      'Confirm profile deletion',
+      a.T('This removes the saved connection. Your accounts and wallet data are kept.'),
+    )
+    await a.during(async () => a.c('Delete connection'), 'Connection deleted')
     await a.ck('Delete profile', '4 of 5')
     await fillDraftConnection(a, 'Verify Fake 2', a.state.fakes.electrumPort)
-    await a.c('Save & Connect')
-    await a.ck('Connect new profile', '5 of 5', a.B('Verify Fake 2 Connected'))
+    await a.during(async () => a.c('Save & Connect'), 'Connection saved')
+    await a.ck('Connect new profile', '5 of 5', a.B('Verify Fake 2 Connected'), a.B('Verify Fake Direct'))
     await a.q(0, 'after')
     const active = await a.q(
       0,
@@ -501,13 +610,20 @@ export const DESKTOP_RECIPES = {
     await a.ck('Read onion guard', /Onion addresses need Tor/)
     await a.disabled(a.B('Connect'), false)
     await a.c('Connect')
-    await a.seen(a.R('dialog', /Turn on Tor to connect/))
+    const torDialog = a.R('dialog', 'Turn on Tor to connect')
+    await a.seen(torDialog.getByText(/^Tor must be on to connect to an onion address\./))
+    const form = a.R('dialog', 'Connect your node')
+    await a.seen(form)
+    assert.equal(await form.getByRole('alert').count(), 0)
+    assert.equal(await a.T(/Starting Tor/).count(), 0)
     await a.c('OK')
+    await a.gone(torDialog)
     await a.val(a.I('Address'), 'example.onion')
     const logFile = join(a.paths.logsDir, 'electron.log')
     assert.equal(readFileSync(logFile, 'utf8').includes('portalProve.settings.startTor'), false)
     await a.page.locator('label[for="node-tor"]').click()
-    await a.ck('Start bundled Tor', /Hidden by Tor/)
+    await a.ck('Start bundled Tor', /Hidden by Tor/, 'Hides your IP address. Tor can take a minute to start.')
+    await a.checked(a.R('checkbox', 'Connect via Tor'), true)
     const pollTorReadiness = async (): Promise<{ state: string; socksReady: boolean } | null> => {
       let current: { state: string; socksReady: boolean } | null = null
       for (let i = 0; i < 160; i += 1) {
@@ -557,16 +673,22 @@ export const DESKTOP_RECIPES = {
     }
     assert.ok(readiness !== null)
     a.store('Tor status', readiness)
+    assert.notEqual(
+      readiness.state,
+      'starting',
+      'Unreachable: Tor network blocked. Tor was still starting when the wait ended; check this machine can reach the Tor network',
+    )
     assert.equal(readiness.state, 'ready')
     assert.equal(readiness.socksReady, true)
     assert.ok(a.state.userDataDir !== undefined)
     assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
     assert.equal(readFileSync(logFile, 'utf8').includes('portalProve.settings.startTor'), true)
     await a.t('Connect via Tor')
+    await a.checked(a.R('checkbox', 'Connect via Tor'), false)
     await a.I('Address').fill('127.0.0.1')
     await a.R('combobox', 'Protocol').selectOption('tcp')
     await a.R('spinbutton', 'Port').fill(String(a.state.fakes.electrumPort))
-    await a.c('Connect')
+    await a.during(async () => a.c('Connect'), 'Connected to your node')
     await a.ck('Connect local fake', 'Step 6 of 6')
   },
 
@@ -660,8 +782,12 @@ export const DESKTOP_RECIPES = {
     a.trace(
       `Open the form: /settings, New connection; switch checked=${String(await cb.isChecked())} data-tor=${String(await sw.getAttribute('data-tor'))}; tor-data exists=${String(existsSync(join(a.state.userDataDir, 'tor-data')))}`,
     )
+    await a.checked(cb, false)
+    await a.att(sw, 'data-tor', 'off')
+    const torAlreadyStarted = existsSync(join(a.state.userDataDir, 'tor-data'))
     await a.snap('new-connection')
     await a.page.locator('label[for="connection-tor"]').click()
+    await a.checked(cb, true)
     const startMs = Date.now()
     let sawStarting = false
     let readyMs: number | null = null
@@ -686,7 +812,9 @@ export const DESKTOP_RECIPES = {
       await a.sleep(100)
     }
     assert.ok(readyMs !== null, 'Tor did not reach ready state')
-    assert.equal(sawStarting, true, 'Expected Starting Tor… progress text before ready')
+    if (!torAlreadyStarted) {
+      assert.equal(sawStarting, true, 'Expected Starting Tor… progress text before ready')
+    }
     assert.equal(sawReadyText, true)
     assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
     a.trace(`Tor ready after ${readyMs} ms`)
@@ -701,12 +829,23 @@ export const DESKTOP_RECIPES = {
     await a.page.locator('#connection-port').fill(String(a.state.fakes.electrumPort))
     await a.page.locator('#connection-protocol').selectOption('tcp')
     await a.page.locator('label[for="connection-tor"]').click()
+    const testRequests: string[] = []
+    a.page.on('request', (request) => {
+      if (request.url().includes('settings.testElectrum')) {
+        testRequests.push(request.url())
+      }
+    })
     await a.page.getByRole('button', { name: 'Test Connection' }).click()
     await a.page.getByText('Connect without Tor?').waitFor({ timeout: 10_000 })
     assert.equal(await a.page.getByText('The server will be able to see your IP address.').isVisible(), true)
     await a.snap('connect-without-tor')
     await a.page.getByRole('button', { name: 'Cancel' }).click()
     await a.page.getByText('Connect without Tor?').waitFor({ state: 'hidden', timeout: 10_000 })
+    // A test that slipped through would answer after a round trip; let the page settle before looking.
+    await a.page.waitForLoadState('networkidle')
+    await a.sleep(1_000)
+    assert.deepEqual(testRequests, [], 'Cancel must not test the connection without Tor')
+    assert.equal(await a.R('alert').count(), 0)
     await a.snap('cancelled')
     const profiles = await a.q(
       0,
@@ -761,10 +900,12 @@ export const DESKTOP_RECIPES = {
     assert.equal(janIdx >= 0, true)
     await a.snap('statements')
     await viewButtons.nth(janIdx).click()
-    await a.page.getByText('Completed').first().waitFor({ timeout: 30_000 })
+    await a.url(/^\/statements\/st_/)
+    await detailStatus(a, /^completed$/i)
     const id1 = new URL(a.page.url()).pathname.split('/').pop() ?? ''
     assert.notEqual(id1, '')
     assert.equal(await a.page.getByText('Verify Seed', { exact: true }).first().isVisible(), true)
+    await a.disabled(a.B('Download'), false)
     await a.page.locator('iframe[src^="blob:"]').waitFor({ timeout: 30_000 })
     await a.snap('seed-preview')
     const pdf1 = await download('seed-full-period.pdf', id1)
@@ -777,12 +918,16 @@ export const DESKTOP_RECIPES = {
     await a.page.locator('#opening-date').waitFor({ timeout: 30_000 })
     await a.page.locator('#opening-date').fill('2026-02-01')
     await a.page.locator('#closing-date').fill('2026-03-31')
+    await a.checked(a.R('checkbox', 'Verify Savings'), true)
     await a.snap('create-form')
     await a.page.getByRole('button', { name: 'Generate Statement' }).click()
+    await a.url(/^\/statements\/st_/)
     await a.page.getByText('Period: Feb 1 - Mar 31, 2026').waitFor({ timeout: 120_000 })
-    await a.page.getByText('Completed').first().waitFor({ timeout: 120_000 })
+    await detailStatus(a, /^completed$/i)
     const id2 = new URL(a.page.url()).pathname.split('/').pop() ?? ''
     assert.notEqual(id2, '')
+    assert.notEqual(id2, id1)
+    await a.att(a.B('Full Period'), 'aria-pressed', 'true')
     const previewIframe = a.page.locator('iframe[src^="blob:"]')
     await previewIframe.waitFor({ timeout: 30_000 })
     const fullBlobSrc = await previewIframe.getAttribute('src')
@@ -816,13 +961,16 @@ export const DESKTOP_RECIPES = {
       for (const token of requiredTokens) {
         assert.equal(text.includes(token), true, `${file} missing ${token}`)
       }
+      if (file === pdf2) {
+        assert.equal(text.match(/SUMMARY:/g)?.length, 1)
+      }
     }
     const rows = await a.q(
       0,
       'statements',
       'SELECT id, status, user_name, opening_date, closing_date FROM statements ORDER BY created_at',
     )
-    assert.equal(rows.length >= 2, true)
+    assert.equal(rows.length, 2)
     const row1 = rows.find((row) => String(row['id']) === id1)
     const row2 = rows.find((row) => String(row['id']) === id2)
     assert.equal(row1?.['status'], 'completed', `Statement ${id1} not completed`)
@@ -857,6 +1005,7 @@ export const DESKTOP_RECIPES = {
     writeFileSync(join(a.folder, 'doctor-at-pause.txt'), docOut)
     await a.page.getByRole('button', { name: 'Continue' }).click()
     await a.page.getByText('1.79999000 BTC').first().waitFor({ timeout: 60_000 })
+    await a.seen('3 tracked')
     await a.snap('home')
     const confirmShown = async (remainingMs: number): Promise<void> => {
       await a.page.waitForFunction(() => document.visibilityState === 'visible', undefined, {
@@ -912,6 +1061,7 @@ export const DESKTOP_RECIPES = {
       a.trace(msg)
       throw new Error(msg)
     }
+    assert.equal(windowsAfterSecond.count, 1)
     a.trace(`Second instance restore: windowsAfterSecond=${windowsAfterSecond.count}`)
     await a.snap('after-second-instance')
     await typePin('PIN, 6 digits')
@@ -920,10 +1070,12 @@ export const DESKTOP_RECIPES = {
     await a.snap('unlocked')
     await a.page.locator('a[aria-label="Settings"]').click()
     await a.page.getByText('Your PIN locks Control Center when you close it.').waitFor({ timeout: 30_000 })
+    await a.seen(a.R('heading', 'Security'))
     await a.page.getByText('Your PIN locks Control Center when you close it.').scrollIntoViewIfNeeded()
     assert.equal(await a.page.getByRole('button', { name: 'Change PIN' }).isVisible(), true)
     await a.snap('settings-security')
     const rows = await a.q(0, 'profiles', 'SELECT length(pin_hash) AS pin_hash_len, failed_attempts FROM profiles')
+    assert.equal(rows.length, 1)
     assert.equal(Number(rows[0]?.['pin_hash_len'] ?? 0) > 0, true)
     assert.equal(rows[0]?.['failed_attempts'], 0)
   },
