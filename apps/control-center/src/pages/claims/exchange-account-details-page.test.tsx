@@ -196,7 +196,7 @@ it('Coinbase: live Refresh Balance revocation transitions to Expired + Reconnect
   })
 })
 
-it('Strike: live Refresh Balance revocation transitions to Expired + Reconnect while preserving Account Statements', async () => {
+it('Strike: live Refresh Balance revocation transitions to Expired + Reconnect while preserving the Strike activity import', async () => {
   let connectionStatus: 'connected' | 'needs_reconnect' = 'connected'
 
   const view = await mountDetailsPage({
@@ -233,7 +233,7 @@ it('Strike: live Refresh Balance revocation transitions to Expired + Reconnect w
   await vi.waitFor(() => {
     expect(view.text()).toContain('My Strike')
     expect(view.text()).toContain('Refresh Balance')
-    expect(view.text()).toContain('Account Statements')
+    expect(view.text()).toContain('Import Strike Activity')
   })
 
   await view.clickButton('Refresh Balance')
@@ -243,7 +243,7 @@ it('Strike: live Refresh Balance revocation transitions to Expired + Reconnect w
     expect(view.text()).toContain('Reconnect Account')
   })
   expect(view.text()).not.toContain('Refresh Balance')
-  expect(view.text()).toContain('Account Statements')
+  expect(view.text()).toContain('Import Strike Activity')
   expect(view.toastErrorSpy).toHaveBeenCalledWith('Your Strike API key was rejected. Reconnect your account.')
   expect(useGate.getState()).toMatchObject({ epoch: 0, phase: 'open' })
 
@@ -517,7 +517,7 @@ it('Strike: imports a large activity export in batches small enough for Sentinel
   })
 
   await vi.waitFor(() => {
-    expect(view.text()).toContain('Account Statements')
+    expect(view.text()).toContain('Import Strike Activity')
   })
 
   // An activity export of hourly purchases: 2,500 rows, newest first, as Strike writes it.
@@ -540,4 +540,109 @@ it('Strike: imports a large activity export in batches small enough for Sentinel
     expect(toastSuccessSpy).toHaveBeenCalledWith('Imported 2500 transactions')
   })
   expect(batches).toEqual([1000, 1000, 500])
+})
+
+// Strike's monthly statement: a Stack move is a pair of rows with no description.
+const MONTHLY_STATEMENT_WITH_STACK_MOVES = [
+  'Reference,Date & Time (UTC),Transaction Type,Amount USD,Fee USD,Amount BTC,Fee BTC,BTC Price,Destination,Description,Transaction Hash,Note',
+  'a,Oct 07 2026 18:59:52,Stack transfer,,,-0.11998154,,,,,,',
+  'b,Oct 07 2026 18:59:52,Stack transfer,,,0.11998154,,,,,,',
+  'c,Oct 08 2026 16:26:32,Purchase,-73.00,,0.00085556,,85324.23,,,,',
+].join('\n')
+
+async function mountStrikeWithSavings(savingsIncluded: boolean, batches: number[]) {
+  const view = await mountDetailsPage({
+    initialPath: '/accounts/strike/st-1',
+    routePattern: '/accounts/strike/:accountId',
+    element: <StrikeAccountDetailsPage />,
+    verifyPath: '/accounts/verify/strike',
+    handle: async (op) => {
+      if (op.path === 'portalProve.exchanges.strike.list') {
+        return [
+          {
+            id: 'st-1',
+            exchange: 'strike',
+            displayName: 'My Strike',
+            currency: 'BTC',
+            balance: '25000000',
+            balanceAsOf: '2026-01-01T00:00:00.000Z',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            connectionStatus: 'connected',
+          },
+        ]
+      }
+      if (op.path === 'portalProve.exchanges.strike.balances') {
+        const part = { isNew: false, isUnresolved: false }
+        return {
+          includeNewStacks: true,
+          balances: [
+            { kind: 'main', name: '', balanceSats: '25000000', included: true, ...part },
+            { kind: 'stack', name: 'Savings', balanceSats: '0', included: savingsIncluded, ...part },
+          ],
+        }
+      }
+      if (op.path === 'portalProve.exchanges.strike.importStatement') {
+        const rows = parseUnknown(z.object({ transactions: z.array(z.unknown()) }), op.input).expect('import batch')
+          .transactions.length
+        batches.push(rows)
+        return { imported: rows, skipped: 0 }
+      }
+      if (op.path === 'portalProve.exchanges.strike.listStatementMonths') {
+        return []
+      }
+      return null
+    },
+  })
+  await vi.waitFor(() => {
+    expect(view.text()).toContain('Import Strike Activity')
+  })
+  const upload = async (): Promise<void> => {
+    const input = view.container.querySelector<HTMLInputElement>('input[type="file"]')
+    assert(input !== null, 'Expected the CSV file input')
+    Object.defineProperty(input, 'files', {
+      value: [new File([MONTHLY_STATEMENT_WITH_STACK_MOVES], 'statement.csv')],
+      configurable: true,
+    })
+    await act(async () => {
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+  }
+  return { view, upload }
+}
+
+it('Strike: warns before importing a monthly statement with Stack moves when a Stack is left out', async () => {
+  const batches: number[] = []
+  const { view, upload } = await mountStrikeWithSavings(false, batches)
+
+  await upload()
+  await vi.waitFor(() => {
+    expect(view.dialog()?.textContent).toContain('This looks like a monthly statement')
+  })
+  await view.clickDialogButton('Cancel')
+  await vi.waitFor(() => {
+    expect(view.dialog()).toBeNull()
+  })
+  expect(batches).toEqual([])
+
+  await upload()
+  await vi.waitFor(() => {
+    expect(view.dialog()).not.toBeNull()
+  })
+  await view.clickDialogButton('Import Anyway')
+  await vi.waitFor(() => {
+    expect(batches).toEqual([3])
+  })
+})
+
+it('Strike: imports a monthly statement without a warning when every Stack counts', async () => {
+  const batches: number[] = []
+  const toastSuccessSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+  const { view, upload } = await mountStrikeWithSavings(true, batches)
+
+  await upload()
+  await vi.waitFor(() => {
+    expect(toastSuccessSpy).toHaveBeenCalledWith('Imported 3 transactions')
+  })
+  expect(view.dialog()).toBeNull()
+  expect(batches).toEqual([3])
 })

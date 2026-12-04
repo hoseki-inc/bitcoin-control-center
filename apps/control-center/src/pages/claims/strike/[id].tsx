@@ -22,6 +22,7 @@ import {
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { format } from 'date-fns'
 import { Decimal } from 'decimal.js'
+import { InfoIcon } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
@@ -34,7 +35,7 @@ import {
   useStrikeChoice,
 } from '../../../components/claims/strike/strike-balance-picker'
 import { AccountDetailsSkeleton } from '../../../components/loading/page-skeletons'
-import { parseStrikeCsv } from '../../../lib/strike-csv'
+import { type ParsedStrikeTx, parseStrikeCsv } from '../../../lib/strike-csv'
 import { type RouterOutput, trpc } from '../../../trpc'
 import { needsExchangeReconnect } from '../../../utils/exchange-connection-status'
 
@@ -50,6 +51,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const [isDragging, setIsDragging] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
   const [isChoosingStacks, setIsChoosingStacks] = useState(false)
+  const [statementToConfirm, setStatementToConfirm] = useState<ParsedStrikeTx[] | null>(null)
   const [isStacksTooltipOpen, setIsStacksTooltipOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -160,7 +162,31 @@ export function StrikeAccountDetailsPage(): JSX.Element {
         toast.error('No Bitcoin transactions found. Upload a CSV exported from Strike.')
         return
       }
+      // A monthly statement lists Stack moves without saying which Stack. That only matters when a Stack is left
+      // out; when every Stack counts, the moves cancel out.
+      const hasUnnamedStackMoves = transactions.some(
+        (tx) => tx.type === 'stack transfer' && (tx.description ?? '') === '',
+      )
+      const leavesStackOut = strikeBalances?.balances.some((row) => row.kind === 'stack' && !row.included) ?? false
+      if (hasUnnamedStackMoves && leavesStackOut) {
+        setStatementToConfirm(transactions)
+        return
+      }
+      await importRows(transactions)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to import statement'
+      toast.error(message)
+    } finally {
+      setIsImporting(false)
+    }
+  }
 
+  async function importRows(transactions: ParsedStrikeTx[]): Promise<void> {
+    if (accountId == null || accountId === '') {
+      return
+    }
+    setIsImporting(true)
+    try {
       // Sentinel caps a request at 1 MB, and an activity export can hold years of rows.
       let imported = 0
       let skipped = 0
@@ -249,13 +275,17 @@ export function StrikeAccountDetailsPage(): JSX.Element {
       <hr />
 
       <Box maxW="640px" mx="auto" w="100%">
-        <Heading textStyle="text/lg" fontWeight="semibold" mb={1}>
-          Account Statements
+        <Heading textStyle="text/lg" fontWeight="semibold" mb={3}>
+          Import Strike Activity
         </Heading>
-        <Text textStyle="text/xs" color="neutral.500" mb={4}>
-          Import your Strike statements as CSV files to add transaction detail. Any data imported here will appear on
-          your Bitcoin Control Center statements.
-        </Text>
+        <HStack align="start" spacing={1.5} mb={4} px={3} py={2} bg="neutral.50" borderRadius="md" color="neutral.500">
+          <Box as="span" mt="3px" flexShrink={0}>
+            <InfoIcon size={12} aria-hidden />
+          </Box>
+          <Text textStyle="text/xs">
+            Using Stacks? Import the activity export from your Strike dashboard for accurate portfolio history.
+          </Text>
+        </HStack>
 
         {/* CSV Drop Zone */}
         <CsvDropZone
@@ -309,6 +339,47 @@ export function StrikeAccountDetailsPage(): JSX.Element {
           </Box>
         )}
       </Box>
+
+      <Modal
+        isOpen={statementToConfirm !== null}
+        onClose={() => {
+          setStatementToConfirm(null)
+        }}
+        isCentered
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ModalHeader textStyle="text/lg">This looks like a monthly statement</ModalHeader>
+          <ModalCloseButton />
+          <ModalBody>
+            <Text textStyle="text/sm" color="neutral.600">
+              Monthly statements don&apos;t show which Stack each move belongs to. For accurate Stacks reporting, import
+              the activity export from the Activity screen in your Strike dashboard.
+            </Text>
+          </ModalBody>
+          <ModalFooter gap={2}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setStatementToConfirm(null)
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => {
+                const rows = statementToConfirm
+                setStatementToConfirm(null)
+                if (rows) {
+                  void importRows(rows)
+                }
+              }}
+            >
+              Import Anyway
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
 
       <Modal
         isOpen={isChoosingStacks}
@@ -500,7 +571,7 @@ function CsvDropZone({
               Drop Strike CSV here or click to browse
             </Text>
             <Text as="span" textStyle="text/xs" color="neutral.400" mt={0.5}>
-              In Strike, open Documents, pick a statement, then ⋯ → Export as CSV. CSV files only.
+              CSV files only.
             </Text>
           </>
         )}
