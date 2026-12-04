@@ -411,6 +411,10 @@ export interface RecipeDriverApi {
   I: (name: string | RegExp) => Locator
   seen: (target: string | RegExp | Locator, timeout?: number) => Promise<void>
   has: (...items: Array<string | RegExp | Locator>) => Promise<void>
+  /** Waits until nothing matches: for something the step removes, check it was on screen first. */
+  gone: (target: string | RegExp | Locator, timeout?: number) => Promise<void>
+  /** Re-reads until the value equals `expected`, then asserts it. */
+  pollEqual: <T>(read: () => Promise<T>, expected: T, timeoutMs?: number) => Promise<void>
   body: () => Promise<string>
   ck: (label: string, ...items: Array<string | RegExp | Locator>) => Promise<void>
   during: (action: () => Promise<void>, ...markers: Array<string | RegExp | Locator>) => Promise<void>
@@ -663,6 +667,10 @@ export async function runRecipeWithContext(options: {
       await seen(item)
     }
   }
+  const gone = async (target: string | RegExp | Locator, timeout = 25_000): Promise<void> => {
+    const loc = isStringOrRegExp(target) ? T(target) : target
+    await loc.first().waitFor({ state: 'hidden', timeout })
+  }
   const body = async (): Promise<string> => page.locator('body').innerText()
   const ck = async (label: string, ...items: Array<string | RegExp | Locator>): Promise<void> => {
     await has(...items)
@@ -789,6 +797,8 @@ export async function runRecipeWithContext(options: {
     I,
     seen,
     has,
+    gone,
+    pollEqual,
     body,
     ck,
     during,
