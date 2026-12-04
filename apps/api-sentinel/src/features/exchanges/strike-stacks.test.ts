@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import type { StrikeBalances } from './strike'
 import {
   type StrikeBalancePart,
+  countedStatementRows,
   includedSats,
   looksLikeSameStrikeAccount,
   reconcileStrikeBalances,
   redrawStrikeHistory,
   selectStrikeBalances,
+  stackOfTransfer,
 } from './strike-stacks'
 
 function fetched(...stacks: Array<[string, string]>): StrikeBalances {
@@ -205,5 +207,45 @@ describe('redrawStrikeHistory', () => {
       part('2026-03-01T00:00:00.000Z', 'Old', '300', true),
     ]
     expect(redrawStrikeHistory(snapshots, parts, [main()])).toEqual(snapshots)
+  })
+})
+
+describe('stackOfTransfer', () => {
+  it("reads the Stack from either side of a move, as Strike's activity export words it", () => {
+    expect(stackOfTransfer('To Savings')).toBe('Savings')
+    expect(stackOfTransfer('From Savings')).toBe('Savings')
+    expect(stackOfTransfer("To Kids' college fund")).toBe("Kids' college fund")
+  })
+
+  it("returns null for the main balance's side and for rows Strike left blank", () => {
+    expect(stackOfTransfer('From bitcoin balance')).toBeNull()
+    expect(stackOfTransfer('To your bitcoin balance')).toBeNull()
+    expect(stackOfTransfer('')).toBeNull()
+    expect(stackOfTransfer(null)).toBeNull()
+  })
+})
+
+describe('countedStatementRows', () => {
+  const row = (amountBtc: string, description: string | null, type = 'stack transfer') => ({
+    type,
+    amountBtc,
+    description,
+  })
+  // Strike's activity export lists each move as a pair: the Stack's side and the main balance's side.
+  const intoSavings = [row('0.12', 'To Savings'), row('-0.12', 'From bitcoin balance')]
+  const outOfSavings = [row('0.12', 'To your bitcoin balance'), row('-0.12', 'From Savings')]
+
+  it('keeps only the main balance side of moves into and out of a Stack that is left out', () => {
+    const counted = countedStatementRows([...intoSavings, ...outOfSavings], new Set(['Savings']))
+    expect(counted.map((r) => r.amountBtc)).toEqual(['-0.12', '0.12'])
+  })
+
+  it('keeps both sides of a move into a Stack that counts, so they cancel', () => {
+    expect(countedStatementRows(intoSavings, new Set(['Other']))).toEqual(intoSavings)
+  })
+
+  it("keeps moves whose Stack the file doesn't name, and every other kind of row", () => {
+    const rows = [row('-0.12', null), row('0.12', null), row('0.001', null, 'purchase')]
+    expect(countedStatementRows(rows, new Set(['Savings']))).toEqual(rows)
   })
 })

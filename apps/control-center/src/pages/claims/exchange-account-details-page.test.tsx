@@ -218,7 +218,7 @@ it('Strike: live Refresh Balance revocation transitions to Expired + Reconnect w
         ]
       }
       if (op.path === 'portalProve.exchanges.strike.listStatementMonths') {
-        return ['2026-01']
+        return [{ statementMonth: '2026-01', transactions: 1, netSats: '0' }]
       }
       if (op.path === 'portalProve.exchanges.refreshBalance') {
         connectionStatus = 'needs_reconnect'
@@ -333,7 +333,7 @@ it('Strike: transient Refresh Balance error shows safe copy, preserves balance a
         ]
       }
       if (op.path === 'portalProve.exchanges.strike.listStatementMonths') {
-        return ['2026-01']
+        return [{ statementMonth: '2026-01', transactions: 1, netSats: '0' }]
       }
       if (op.path === 'portalProve.exchanges.refreshBalance') {
         throw trpcInternalServerError(safeMessage)
@@ -442,7 +442,7 @@ it('Strike: Remove Account warns about imported statements — Cancel keeps it, 
         ]
       }
       if (op.path === 'portalProve.exchanges.strike.listStatementMonths') {
-        return ['2026-01']
+        return [{ statementMonth: '2026-01', transactions: 1, netSats: '0' }]
       }
       if (op.path === 'portalProve.exchanges.delete') {
         deleteCalls.push(op.input)

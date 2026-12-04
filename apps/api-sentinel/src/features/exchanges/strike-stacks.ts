@@ -148,6 +148,38 @@ export function redrawStrikeHistory(
     })
 }
 
+/**
+ * The Stack a "Stack transfer" row moved bitcoin into or out of, from its description ("To Savings",
+ * "From Savings"). Null for the main balance's side of the move ("From bitcoin balance", "To your bitcoin
+ * balance") and for rows whose description is blank, as in Strike's monthly statements.
+ */
+export function stackOfTransfer(description: string | null): string | null {
+  const match = /^(?:To|From) (.+)$/.exec(description?.trim() ?? '')
+  const name = match?.[1]
+  if (name === undefined || name === 'bitcoin balance' || name === 'your bitcoin balance') {
+    return null
+  }
+  return name
+}
+
+/**
+ * Imported Strike rows as the balance counts them: the Stack side of each move into or out of a Stack that's
+ * left out is dropped, so the main balance's side reads as bitcoin leaving or arriving. Everything else stays,
+ * including moves whose Stack the file doesn't name.
+ */
+export function countedStatementRows<T extends { type: string; description: string | null }>(
+  rows: T[],
+  leftOutStacks: Set<string>,
+): T[] {
+  return rows.filter((row) => {
+    if (row.type !== 'stack transfer') {
+      return true
+    }
+    const stack = stackOfTransfer(row.description)
+    return stack === null || !leftOutStacks.has(stack)
+  })
+}
+
 /** The account's balance: the sum of the parts it includes. */
 export function includedSats(parts: StrikeBalancePart[]): Result<ValidatedSats, InvalidProviderAmountError> {
   return sumStoredSats(parts.filter((part) => part.included).map((part) => part.balanceSats))

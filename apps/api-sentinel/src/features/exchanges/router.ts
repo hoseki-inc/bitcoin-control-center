@@ -213,12 +213,6 @@ export const exchangesRouter = router({
         return result.unwrap()
       }),
 
-    listStatementTransactions: protectedProcedure
-      .input(z.object({ accountId: z.string(), statementMonth: z.string().optional() }))
-      .query(async ({ ctx, input }) => {
-        return ctx.app.exchangeService.listStatementTransactions(input.accountId, input.statementMonth)
-      }),
-
     listStatementMonths: protectedProcedure.input(z.object({ accountId: z.string() })).query(async ({ ctx, input }) => {
       return ctx.app.exchangeService.listStatementMonths(input.accountId)
     }),

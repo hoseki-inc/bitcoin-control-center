@@ -225,3 +225,61 @@ it("leaves out a Stack it can't match and asks for a review until it's seen", as
   await expect(service.listNewStrikeStacks()).resolves.toEqual([])
   expect((await service.refreshBalance(account.id)).unwrap().balanceSats).toBe('100000')
 })
+
+it('counts moves into a left-out Stack as bitcoin leaving, in imported statement rows', async () => {
+  const { service } = await setup({ current: '0.001', stacks: [{ name: 'Savings', amount: '0' }] })
+  const account = (
+    await service.connectStrike({ apiKey: 'key', selection: { ...allIncluded, excludedStacks: ['Savings'] } })
+  ).unwrap()
+  const tx = (externalId: string, amountBtc: string, description: string, type = 'stack transfer') => ({
+    externalId,
+    transactedAt: '2026-10-07T18:59:52.000Z',
+    type,
+    amountBtc,
+    description,
+    statementMonth: '2026-10',
+  })
+  ;(
+    await service.importStatementTransactions({
+      accountId: account.id,
+      transactions: [
+        tx('buy', '0.001', '', 'purchase'),
+        tx('in-stack', '0.0002', 'To Savings'),
+        tx('in-main', '-0.0002', 'From bitcoin balance'),
+      ],
+    })
+  ).unwrap()
+  // The account page still lists every imported row; statements and charts drop the left-out Stack's side.
+  expect((await service.listStatementTransactions(account.id)).map((row) => row.externalId).sort()).toEqual([
+    'buy',
+    'in-main',
+    'in-stack',
+  ])
+  expect((await service.listCountedStatementTransactions(account.id)).map((row) => row.externalId).sort()).toEqual([
+    'buy',
+    'in-main',
+  ])
+})
+
+it('summarizes each imported month by row count and net bitcoin, fees included', async () => {
+  const { service } = await setup({ current: '0.001' })
+  const account = (await service.connectStrike({ apiKey: 'key' })).unwrap()
+  const tx = (externalId: string, statementMonth: string, amountBtc: string, feeBtc?: string) => ({
+    externalId,
+    transactedAt: `${statementMonth}-15T12:00:00.000Z`,
+    type: 'purchase',
+    amountBtc,
+    feeBtc,
+    statementMonth,
+  })
+  ;(
+    await service.importStatementTransactions({
+      accountId: account.id,
+      transactions: [tx('a', '2026-10', '0.05'), tx('b', '2026-10', '-0.01', '0.0001'), tx('c', '2026-11', '0.002')],
+    })
+  ).unwrap()
+  expect(await service.listStatementMonths(account.id)).toEqual([
+    { statementMonth: '2026-11', transactions: 1, netSats: '200000' },
+    { statementMonth: '2026-10', transactions: 2, netSats: '3990000' },
+  ])
+})

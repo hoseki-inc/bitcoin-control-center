@@ -273,7 +273,7 @@ export class ControlCenterService {
 
         // Use imported transactions for the period before our first snapshot
         let previousBalance = 0n
-        const stmtTxs = await this.exchangeService.listStatementTransactions(account.id)
+        const stmtTxs = await this.exchangeService.listCountedStatementTransactions(account.id)
         if (stmtTxs.length > 0 && firstSnapshotTime) {
           for (const tx of stmtTxs) {
             const txTime = new Date(tx.transactedAt)

@@ -649,7 +649,7 @@ export class StatementService {
           const label = exchangeStatementName(account)
 
           // Check for imported statement transactions — aggregate to daily net in/out
-          const stmtTxs = await this.exchangeService.listStatementTransactions(account.id)
+          const stmtTxs = await this.exchangeService.listCountedStatementTransactions(account.id)
           if (stmtTxs.length > 0) {
             const dailyAgg = new Map<string, { netIn: bigint; netOut: bigint; date: Date }>()
             for (const tx of stmtTxs) {

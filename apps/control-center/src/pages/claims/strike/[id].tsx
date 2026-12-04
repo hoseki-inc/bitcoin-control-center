@@ -15,19 +15,13 @@ import {
   ModalOverlay,
   Spinner,
   Stack,
-  Table,
-  Tbody,
-  Td,
   Text,
-  Th,
-  Thead,
   Tooltip,
-  Tr,
   chakra,
 } from '@chakra-ui/react'
-import { getRecordValue } from '@hoseki/packages/lib'
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { format } from 'date-fns'
+import { Decimal } from 'decimal.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
@@ -44,20 +38,6 @@ import { parseStrikeCsv } from '../../../lib/strike-csv'
 import { type RouterOutput, trpc } from '../../../trpc'
 import { needsExchangeReconnect } from '../../../utils/exchange-connection-status'
 
-const TX_TYPE_COLORS = {
-  purchase: 'success.600',
-  receive: 'success.600',
-  send: 'error.600',
-  sale: 'error.600',
-} satisfies Record<string, string>
-
-const TX_TYPE_LABELS = {
-  purchase: 'Purchase',
-  receive: 'Receive',
-  send: 'Send',
-  sale: 'Sale',
-} satisfies Record<string, string>
-
 export function StrikeAccountDetailsPage(): JSX.Element {
   const { accountId } = useParams<{ accountId: string }>()
   const navigate = useNavigate()
@@ -66,7 +46,6 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const [isDeleting, setIsDeleting] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
-  const [selectedMonth, setSelectedMonth] = useState<string | null>(null)
   const [isChoosingStacks, setIsChoosingStacks] = useState(false)
   const [isStacksTooltipOpen, setIsStacksTooltipOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -84,11 +63,6 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const monthsQuery = trpc.portalProve.exchanges.strike.listStatementMonths.useQuery(
     { accountId: accountId ?? '' },
     { enabled: accountId != null && accountId !== '' },
-  )
-
-  const txQuery = trpc.portalProve.exchanges.strike.listStatementTransactions.useQuery(
-    { accountId: accountId ?? '', statementMonth: selectedMonth ?? undefined },
-    { enabled: accountId != null && accountId !== '' && selectedMonth != null && selectedMonth !== '' },
   )
 
   if (listQuery.isLoading) {
@@ -186,9 +160,6 @@ export function StrikeAccountDetailsPage(): JSX.Element {
 
       const result = await importMutation.mutateAsync({ accountId, transactions })
       await monthsQuery.refetch()
-      if (selectedMonth != null && selectedMonth !== '') {
-        await txQuery.refetch()
-      }
 
       toast.success(
         `Imported ${result.imported} transactions${result.skipped > 0 ? ` (${result.skipped} duplicates skipped)` : ''}`,
@@ -208,9 +179,6 @@ export function StrikeAccountDetailsPage(): JSX.Element {
     try {
       await deleteMonthMutation.mutateAsync({ accountId, statementMonth: month })
       await monthsQuery.refetch()
-      if (selectedMonth === month) {
-        setSelectedMonth(null)
-      }
       toast.success(`Removed ${formatMonth(month)} statement`)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to delete statement'
@@ -290,7 +258,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
           }}
         />
 
-        {/* Imported Months */}
+        {/* Imported months, one line each: a statement is hundreds of rows for anyone buying often. */}
         {monthsQuery.data && monthsQuery.data.length > 0 && (
           <Box mt={6}>
             <Text textStyle="label/sm" fontWeight="semibold" mb={2}>
@@ -299,40 +267,28 @@ export function StrikeAccountDetailsPage(): JSX.Element {
             <Stack spacing={2}>
               {monthsQuery.data.map((month) => (
                 <Flex
-                  key={month}
+                  key={month.statementMonth}
                   align="center"
-                  justify="space-between"
+                  gap={3}
                   px={4}
                   py={2.5}
                   borderWidth="1px"
-                  borderColor={selectedMonth === month ? 'neutral.900' : 'neutral.200'}
+                  borderColor="neutral.200"
                   borderRadius="md"
-                  cursor="pointer"
-                  bg={selectedMonth === month ? 'neutral.50' : 'shades.0'}
-                  _hover={{ borderColor: 'neutral.400' }}
-                  transition="all 0.15s ease"
                 >
-                  <Text
-                    as="button"
-                    type="button"
-                    flex={1}
-                    textAlign="left"
-                    textStyle="text/sm"
-                    fontWeight="medium"
-                    aria-pressed={selectedMonth === month}
-                    onClick={() => {
-                      setSelectedMonth(selectedMonth === month ? null : month)
-                    }}
-                  >
-                    {formatMonth(month)}
+                  <Text textStyle="text/sm" fontWeight="medium" flex={1}>
+                    {formatMonth(month.statementMonth)}
+                  </Text>
+                  <Text textStyle="text/sm" color="neutral.500" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {month.transactions} transaction{month.transactions === 1 ? '' : 's'} ·{' '}
+                    {formatNetBtc(month.netSats)} net
                   </Text>
                   <Button
                     size="xs"
                     variant="ghost"
                     color="error.500"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void handleDeleteMonth(month)
+                    onClick={() => {
+                      void handleDeleteMonth(month.statementMonth)
                     }}
                   >
                     Remove
@@ -341,82 +297,6 @@ export function StrikeAccountDetailsPage(): JSX.Element {
               ))}
             </Stack>
           </Box>
-        )}
-
-        {/* Transaction Table */}
-        {selectedMonth != null && selectedMonth !== '' && txQuery.data && txQuery.data.length > 0 && (
-          <Box mt={4}>
-            <Text textStyle="label/sm" fontWeight="semibold" mb={2}>
-              {formatMonth(selectedMonth)} — {txQuery.data.length} transaction{txQuery.data.length !== 1 ? 's' : ''}
-            </Text>
-            <Box borderWidth="1px" borderColor="neutral.200" borderRadius="md" overflow="hidden">
-              <Box overflowX="auto">
-                <Table size="sm">
-                  <Thead>
-                    <Tr>
-                      <Th>Date</Th>
-                      <Th>Type</Th>
-                      <Th isNumeric>BTC</Th>
-                      <Th isNumeric>USD</Th>
-                      <Th isNumeric>Rate</Th>
-                      <Th>Description</Th>
-                    </Tr>
-                  </Thead>
-                  <Tbody>
-                    {txQuery.data.map((tx) => (
-                      <Tr key={tx.id}>
-                        <Td>
-                          <Text textStyle="text/xs" whiteSpace="nowrap">
-                            {format(new Date(tx.transactedAt), 'MMM d, HH:mm')}
-                          </Text>
-                        </Td>
-                        <Td>
-                          <Text
-                            textStyle="text/xs"
-                            fontWeight="medium"
-                            color={getRecordValue(TX_TYPE_COLORS, tx.type) ?? 'neutral.600'}
-                          >
-                            {getRecordValue(TX_TYPE_LABELS, tx.type) ?? tx.type}
-                          </Text>
-                        </Td>
-                        <Td isNumeric>
-                          <Text textStyle="text/xs" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {formatBtcAmount(tx.amountBtc)}
-                          </Text>
-                        </Td>
-                        <Td isNumeric>
-                          <Text textStyle="text/xs" color="neutral.500" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {tx.amountUsd != null && tx.amountUsd !== ''
-                              ? `$${Math.abs(Number(tx.amountUsd)).toFixed(2)}`
-                              : '—'}
-                          </Text>
-                        </Td>
-                        <Td isNumeric>
-                          <Text textStyle="text/xs" color="neutral.500">
-                            {tx.exchangeRate != null && tx.exchangeRate !== ''
-                              ? `$${Number(tx.exchangeRate).toLocaleString()}`
-                              : '—'}
-                          </Text>
-                        </Td>
-                        <Td>
-                          <Text textStyle="text/xs" color="neutral.500" maxW="200px" isTruncated>
-                            {(tx.description != null && tx.description !== '') ||
-                            (tx.txHash != null && tx.txHash !== '')
-                              ? truncateHash(tx.txHash)
-                              : '—'}
-                          </Text>
-                        </Td>
-                      </Tr>
-                    ))}
-                  </Tbody>
-                </Table>
-              </Box>
-            </Box>
-          </Box>
-        )}
-
-        {selectedMonth != null && selectedMonth !== '' && txQuery.isLoading && (
-          <Spinner mt={4} display="block" mx="auto" />
         )}
       </Box>
 
@@ -638,17 +518,7 @@ function formatMonth(yyyymm: string): string {
   return format(date, 'MMMM yyyy')
 }
 
-function formatBtcAmount(amount: string): string {
-  const num = Number(amount)
-  return num >= 0 ? `+${num.toFixed(8)}` : num.toFixed(8)
-}
-
-function truncateHash(hash: string | null): string {
-  if (hash == null || hash === '') {
-    return ''
-  }
-  if (hash.length <= 16) {
-    return hash
-  }
-  return `${hash.slice(0, 8)}...${hash.slice(-8)}`
+function formatNetBtc(sats: string): string {
+  const btc = new Decimal(sats).div(100_000_000).toFixed(8)
+  return sats.startsWith('-') ? `−₿${btc.slice(1)}` : `+₿${btc}`
 }

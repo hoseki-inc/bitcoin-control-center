@@ -61,6 +61,7 @@ import { type StrikeBalances, getStrikeBalances } from './strike'
 import {
   type StrikeBalancePart,
   type StrikeSelection,
+  countedStatementRows,
   includedSats,
   looksLikeSameStrikeAccount,
   reconcileStrikeBalances,
@@ -2157,6 +2158,36 @@ export class ExchangeService {
     })
   }
 
+  /**
+   * Imported statement rows as the account's balance counts them. For Strike, moves into or out of Stacks left
+   * out of the balance count as bitcoin leaving or arriving. A Stack that's gone keeps the choice it had when the
+   * app last saw it; one the app never saw counts, like the rest of the account.
+   */
+  public async listCountedStatementTransactions(
+    accountId: string,
+  ): Promise<Awaited<ReturnType<ExchangeService['listStatementTransactions']>>> {
+    const rows = await this.listStatementTransactions(accountId)
+    if (!rows.some((row) => row.type === 'stack transfer')) {
+      return rows
+    }
+    const choices = new Map<string, boolean>()
+    const recorded = await this.db
+      .select({ name: strikeBalanceSnapshots.name, included: strikeBalanceSnapshots.included })
+      .from(strikeBalanceSnapshots)
+      .where(and(eq(strikeBalanceSnapshots.accountId, accountId), eq(strikeBalanceSnapshots.kind, 'stack')))
+      .orderBy(asc(strikeBalanceSnapshots.timestamp))
+    for (const row of recorded) {
+      choices.set(row.name, row.included)
+    }
+    for (const part of (await this.readStrikeBalances(accountId))?.balances ?? []) {
+      if (part.kind === 'stack') {
+        choices.set(part.name, part.included)
+      }
+    }
+    const leftOut = new Set([...choices].filter(([, included]) => !included).map(([name]) => name))
+    return countedStatementRows(rows, leftOut)
+  }
+
   public async listStatementTransactions(
     accountId: string,
     statementMonth?: string,
@@ -2203,13 +2234,36 @@ export class ExchangeService {
       .orderBy(asc(exchangeStatementTxs.transactedAt))
   }
 
-  public async listStatementMonths(accountId: string): Promise<string[]> {
+  /**
+   * Each imported month with its row count and net bitcoin change, newest first. The net is the whole account,
+   * as on Strike's own statement, so it can be checked against it.
+   */
+  public async listStatementMonths(
+    accountId: string,
+  ): Promise<Array<{ statementMonth: string; transactions: number; netSats: string }>> {
     const rows = await this.db
-      .selectDistinct({ month: exchangeStatementTxs.statementMonth })
+      .select({
+        statementMonth: exchangeStatementTxs.statementMonth,
+        amountBtc: exchangeStatementTxs.amountBtc,
+        feeBtc: exchangeStatementTxs.feeBtc,
+      })
       .from(exchangeStatementTxs)
       .where(eq(exchangeStatementTxs.accountId, accountId))
       .orderBy(desc(exchangeStatementTxs.statementMonth))
-    return rows.map((r) => r.month)
+    const months = new Map<string, { transactions: number; net: bigint }>()
+    for (const row of rows) {
+      const month = months.get(row.statementMonth) ?? { transactions: 0, net: 0n }
+      const net = parseSignedBtcNetToSats(row.amountBtc, row.feeBtc ?? '0')
+      months.set(row.statementMonth, {
+        transactions: month.transactions + 1,
+        net: month.net + (net.isOk() ? net.unwrap() : 0n),
+      })
+    }
+    return [...months].map(([statementMonth, { transactions, net }]) => ({
+      statementMonth,
+      transactions,
+      netSats: net.toString(),
+    }))
   }
 
   public async deleteStatementMonth(accountId: string, statementMonth: string): Promise<number> {
