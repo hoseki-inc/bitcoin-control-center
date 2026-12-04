@@ -350,8 +350,8 @@ importers:
         specifier: 5.1.1
         version: 5.1.1(@types/node@22.20.1)(jsdom@31.0.1(@noble/hashes@2.4.0))(msw@2.15.0(@types/node@22.20.1)(@typescript/typescript6@6.0.2))(vite@8.3.8(@types/node@22.20.1)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
       ws:
-        specifier: 8.21.0
-        version: 8.21.0
+        specifier: 8.23.0
+        version: 8.23.0
 
   apps/api-sentinel:
     dependencies:
