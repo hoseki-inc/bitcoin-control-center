@@ -372,15 +372,14 @@ export const CORE_RECIPES = {
         return box instanceof HTMLInputElement && box.checked === want
       }, enabled)
       await a.snap(`Set fallbacks ${String(enabled)}`)
-      const rows = await a.q(0, `fallbacks ${String(enabled)}`)
-      assert.equal(
-        rows.some((row) => row['key'] === 'price_fallbacks_enabled' && row['value'] === String(enabled)),
-        true,
-      )
-      assert.equal(
-        rows.some((row) => row['key'] === 'price_source' && row['value'] === 'mempool'),
-        true,
-      )
+      // The checkbox flips before the setting is written, so wait for the stored value.
+      await a.pollEqual(async () => {
+        const rows = await a.q(0, `fallbacks ${String(enabled)}`)
+        return (
+          rows.some((row) => row['key'] === 'price_fallbacks_enabled' && row['value'] === String(enabled)) &&
+          rows.some((row) => row['key'] === 'price_source' && row['value'] === 'mempool')
+        )
+      }, true)
       if (enabled) {
         await a.reload()
         await a.seen(a.R('heading', 'Bitcoin price'))

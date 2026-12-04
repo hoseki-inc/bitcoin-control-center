@@ -9,9 +9,16 @@ import { type RecipeDriverApi, type RecipeDriverFn, nyDateOffset, statementDefau
 const TxMapSchema = z.record(z.string(), z.number())
 const AccountIdsSchema = z.array(z.string())
 
-function pdfRow(date: string, amount: string, currency: string, closing: string): RegExp {
+function pdfRow(
+  date: string,
+  amount: string,
+  currency: string,
+  closing: string,
+  fiat = '[\\d,.]+',
+  closingFiat = '[\\d,.]+',
+): RegExp {
   return new RegExp(
-    `${date} \\d{2}:\\d{2}:\\d{2} ${amount} BTC ${currency} [\\d,.]+ ${closing} BTC ${currency} [\\d,.]+`,
+    `${date} \\d{2}:\\d{2}:\\d{2} ${amount} BTC ${currency} ${fiat} ${closing} BTC ${currency} ${closingFiat}`,
   )
 }
 
@@ -72,16 +79,17 @@ async function runStatementFaultVariant(a: RecipeDriverApi, variant: 'failed' | 
       await a.l('Statements')
       await a.ck('List shows failed badge', /Failed/i)
     } else {
-      await a.ck('Read generation progress', 'Generating Your Statement', /This may take a few minutes/, /^\d+%$/)
+      // Generation can finish at any moment, so read the progress view in one pass before taking evidence.
+      await a.seen(/^\d+%$/)
+      const progress = await a.page.evaluate(() => document.body.innerText)
+      assert.match(progress, /Generating Your Statement/)
+      assert.match(progress, /This may take a few minutes/)
+      const percent = /^(\d+)%$/m.exec(progress)?.[1]
       assert.ok(
-        Number.parseInt(
-          await a
-            .T(/^\d+%$/)
-            .first()
-            .innerText(),
-          10,
-        ) < 100,
+        percent !== undefined && Number.parseInt(percent, 10) < 100,
+        `Expected progress below 100%, got ${String(percent)}`,
       )
+      await a.snap('Read generation progress')
       if (i === 0 && iterations === 2) {
         await a.seen('100%', 65_000)
         await detailStatus(a, /^completed$/i)
@@ -89,21 +97,36 @@ async function runStatementFaultVariant(a: RecipeDriverApi, variant: 'failed' | 
       } else {
         await a.c('Close')
         await a.url('/statements')
-        await a.ck('Close to pending card', /^pending$/i)
-        const pendingCard = a
-          .T(/^pending$/i)
-          .first()
-          .locator('xpath=ancestor::*[.//button[starts-with(@aria-label,"View statement created")]][1]')
-        assert.equal(await pendingCard.getByRole('button', { name: /^View statement created / }).count(), 1)
-        assert.equal(await pendingCard.getByRole('button', { name: /^Delete statement created / }).count(), 0)
-        assert.equal(
-          await a
-            .B(/^View statement created /)
-            .first()
-            .evaluate((el, card) => card.contains(el), await pendingCard.elementHandle()),
-          true,
-        )
-        assert.equal(await a.B(/Delete statement created/).count(), (await a.B(/View statement created/).count()) - 1)
+        await a.seen(/^pending$/i)
+        // Read the pending card in one pass: the statement may complete while evidence is captured.
+        // A string, so the build's helper wrappers don't leak into the browser.
+        const list: unknown = await a.page.evaluate(`(() => {
+          const buttons = (prefix) =>
+            [...document.querySelectorAll('button[aria-label]')].filter((el) =>
+              (el.getAttribute('aria-label') ?? '').startsWith(prefix))
+          const views = buttons('View statement created ')
+          const deletes = buttons('Delete statement created ')
+          const badge = [...document.querySelectorAll('body *')].find(
+            (el) => el.children.length === 0 && /^pending$/i.test((el.textContent ?? "").trim()))
+          let card = badge ?? null
+          while (card !== null && !views.some((view) => card.contains(view))) card = card.parentElement
+          const inCard = (el) => el !== undefined && card !== null && card.contains(el)
+          return {
+            pending: badge !== undefined,
+            cardViews: views.filter(inCard).length,
+            cardDeletes: deletes.filter(inCard).length,
+            firstViewInCard: inCard(views[0]),
+            otherCardsKeepDelete: deletes.length === views.length - 1,
+          }
+        })()`)
+        assert.deepEqual(list, {
+          pending: true,
+          cardViews: 1,
+          cardDeletes: 0,
+          firstViewInCard: true,
+          otherCardsKeepDelete: true,
+        })
+        await a.snap('Close to pending card')
         await a
           .T(/^pending$/i)
           .first()
@@ -114,6 +137,8 @@ async function runStatementFaultVariant(a: RecipeDriverApi, variant: 'failed' | 
     }
   }
   const rows = await a.q()
+  // One seeded statement plus one per run of the form.
+  assert.equal(rows.length, 1 + iterations)
   assert.equal(
     rows.slice(-iterations).every((row) => row['status'] === (isFailed ? 'failed' : 'completed')),
     true,
@@ -176,14 +201,15 @@ export const STATEMENTS_RECIPES = {
     assert.equal(latest['quote_currency'], 'USD')
     assert.equal(latest['tx_source'], 'node_mempool')
     assert.equal(latest['error_message'], null)
-    assert.match(String(latest['opening_date']), /^2026-0(1-31|2-01)T/)
-    assert.match(String(latest['closing_date']), /^2026-0(3-31|4-01)T/)
+    // Feb 1 to Mar 31 in New York, the browser's pinned zone: the whole first and last day.
+    assert.equal(latest['opening_date'], '2026-02-01T05:00:00.000Z')
+    assert.equal(latest['closing_date'], '2026-04-01T03:59:59.999Z')
     assert.equal(
       parseUnknown(AccountIdsSchema, JSON.parse(String(latest['account_ids']))).expect('account ids').length,
       1,
     )
     const txMap = parseUnknown(TxMapSchema, JSON.parse(String(latest['transactions'] ?? '{}'))).expect('tx map')
-    assert.equal(txMap['Verify Savings'], 4)
+    assert.deepEqual(txMap, { 'Verify Savings': 4 })
   },
 
   'statement-form': async (a) => {
@@ -278,8 +304,8 @@ export const STATEMENTS_RECIPES = {
     }
     assert.match(eurText, /APPROX\. EUR VALUE: EUR 1,307\.13/)
     assert.match(eurText, /EUR values are approximate, using saved Bitcoin-to- ?EUR rates/)
-    assert.match(eurText, pdfRow('2026-02-05', '0\\.25000000', 'EUR', '0\\.75000000'))
-    assert.match(eurText, pdfRow('2026-03-01', '0\\.10001000', 'EUR', '0\\.64999000'))
+    assert.match(eurText, pdfRow('2026-02-05', '0\\.25000000', 'EUR', '0\\.75000000', '490\\.25', '1,470\\.75'))
+    assert.match(eurText, pdfRow('2026-03-01', '0\\.10001000', 'EUR', '0\\.64999000', '198\\.32', '1,288\\.93'))
     await a.snap('Read EUR PDF')
     await a.nav('/statements/create')
     await fillDates(a, '2026-06-01', '2026-06-30')
@@ -386,12 +412,21 @@ export const STATEMENTS_RECIPES = {
     await a.att(a.B('Card view'), 'aria-pressed', 'true')
     await a.gone('Generation Date')
     await a.ck('Reload restores cards', deletes)
+    // Cards list newest first; delete the first and prove that exact statement went, by period and by ID.
+    const before = await a.q(0, 'before delete')
+    const firstCard = deletes.first().locator('xpath=ancestor::*[.//*[starts-with(normalize-space(.),"Period: ")]][1]')
+    const period = await firstCard.getByText(/^Period: /).innerText()
+    const periodCards = await a.T(period).count()
     await deletes.first().click()
     await a.ck('Open card deletion confirmation', 'Delete statement?', "This can't be undone.")
     await a.during(async () => a.B('Delete').click(), 'Statement deleted')
     await a.pollEqual(async () => views.count(), count - 1)
+    assert.equal(await a.T(period).count(), periodCards - 1)
     await a.snap('Delete newest statement')
-    assert.equal((await a.q()).length, count - 1)
+    assert.deepEqual(
+      (await a.q()).map((row) => row['id']),
+      before.slice(0, -1).map((row) => row['id']),
+    )
   },
 
   'statements-failed': async (a) => runStatementFaultVariant(a, 'failed'),

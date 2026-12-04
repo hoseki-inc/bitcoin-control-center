@@ -62,6 +62,15 @@ function isNumberCell(value: string | number | boolean | null | undefined): valu
 }
 
 async function runSyncElectrum(a: RecipeDriverApi, pageName: 'home' | 'accounts'): Promise<void> {
+  // Each card keeps its own balance, so read the amount inside that account's link.
+  const cardBalances =
+    pageName === 'accounts'
+      ? [
+          a.L(/Verify Watch Taproot 0\.05000000 BTC/),
+          a.L(/Verify Watch Segwit 1\.00000000 BTC/),
+          a.L(/Verify Savings 0\.74999000 BTC/),
+        ]
+      : []
   await a.nav(`/${pageName}`)
   await a.ck(
     `Open synced ${pageName}`,
@@ -79,11 +88,7 @@ async function runSyncElectrum(a: RecipeDriverApi, pageName: 'home' | 'accounts'
   await a.seen(/Last synced.*ago/i, 30_000)
   // The scan's date and time sit beside it as screen-reader text.
   await a.seen(new RegExp(`Last synced.*${nyShortDate()}, \\d{1,2}:\\d{2} [AP]M`))
-  await a.ck(
-    'Reload with Electrum down',
-    '1.79999000 BTC',
-    ...(pageName === 'accounts' ? ['0.05000000 BTC', '1.00000000 BTC', '0.74999000 BTC'] : []),
-  )
+  await a.ck('Reload with Electrum down', '1.79999000 BTC', ...cardBalances)
   const rows = await a.q()
   assert.equal(
     rows.every((row) => {
@@ -101,11 +106,7 @@ async function runSyncElectrum(a: RecipeDriverApi, pageName: 'home' | 'accounts'
   if (pageName === 'home') {
     await a.l('Home')
   }
-  await a.ck(
-    'Observe recovery',
-    '1.79999000 BTC',
-    ...(pageName === 'accounts' ? ['0.05000000 BTC', '1.00000000 BTC', '0.74999000 BTC'] : []),
-  )
+  await a.ck('Observe recovery', '1.79999000 BTC', ...cardBalances)
   assert.equal((await a.body()).includes('Last synced'), false)
 }
 
@@ -155,6 +156,8 @@ async function runNoPriceVariant(
         ? ['USD value unavailable']
         : ['1 Unverified', 'Synced', a.L('unverified Verify No Price 0.10000000 BTC 100.0%')]),
     )
+    // The grey USD placeholders show while the price request retries; judge the page after they go.
+    await a.pollEqual(async () => a.R('main').locator('.chakra-skeleton').count(), 0)
     // No dollar figure anywhere: the price source is down.
     assert.doesNotMatch(await a.R('main').innerText(), /\$\d/)
     assert.equal((await a.q())[0]?.['quotes'], 0)
@@ -187,7 +190,12 @@ export const AUTH_FAULT_RECIPES = {
   },
 
   'pin-lock': async (a) => {
+    // The PIN screen covers the app, which then unmounts; nothing of it may stay in the page, hidden or not.
+    const exposed = async (): Promise<number> =>
+      (await a.page.locator('a[href="/accounts"], a[href="/portfolio"]').count()) +
+      (await a.page.getByText(/1\.79999000|0\.74999000/).count())
     await a.ck('Open signed-out tab', 'Enter your PIN', a.B('Forgot PIN?'))
+    await a.pollEqual(exposed, 0)
     const expectations: ReadonlyArray<RegExp> = [
       /Wrong PIN\. Try again/,
       /Wrong PIN\. Try again/,
@@ -257,6 +265,7 @@ export const AUTH_FAULT_RECIPES = {
     await a.l('Portfolio')
     await a.c('Lock')
     await a.ck('Lock covers Portfolio', 'Enter your PIN')
+    await a.pollEqual(exposed, 0)
     await a.url('/portfolio')
     await a.enterPin(VERIFY_PIN)
     await a.ck('Unlock returns to Portfolio', a.B('90D'))
@@ -366,9 +375,30 @@ export const AUTH_FAULT_RECIPES = {
       true,
     )
     await a.fault('mempool', 'ok')
-    await a.nav('/settings')
+    // Recovery means Sentinel answers with a live price; only then may the notice be gone.
+    // Wait for the answer before each load, so no earlier page's answer is read.
+    const recoveryDeadline = Date.now() + 65_000
+    let recovered = false
+    let firstLoad = true
+    while (!recovered && Date.now() < recoveryDeadline) {
+      const status = a.page.waitForResponse((response) => response.url().includes('price.status'), {
+        timeout: 30_000,
+      })
+      if (firstLoad) {
+        await a.nav('/settings')
+        firstLoad = false
+      } else {
+        await a.reload()
+      }
+      const response = await status
+      recovered = response.ok() && (await response.text()).includes('"lastKnown":false')
+      if (!recovered) {
+        await a.sleep(5_000)
+      }
+    }
+    assert.equal(recovered, true, 'Sentinel still has no live price after mempool recovered')
     await a.seen('Bitcoin price')
-    await a.T(/No price source is available/).waitFor({ state: 'hidden', timeout: 65_000 })
+    await a.gone(/No price source is available/)
     await a.snap('Reload Settings after recovery')
   },
 

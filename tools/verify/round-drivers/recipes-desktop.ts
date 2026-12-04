@@ -441,7 +441,11 @@ export const DESKTOP_RECIPES = {
     await a.L('Connect your node').waitFor({ state: 'hidden' })
     await a.gone(PUBLIC_STRIP)
     await a.snap('Dismiss strip')
-    assert.deepEqual(await a.q(), [{ key: 'electrum_notice_v1', value: 'dismissed' }])
+    // Dismiss hides the strip before the setting is written.
+    await a.pollEqual(
+      async () => JSON.stringify(await a.q()),
+      JSON.stringify([{ key: 'electrum_notice_v1', value: 'dismissed' }]),
+    )
     await a.nav('/settings')
     await a.seen('Personal information')
     await assertNoStrip(a)
@@ -825,12 +829,22 @@ export const DESKTOP_RECIPES = {
     await a.page.locator('#connection-port').fill(String(a.state.fakes.electrumPort))
     await a.page.locator('#connection-protocol').selectOption('tcp')
     await a.page.locator('label[for="connection-tor"]').click()
+    const testRequests: string[] = []
+    a.page.on('request', (request) => {
+      if (request.url().includes('settings.testElectrum')) {
+        testRequests.push(request.url())
+      }
+    })
     await a.page.getByRole('button', { name: 'Test Connection' }).click()
     await a.page.getByText('Connect without Tor?').waitFor({ timeout: 10_000 })
     assert.equal(await a.page.getByText('The server will be able to see your IP address.').isVisible(), true)
     await a.snap('connect-without-tor')
     await a.page.getByRole('button', { name: 'Cancel' }).click()
     await a.page.getByText('Connect without Tor?').waitFor({ state: 'hidden', timeout: 10_000 })
+    // A test that slipped through would answer after a round trip; let the page settle before looking.
+    await a.page.waitForLoadState('networkidle')
+    await a.sleep(1_000)
+    assert.deepEqual(testRequests, [], 'Cancel must not test the connection without Tor')
     assert.equal(await a.R('alert').count(), 0)
     await a.snap('cancelled')
     const profiles = await a.q(

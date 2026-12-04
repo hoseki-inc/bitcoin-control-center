@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { ETF_CONFIGS, computeHoldingBtcSats } from '@hoseki/packages/etfs/holdings'
+import { ETF_CONFIGS, computeBtcPerShare, computeHoldingBtcSats } from '@hoseki/packages/etfs/holdings'
 import {
   type RecipeDriverApi,
   type RecipeDriverFn,
@@ -59,8 +59,29 @@ export const ACCOUNTS_RECIPES = {
   'accounts-archive': async (a) => {
     const key = extractRecipeKey(a, 'Track a wallet')
     await trackWallet(a, 'Verify Archive Me', key, 'Nested SegWit (P2SH)')
+    // The track form already shows 0.10000000 BTC, so wait for the account page before reading its ID.
+    await a.url(/^\/accounts\/re_[^/]+$/)
     await a.ck('Track funded wallet', '0.10000000 BTC')
     const accountId = a.page.url().split('/').pop() ?? ''
+    assert.match(accountId, /^re_/)
+    const snapSql = (a.queries[1] ?? '').replace('<id>', accountId)
+    const snapshots = async (label: string): Promise<number> =>
+      Number((await a.q(1, label, snapSql))[0]?.['snapshots'] ?? Number.NaN)
+    // Scans add rows, so compare the rows themselves: every one recorded before archiving must survive.
+    const history = async (label: string): Promise<string[]> =>
+      (
+        await a.q(
+          1,
+          label,
+          `SELECT timestamp, balance_sats FROM balance_snapshots WHERE account_id = '${accountId}' ORDER BY timestamp`,
+        )
+      ).map((row) => `${String(row['timestamp'])} ${String(row['balance_sats'])}`)
+    const missing = async (label: string, kept: readonly string[]): Promise<string[]> => {
+      const now = new Set(await history(label))
+      return kept.filter((row) => !now.has(row))
+    }
+    await a.pollEqual(async () => (await snapshots('snapshots tracked')) > 0, true)
+    const trackedHistory = await history('history tracked')
     await a.c('Archive Account')
     await a.ck(
       'Read funded archive warning',
@@ -73,6 +94,8 @@ export const ACCOUNTS_RECIPES = {
     await a.during(async () => a.B('Archive').click(), "'Verify Archive Me' archived")
     await a.url('/accounts')
     await a.ck('Archive funded account', '1.79999000 BTC', /Archived \(1\)/)
+    // The warning promises history up to now is kept.
+    assert.deepEqual(await missing('history archived', trackedHistory), [], 'Archiving dropped balance history')
     await a.c(/Archived \(1\)/)
     await a.ck('Expand Archived', 'Verify Archive Me', a.B('Delete Permanently'), a.B('Restore'))
     await a.during(async () => a.B('Restore').click(), 'Account restored')
@@ -83,6 +106,7 @@ export const ACCOUNTS_RECIPES = {
       a.L(/^unverified Verify Archive Me 0\.10000000 BTC/),
     )
     await a.gone(a.B(/^Archived \(/))
+    assert.deepEqual(await missing('history restored', trackedHistory), [], 'Restoring lost balance history')
     await a.l(/Verify Archive Me/)
     await a.c('Archive Account')
     await a.c('Archive')
@@ -114,8 +138,7 @@ export const ACCOUNTS_RECIPES = {
       (await a.q(0, 'after')).map((row) => row['display_name']),
       ['Verify Savings', 'Verify Watch Segwit', 'Verify Watch Taproot'],
     )
-    const snapSql = (a.queries[1] ?? '').replace('<id>', accountId)
-    assert.equal((await a.q(1, 'snapshots', snapSql))[0]?.['snapshots'], 0)
+    assert.equal(await snapshots('snapshots'), 0)
   },
 
   'accounts-archive-offline': async (a) => {
@@ -721,7 +744,9 @@ export const ACCOUNTS_RECIPES = {
     const bBtc = fmt(ibit + fbtc)
     const cBtc = fmt(ibit + fbtc + gbtc)
     const dBtc = fmt(ibit + gbtc)
-    const perShare = (value: number, count: number): string => fmt(value / count)
+    // The page prints the per-share rate itself; dividing the rounded total by shares can be off by a sat.
+    const perShare = (ticker: keyof typeof ETF_CONFIGS): string =>
+      computeBtcPerShare(ETF_CONFIGS[ticker], now).toFixed(8)
     a.store('expected', { A: aBtc, B: bBtc, C: cBtc, D: dBtc })
     await openAddGroup(a, 'Track Balance, ETF, or xpub')
     await a.t('Bitcoin ETF Holdings')
@@ -759,15 +784,15 @@ export const ACCOUNTS_RECIPES = {
     await a.url(/^\/accounts\/etf\/[^/]+$/)
     await a.ck(
       'Inspect both holdings',
-      a.R('row', `IBIT BlackRock 100 ${perShare(ibit, 100)} ${aBtc} Jan 15, 2026 Remove`),
-      a.R('row', `FBTC Fidelity 50 ${perShare(fbtc, 50)} ${fmt(fbtc)} — Remove`),
+      a.R('row', `IBIT BlackRock 100 ${perShare('IBIT')} ${aBtc} Jan 15, 2026 Remove`),
+      a.R('row', `FBTC Fidelity 50 ${perShare('FBTC')} ${fmt(fbtc)} — Remove`),
     )
     await detail(a, 'Computed Balance', `${bBtc} BTC`)
     await detail(a, 'Status', 'Unverified')
     await etf.selectOption('GBTC')
     await shares.fill('10')
     await a.during(async () => a.B('Add').click(), 'Holding added')
-    await a.ck('Add GBTC', a.R('row', `GBTC Grayscale 10 ${perShare(gbtc, 10)} ${fmt(gbtc)} — Remove`))
+    await a.ck('Add GBTC', a.R('row', `GBTC Grayscale 10 ${perShare('GBTC')} ${fmt(gbtc)} — Remove`))
     await detail(a, 'Computed Balance', `${cBtc} BTC`)
     await a.during(async () => a.R('row', /FBTC/).getByRole('button', { name: 'Remove' }).click(), 'Holding removed')
     await a.gone(a.R('row', /^FBTC /))
@@ -838,12 +863,17 @@ export const ACCOUNTS_RECIPES = {
     await a.nav('/portfolio')
     await a.ck('Read 90-day balance', 'All accounts', '1.79999000', fakeUsdForBtc(1.79999), 'Last 90 days')
     await a.att(a.B('90D'), 'aria-pressed', 'true')
-    await a.waitText(/0\.00000000\s*BTC/)
+    // Net accumulated repeats the change and caption, so read them under Balance history.
+    const balanceChange = a.R('heading', 'Balance history').locator('xpath=following::p[1]')
+    const balanceCaption = a.R('heading', 'Balance history').locator('xpath=following::p[2]')
+    const noChange = /^0\.00000000\s*BTC$/
+    await a.seen(balanceChange.filter({ hasText: noChange }))
+    await a.seen(balanceCaption.filter({ hasText: /^Last 90 days$/ }))
     const presets: ReadonlyArray<readonly [string, string, RegExp]> = [
       ['All', 'All time', /\+1\.79999000\s*BTC/],
       ['1Y', 'Last year', portfolioOneYearChangeRegex()],
-      ['30D', 'Last 30 days', /0\.00000000\s*BTC/],
-      ['7D', 'Last 7 days', /0\.00000000\s*BTC/],
+      ['30D', 'Last 30 days', noChange],
+      ['7D', 'Last 7 days', noChange],
     ]
     const rangeButtons = ['7D', '30D', '90D', '1Y', 'All', 'Custom']
     for (const [button, label, change] of presets) {
@@ -852,7 +882,9 @@ export const ACCOUNTS_RECIPES = {
       } else {
         await a.c(button)
       }
-      await a.waitText(change, 45_000)
+      // The previous range can show the same change, so wait for this range's caption first.
+      await a.seen(balanceCaption.filter({ hasText: new RegExp(`^${label}$`) }), 45_000)
+      await a.seen(balanceChange.filter({ hasText: change }), 45_000)
       await a.ck(`Use preset ${button}`, label)
       for (const other of rangeButtons) {
         await a.att(a.B(other), 'aria-pressed', other === button ? 'true' : 'false')
@@ -877,7 +909,8 @@ export const ACCOUNTS_RECIPES = {
     await startInput.fill('2026-01-01')
     await endInput.fill('2026-03-31')
     await a.c('Apply')
-    await a.waitText(/\+0\.69999000\s*BTC/, 40_000)
+    await a.seen(balanceChange.filter({ hasText: /^\+0\.69999000\s*BTC$/ }), 40_000)
+    await a.seen(balanceCaption.filter({ hasText: /^Jan 1, 2026 – Mar 31, 2026$/ }))
     await a.ck('Apply valid range', /\+70\.0%/, /Jan 1, 2026.*Mar 31, 2026/)
     await a.c('Generate Statement')
     await a.url('/statements/create')
@@ -898,7 +931,9 @@ export const ACCOUNTS_RECIPES = {
     await a.pollEqual(async () => a.T('+1.79999000BTC').count(), 2)
     const chart = a.R('application', 'Monthly net change')
     const bars = chart.locator('.recharts-bar-rectangle path')
-    assert.equal((await bars.count()) >= 5, true)
+    await a.pollEqual(async () => (await bars.count()) >= 5, true)
+    // The tooltip is a sibling of the chart's SVG inside the Recharts wrapper.
+    const tooltip = a.page.locator('.recharts-wrapper').filter({ has: chart }).locator('.recharts-tooltip-wrapper')
     const barChecks: ReadonlyArray<readonly [number, string, string]> = [
       [3, 'Mar 2026', '−0.10001000'],
       [0, 'Dec 2025', '+1.00000000'],
@@ -908,7 +943,9 @@ export const ACCOUNTS_RECIPES = {
     ]
     for (const [index, month, expected] of barChecks) {
       await bars.nth(index).hover()
-      await a.ck(`Hover ${month}`, month, new RegExp(expected.replace('+', '\\+')))
+      // The same month and amount also appear outside the chart, so read them inside the tooltip.
+      await a.seen(tooltip.filter({ hasText: month }).filter({ hasText: expected }))
+      await a.snap(`Hover ${month}`)
     }
     assert.equal((await a.q()).length, 3)
   },
