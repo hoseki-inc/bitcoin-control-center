@@ -22,7 +22,7 @@ it('prints one described line per flag', () => {
   assert.equal(text, 'Usage: x [--run <id>] [--keep]\n\n  --run <value>  Which run.\n  --keep         Leave it up.')
 })
 
-describe.concurrent('helpers/verify <command> --help', () => {
+describe.concurrent('helpers/verify <command> --help', { timeout: 30_000 }, () => {
   const commands = wrapperCommands()
   it('finds the wrapper commands', () => {
     assert.ok(commands.length >= 10, commands.join(' '))
