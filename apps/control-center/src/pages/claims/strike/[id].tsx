@@ -38,6 +38,9 @@ import { parseStrikeCsv } from '../../../lib/strike-csv'
 import { type RouterOutput, trpc } from '../../../trpc'
 import { needsExchangeReconnect } from '../../../utils/exchange-connection-status'
 
+/** Rows per import request, well under Sentinel's 1 MB request limit at about 250 bytes a row. */
+const IMPORT_BATCH_SIZE = 1000
+
 export function StrikeAccountDetailsPage(): JSX.Element {
   const { accountId } = useParams<{ accountId: string }>()
   const navigate = useNavigate()
@@ -158,16 +161,23 @@ export function StrikeAccountDetailsPage(): JSX.Element {
         return
       }
 
-      const result = await importMutation.mutateAsync({ accountId, transactions })
-      await monthsQuery.refetch()
+      // Sentinel caps a request at 1 MB, and an activity export can hold years of rows.
+      let imported = 0
+      let skipped = 0
+      for (let start = 0; start < transactions.length; start += IMPORT_BATCH_SIZE) {
+        const batch = transactions.slice(start, start + IMPORT_BATCH_SIZE)
+        const result = await importMutation.mutateAsync({ accountId, transactions: batch })
+        imported += result.imported
+        skipped += result.skipped
+      }
 
-      toast.success(
-        `Imported ${result.imported} transactions${result.skipped > 0 ? ` (${result.skipped} duplicates skipped)` : ''}`,
-      )
+      toast.success(`Imported ${imported} transactions${skipped > 0 ? ` (${skipped} duplicates skipped)` : ''}`)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to import statement'
       toast.error(message)
     } finally {
+      // Batches that landed before an error stay; importing the file again skips them.
+      await monthsQuery.refetch()
       setIsImporting(false)
     }
   }

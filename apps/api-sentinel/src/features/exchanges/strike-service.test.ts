@@ -278,7 +278,7 @@ it('summarizes each imported month by row count and net bitcoin, fees included',
       transactions: [tx('a', '2026-10', '0.05'), tx('b', '2026-10', '-0.01', '0.0001'), tx('c', '2026-11', '0.002')],
     })
   ).unwrap()
-  expect(await service.listStatementMonths(account.id)).toEqual([
+  await expect(service.listStatementMonths(account.id)).resolves.toEqual([
     { statementMonth: '2026-11', transactions: 1, netSats: '200000' },
     { statementMonth: '2026-10', transactions: 2, netSats: '3990000' },
   ])
