@@ -14,9 +14,37 @@ export interface DesktopVerifyConfig {
   userDataDir: string
   electrum: DesktopVerifyElectrumConfig
   mempoolApiUrl: string
+  strikeApiUrl: string
   disableReleaseCheck: boolean
   releaseCheckUrl?: string
   downloadsDir?: string
+}
+
+export interface DesktopSentinelEnv {
+  ELECTRUM_HOST: string
+  ELECTRUM_PORT: string
+  ELECTRUM_PROTOCOL: 'tcp' | 'ssl'
+  MEMPOOL_API_URL: string
+  STRIKE_API_URL: string
+}
+
+export function desktopSentinelEnv(verifyConfig: DesktopVerifyConfig | null): DesktopSentinelEnv {
+  if (verifyConfig) {
+    return {
+      ELECTRUM_HOST: verifyConfig.electrum.host,
+      ELECTRUM_PORT: String(verifyConfig.electrum.port),
+      ELECTRUM_PROTOCOL: verifyConfig.electrum.protocol,
+      MEMPOOL_API_URL: verifyConfig.mempoolApiUrl,
+      STRIKE_API_URL: verifyConfig.strikeApiUrl,
+    }
+  }
+  return {
+    ELECTRUM_HOST: 'electrum.blockstream.info',
+    ELECTRUM_PORT: '50002',
+    ELECTRUM_PROTOCOL: 'ssl',
+    MEMPOOL_API_URL: 'https://mempool.space',
+    STRIKE_API_URL: 'https://api.strike.me',
+  }
 }
 
 interface RawVerifyElectrum {
@@ -29,6 +57,7 @@ interface RawVerifyConfig {
   userDataDir?: unknown
   electrum?: unknown
   mempoolApiUrl?: unknown
+  strikeApiUrl?: unknown
   disableReleaseCheck?: unknown
   releaseCheckUrl?: unknown
   downloadsDir?: unknown
@@ -188,6 +217,11 @@ export function parseDesktopVerifyConfig(
   }
   const mempoolApiUrl = assertLoopbackHttpUrl('mempoolApiUrl', decoded.mempoolApiUrl)
 
+  if (!isNonEmptyString(decoded.strikeApiUrl)) {
+    throw new Error('Verify config requires strikeApiUrl')
+  }
+  const strikeApiUrl = assertLoopbackHttpUrl('strikeApiUrl', decoded.strikeApiUrl)
+
   if (!isBoolean(decoded.disableReleaseCheck)) {
     throw new Error('Verify config requires boolean disableReleaseCheck')
   }
@@ -200,6 +234,7 @@ export function parseDesktopVerifyConfig(
       protocol: 'tcp',
     },
     mempoolApiUrl,
+    strikeApiUrl,
     disableReleaseCheck: decoded.disableReleaseCheck,
   }
 

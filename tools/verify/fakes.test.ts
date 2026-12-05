@@ -23,6 +23,8 @@ interface Fakes {
   electrum: (method: string, params?: readonly unknown[]) => Promise<Answer | string>
   mempool: (path: string, headers?: Readonly<Record<string, string>>) => Promise<number | string>
   mempoolJson: (path: string, headers?: Readonly<Record<string, string>>) => Promise<{ status: number; body: unknown }>
+  strike: (args: readonly string[]) => Promise<string>
+  strikeJson: (path: string, authorization?: string) => Promise<{ status: number; body: unknown }>
   requestLog: () => string
 }
 
@@ -73,7 +75,7 @@ async function withFakes(test: (fakes: Fakes) => Promise<void>, extraArgs: reado
       { cwd: REPO_ROOT, env, log },
     ).pid ?? 0
   try {
-    let ports = { electrumPort: 0, mempoolPort: 0 }
+    let ports = { electrumPort: 0, mempoolPort: 0, strikePort: 0 }
     for (let tries = 0; ports.electrumPort === 0; tries++) {
       assert.ok(tries < 200, 'The fakes did not start')
       const found = readJsonFile(FakesRecordSchema, join(runDir(), 'fakes.json'))
@@ -122,6 +124,21 @@ async function withFakes(test: (fakes: Fakes) => Promise<void>, extraArgs: reado
       mempoolJson: async (path, headers) => {
         const response = await mempoolRequest(ports.mempoolPort, path, headers)
         return { status: response.status, body: JSON.parse(response.text) }
+      },
+      strike: async (args) => {
+        const res = await runAsync(join(REPO_ROOT, HELPER), ['strike', '--run', RUN, ...args], {
+          cwd: REPO_ROOT,
+          env,
+          timeoutMs: 30_000,
+        })
+        if (res.timedOut || res.code !== 0) {
+          throw new Error(`strike ${args.join(' ')} failed (code=${String(res.code)}): ${res.stdout}${res.stderr}`)
+        }
+        return res.stdout
+      },
+      strikeJson: async (path, authorization = 'Bearer any-key') => {
+        const response = await mempoolRequest(ports.strikePort, path, authorization === '' ? {} : { authorization })
+        return { status: response.status, body: response.text === '' ? null : JSON.parse(response.text) }
       },
       requestLog: () => readFileSync(join(runDir(), 'logs', 'fake-requests.log'), 'utf8'),
     })
@@ -215,5 +232,86 @@ describe('helpers/verify fault', { timeout: 60_000 }, () => {
       },
       ['--release-tag', 'v99.0.0_0'],
     )
+  })
+})
+
+describe('helpers/verify strike', { timeout: 60_000 }, () => {
+  it("serves Strike's balances, changes them on demand, and refuses a revoked key", async () => {
+    await withFakes(async ({ strike, strikeJson, requestLog }) => {
+      const StrikeBalanceSchema = z.object({
+        currency: z.string(),
+        current: z.string(),
+        available: z.string(),
+        total: z.string(),
+        stacks: z.array(z.object({ name: z.string(), amount: z.string() })).optional(),
+      })
+      const btc = async () => {
+        const { status, body } = await strikeJson('/v1/balances')
+        assert.equal(status, 200)
+        return parseUnknown(z.array(StrikeBalanceSchema), body)
+          .expect('Strike balances')
+          .find((balance) => balance.currency === 'BTC')
+      }
+      assert.deepEqual(await btc(), {
+        currency: 'BTC',
+        current: '0.0125',
+        available: '0.0125',
+        total: '0.0125',
+        stacks: [],
+      })
+      assert.match(
+        await strike(['set', '--main', '0.01', '--stack', 'House fund=0.042', '--stack', "Kids' savings=0.0085"]),
+        /Strike now reports 0\.01 BTC, Stacks: House fund 0\.042, Kids' savings 0\.0085\./,
+      )
+      assert.deepEqual(await btc(), {
+        currency: 'BTC',
+        current: '0.01',
+        available: '0.01',
+        total: '0.01',
+        stacks: [
+          { name: 'House fund', amount: '0.042' },
+          { name: "Kids' savings", amount: '0.0085' },
+        ],
+      })
+      await strike(['revoke'])
+      assert.equal((await strikeJson('/v1/balances')).status, 401)
+      await strike(['restore'])
+      assert.equal((await btc()) !== undefined, true)
+      assert.equal((await strikeJson('/v1/balances', '')).status, 401)
+      assert.equal((await strikeJson('/v1/balances', 'Basic any-key')).status, 401)
+      assert.equal((await strikeJson('/v1/balances', 'Bearer ')).status, 401)
+      assert.equal((await strikeJson('/v1/other')).status, 404)
+
+      // restore --key accepts only the replacement key; set keeps that rule.
+      await strike(['restore', '--key', 'new-key'])
+      assert.equal((await strikeJson('/v1/balances')).status, 401)
+      assert.equal((await strikeJson('/v1/balances', 'Bearer new-key')).status, 200)
+      await strike(['set', '--main', '0.02'])
+      assert.equal((await strikeJson('/v1/balances')).status, 401)
+      assert.equal((await strikeJson('/v1/balances', 'Bearer new-key')).status, 200)
+      await strike(['revoke'])
+      assert.equal((await strikeJson('/v1/balances', 'Bearer new-key')).status, 401)
+      await strike(['restore'])
+      assert.equal((await strikeJson('/v1/balances')).status, 200)
+
+      const log = requestLog()
+      assert.match(log, /strike GET \/v1\/balances 401 revoked/)
+      assert.match(log, /strike GET \/v1\/balances 401 missing key/)
+      assert.match(log, /strike GET \/v1\/balances 401 old key/)
+      assert.match(log, /strike GET \/v1\/other UNHANDLED/)
+      assert.equal(log.includes('any-key') || log.includes('new-key'), false)
+    })
+  })
+
+  it('refuses a malformed amount or Stack, and set without --main', async () => {
+    await withFakes(async ({ strike }) => {
+      await assert.rejects(async () => strike(['set', '--main', 'lots']))
+      await assert.rejects(async () => strike(['set', '--main', '0.1', '--stack', 'Savings']))
+      await assert.rejects(async () => strike(['set']))
+      await assert.rejects(async () => strike(['revoke', '--main', '0.1']))
+      await assert.rejects(async () => strike(['revoke', '--key', 'k']))
+      await assert.rejects(async () => strike(['set', '--main', '0.1', '--key', 'k']))
+      await assert.rejects(async () => strike(['restore', '--key', '']))
+    })
   })
 })

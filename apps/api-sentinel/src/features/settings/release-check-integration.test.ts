@@ -284,6 +284,7 @@ function stubEnv(dataDir: string, electrumPort: number): void {
     DATA_DIR: dataDir,
     APP_DIR: dataDir,
     MEMPOOL_API_URL: 'http://127.0.0.1:1',
+    STRIKE_API_URL: 'http://127.0.0.1:1',
     LOG_LEVEL: 'silent',
     SENTINEL_ALLOW_IP_HOSTS: false,
     SENTINEL_WAIT_FOR_ELECTRUM: false,

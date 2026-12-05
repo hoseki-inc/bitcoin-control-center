@@ -7,6 +7,7 @@ import { AUTH_FAULT_RECIPES } from './recipes-auth-fault'
 import { CORE_RECIPES } from './recipes-core'
 import { DESKTOP_RECIPES } from './recipes-desktop'
 import { STATEMENTS_RECIPES } from './recipes-statements'
+import { STRIKE_RECIPES } from './recipes-strike'
 
 export const STANDARD_RECIPE_DRIVERS = {
   ...CORE_RECIPES,
@@ -14,6 +15,7 @@ export const STANDARD_RECIPE_DRIVERS = {
   ...STATEMENTS_RECIPES,
   ...AUTH_FAULT_RECIPES,
   ...DESKTOP_RECIPES,
+  ...STRIKE_RECIPES,
 } satisfies Readonly<Record<string, RecipeDriverFn>>
 
 const STANDARD_RECIPE_MAP = new Map<string, RecipeDriverFn>(Object.entries(STANDARD_RECIPE_DRIVERS))

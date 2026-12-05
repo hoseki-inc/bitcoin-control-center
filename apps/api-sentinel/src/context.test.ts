@@ -180,6 +180,7 @@ async function withTestSetup(run: () => Promise<void>): Promise<void> {
     APP_DIR: directory,
     LOG_LEVEL: 'fatal',
     MEMPOOL_API_URL: 'https://example.invalid',
+    STRIKE_API_URL: 'https://example.invalid',
     SENTINEL_ALLOW_IP_HOSTS: false,
     SENTINEL_WAIT_FOR_ELECTRUM: true,
   }
@@ -1881,6 +1882,68 @@ describe('saved connection safeguards', () => {
       const afterDirect = await api.list()
       expect(afterDirect.activeId).toBe(viaTor.id)
       expect(afterDirect.profiles.find((profile) => profile.id === viaTor.id)?.torEnabled).toBe(false)
+    })
+  })
+})
+
+describe('STRIKE_API_URL', () => {
+  it('routes Strike balance checks, connections and refreshes to STRIKE_API_URL', async () => {
+    await withTestSetup(async () => {
+      const requests: Array<{ line: string; auth: string | undefined }> = []
+      let mainBtc = '0.025'
+      const server = createHttpServer((req, res) => {
+        requests.push({ line: `${req.method ?? ''} ${req.url ?? ''}`, auth: req.headers.authorization })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify([
+            { currency: 'USD', current: '0', available: '0', total: '0' },
+            {
+              currency: 'BTC',
+              current: mainBtc,
+              available: mainBtc,
+              total: mainBtc,
+              stacks: [{ name: 'House', amount: '0.01' }],
+            },
+          ]),
+        )
+      })
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+          resolve()
+        })
+      })
+      onTestFinished(async () => {
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve()
+          })
+        })
+      })
+      const { port } = parseUnknown(z.object({ port: z.number() }), server.address()).expect('Strike test listener')
+      env = { ...env, STRIKE_API_URL: `http://127.0.0.1:${port}` }
+
+      const ctx = await context(false)
+      const exchanges = appRouter.createCaller({ app: ctx }).portalProve.exchanges
+
+      const checked = await exchanges.strike.check({ apiKey: 'test-key' })
+      expect(checked).toEqual({
+        mainSats: '2500000',
+        stacks: [{ name: 'House', balanceSats: '1000000' }],
+        looksAlreadyConnected: false,
+      })
+
+      const connected = await exchanges.strike.connect({ apiKey: 'test-key', displayName: 'Local Strike' })
+      expect(connected.balanceSats).toBe('3500000')
+
+      mainBtc = '0.05'
+      const refreshed = await exchanges.refreshBalance({ accountId: connected.id })
+      expect(refreshed.balanceSats).toBe('6000000')
+      expect(requests).toEqual([
+        { line: 'GET /v1/balances', auth: 'Bearer test-key' },
+        { line: 'GET /v1/balances', auth: 'Bearer test-key' },
+        { line: 'GET /v1/balances', auth: 'Bearer test-key' },
+      ])
     })
   })
 })

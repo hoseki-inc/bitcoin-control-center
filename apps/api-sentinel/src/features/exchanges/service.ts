@@ -454,12 +454,14 @@ export class ExchangeService {
   private readonly db: SentinelDb
   private readonly logger: Logger
   private readonly refreshTimeLimitMs: number
+  private readonly strikeApiUrl: string
   private readonly batchRefreshes = new Map<string, BatchRefreshEntry>()
   private refreshAllInFlight: Promise<Result<void, Error>> | null = null
   private readonly historyCache = new ExchangeHistoryCache()
 
-  public constructor(deps: { db: SentinelDb; logger: Logger; refreshTimeLimitMs?: number }) {
+  public constructor(deps: { db: SentinelDb; logger: Logger; refreshTimeLimitMs?: number; strikeApiUrl?: string }) {
     this.db = deps.db
+    this.strikeApiUrl = deps.strikeApiUrl ?? 'https://api.strike.me'
     this.logger = deps.logger.child({ module: 'exchange-service' })
     this.refreshTimeLimitMs = deps.refreshTimeLimitMs ?? DEFAULT_EXCHANGE_REFRESH_TIMEOUT_MS
   }
@@ -737,7 +739,7 @@ export class ExchangeService {
       if (!isHeaderSafeApiKey(apiKey)) {
         return Err(this.invalidCredentialsError('strike'))
       }
-      const balances = await getStrikeBalances(apiKey, this.logger)
+      const balances = await getStrikeBalances(apiKey, this.logger, this.strikeApiUrl)
       if (balances.isErr()) {
         return Err(this.toSafeConnectError('strike', balances.unwrapErr()))
       }
@@ -1275,7 +1277,7 @@ export class ExchangeService {
           return Err(apiKey.unwrapErr())
         }
 
-        const result = await getStrikeBalances(apiKey.unwrap(), this.logger)
+        const result = await getStrikeBalances(apiKey.unwrap(), this.logger, this.strikeApiUrl)
         if (isAborted()) {
           return Err(new ExchangeRefreshTimeoutError('strike'))
         }

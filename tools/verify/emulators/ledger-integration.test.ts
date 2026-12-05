@@ -100,7 +100,7 @@ function fakeRun(dir: string, runId: string): string {
     build: { commit: 'abc', tree: 't', dirty: false },
     url: 'http://127.0.0.1:9',
     sentinel: { name: 'sentinel', pid: 999_999, startedAt: 'never', port: 9 },
-    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11 },
+    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11, strikePort: 12 },
   }
   writeJson(join(runDir, 'run.json'), state)
   return runDir

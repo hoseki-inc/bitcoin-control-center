@@ -13,7 +13,12 @@ import { createQuitHandler } from './shutdown'
 import { configureDesktopTlsTrust } from './tls-trust'
 import { TorManager } from './tor'
 import { setupTray } from './tray'
-import { type DesktopVerifyConfig, VERIFY_CONFIG_ENV, loadDesktopVerifyConfig } from './verify-config'
+import {
+  type DesktopVerifyConfig,
+  VERIFY_CONFIG_ENV,
+  desktopSentinelEnv,
+  loadDesktopVerifyConfig,
+} from './verify-config'
 import { setupWalletAccess } from './wallet-access'
 import { setupWindowPolicy } from './window-policy'
 
@@ -75,19 +80,7 @@ async function start(): Promise<void> {
   )
 
   const serverDir = path.join(__dirname, '..', 'server')
-  const electrumEnv = verifyConfig
-    ? {
-        ELECTRUM_HOST: verifyConfig.electrum.host,
-        ELECTRUM_PORT: String(verifyConfig.electrum.port),
-        ELECTRUM_PROTOCOL: verifyConfig.electrum.protocol,
-        MEMPOOL_API_URL: verifyConfig.mempoolApiUrl,
-      }
-    : {
-        ELECTRUM_HOST: 'electrum.blockstream.info',
-        ELECTRUM_PORT: '50002',
-        ELECTRUM_PROTOCOL: 'ssl',
-        MEMPOOL_API_URL: 'https://mempool.space',
-      }
+  const electrumEnv = desktopSentinelEnv(verifyConfig)
   Object.assign(process.env, {
     DATA_DIR: dataDir,
     APP_DIR: serverDir,

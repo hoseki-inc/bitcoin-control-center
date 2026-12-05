@@ -1196,7 +1196,7 @@ function minimalRunState(runId: string, url: string): RunState {
     build: { commit: 'abc', tree: 't', dirty: false },
     url,
     sentinel: { name: 'sentinel', pid: 999_999, startedAt: 'never', port: 9 },
-    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11 },
+    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11, strikePort: 12 },
   }
 }
 

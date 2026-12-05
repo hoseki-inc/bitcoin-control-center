@@ -12,7 +12,7 @@
     "trezor-emulator": "Needs helpers/verify launch --emulator trezor: a Trezor core emulator and its local Suite stand-in bridge, driven from the bridge's drive URL.",
     "emulator": "Needs a hardware wallet emulator this skill can't drive yet: Coldcard, multisig signing, or hardware wallets in the packaged app.",
     "camera": "Needs QR camera input.",
-    "exchange-fake": "Needs a local fake of the exchange APIs; Sentinel calls the real hosts today.",
+    "exchange-fake": "Needs a local fake of the exchange APIs; Coinbase, Kraken and Robinhood still call the real hosts.",
     "outside": "Reaches a real outside service. Check the link or request, never load it.",
     "manual": "Needs a person at the Mac: native menus, the system browser or the macOS administrator prompt. No script drives it.",
     "platform": "Needs a StartOS or Umbrel install."
@@ -1320,16 +1320,14 @@
         },
         {
           "id": "add-exchange",
-          "does": "Connects Coinbase, Kraken, Robinhood or Strike; refreshes, reconnects and removes",
+          "does": "Connects Coinbase, Kraken or Robinhood; refreshes, reconnects and removes",
           "routes": [
             "/accounts/verify/coinbase",
             "/accounts/coinbase/:accountId",
             "/accounts/verify/kraken",
             "/accounts/kraken/:accountId",
             "/accounts/verify/robinhood",
-            "/accounts/robinhood/:accountId",
-            "/accounts/verify/strike",
-            "/accounts/strike/:accountId"
+            "/accounts/robinhood/:accountId"
           ],
           "needs": "exchange-fake",
           "subFeatures": [
@@ -1376,15 +1374,122 @@
           ]
         },
         {
+          "id": "add-strike",
+          "does": "Connects Strike, picks Stacks, reviews new or renamed Stacks, handles expired keys, refreshes, reconnects and removes",
+          "routes": ["/accounts/verify/strike", "/accounts/strike/:accountId"],
+          "needs": "now",
+          "subFeatures": [
+            {
+              "id": "connect",
+              "kind": "happy",
+              "does": "Enter Account Name and API Key, Continue; connects or opens the Stack picker; Strike Connected!"
+            },
+            {
+              "id": "client-validation",
+              "kind": "failure",
+              "does": "Required-field messages before sending"
+            },
+            {
+              "id": "connect-errors",
+              "kind": "failure",
+              "does": "Invalid or revoked key shows an error toast and keeps the form open"
+            },
+            {
+              "id": "picker-on-connect",
+              "kind": "happy",
+              "does": "Choose what counts toward your balance lists Bitcoin balance and each Stack with checkboxes, running Included total and Include new Stacks automatically"
+            },
+            {
+              "id": "detail",
+              "kind": "happy",
+              "does": "Amount shows included balances only, Status Connected, Account Type Custodial, and Choose Stacks beside Amount"
+            },
+            {
+              "id": "choose-stacks-later",
+              "kind": "happy",
+              "does": "Choose Stacks opens the picker modal with current choices; Save updates the account and Accounts card"
+            },
+            {
+              "id": "new-stack",
+              "kind": "edge",
+              "does": "A new Stack appearing while Include new Stacks automatically is off stays excluded, shows New Stack on the card and New in Choose Stacks until opened"
+            },
+            {
+              "id": "needs-review",
+              "kind": "edge",
+              "does": "An unmatched Stack after another disappears stays excluded, shows Needs Review on the card and Unresolved with the reconcile warning in Choose Stacks"
+            },
+            {
+              "id": "refresh",
+              "kind": "happy",
+              "does": "Refresh Balance; Balance refreshed"
+            },
+            {
+              "id": "expired-key",
+              "kind": "failure",
+              "does": "A revoked key (401) marks the card and detail page Expired with Strike connection expired and Reconnect Account"
+            },
+            {
+              "id": "reconnect",
+              "kind": "edge",
+              "does": "Reconnect Account carries over Stack choices and restores Connected status"
+            },
+            {
+              "id": "duplicate",
+              "kind": "edge",
+              "does": "Connecting a key whose balances match an existing Strike account warns on the picker"
+            },
+            {
+              "id": "remove",
+              "kind": "happy",
+              "does": "Remove Account asks first; the dialog's Remove deletes it"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "strike-connect-stacks.md",
+              "proves": [
+                "client-validation",
+                "connect",
+                "picker-on-connect",
+                "detail",
+                "choose-stacks-later",
+                "refresh",
+                "duplicate",
+                "remove"
+              ]
+            },
+            {
+              "file": "strike-new-stack.md",
+              "proves": ["new-stack", "needs-review", "connect-errors", "expired-key", "reconnect"]
+            }
+          ]
+        },
+        {
           "id": "strike-csv-import",
-          "does": "Imports a Strike CSV statement and removes an imported month",
+          "does": "Imports a Strike activity export or monthly statement, handles Stacks and tie-out warnings, and removes an imported month",
           "routes": ["/accounts/strike/:accountId"],
-          "needs": "exchange-fake",
+          "needs": "now",
           "subFeatures": [
             {
               "id": "import",
               "kind": "happy",
-              "does": "Drop or browse a CSV; Imported N transactions"
+              "does": "Drop or browse a Strike CSV; Imported N transactions"
+            },
+            {
+              "id": "drop-left-out-stacks",
+              "kind": "edge",
+              "does": "Importing an activity export drops a left-out Stack's side of Stack transfers so history and tie-out match the included balance"
+            },
+            {
+              "id": "monthly-statement-warning",
+              "kind": "edge",
+              "does": "A monthly statement with unnamed Stack moves while a Stack is left out asks to Cancel or Import Anyway"
+            },
+            {
+              "id": "tie-out-note",
+              "kind": "edge",
+              "does": "When imported history before the first snapshot differs from the balance, a warning shows the gap and points to the activity export"
             },
             {
               "id": "reimport",
@@ -1409,12 +1514,29 @@
             {
               "id": "months",
               "kind": "happy",
-              "does": "Imported Statements lists months; one opens its transactions"
+              "does": "Imported Statements lists each month with its transaction count and net bitcoin"
             },
             {
               "id": "remove-month",
               "kind": "happy",
               "does": "Remove; Removed <Month> statement"
+            }
+          ],
+          "recipes": [
+            {
+              "file": "strike-activity-import.md",
+              "proves": [
+                "import",
+                "drop-left-out-stacks",
+                "monthly-statement-warning",
+                "tie-out-note",
+                "reimport",
+                "wrong-file",
+                "no-btc-rows",
+                "reversal",
+                "months",
+                "remove-month"
+              ]
             }
           ]
         }

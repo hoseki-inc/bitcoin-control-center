@@ -41,6 +41,8 @@ PINs are off unless you launch with `--pin` (Umbrel rules) or `--electron` (desk
 
 For features the map marks `fault`, make a fake fail on purpose: `helpers/verify fault electrum|mempool down|slow|error`. `down` refuses connections, `slow` holds every answer for five seconds, and `error` fails every request, though Electrum still answers keepalives so Sentinel stays connected. `ok` puts the fake right. The command returns once the fakes act on it. Put every fault right before the recipe ends: the doctor fails while one is on, and so does `ports` while a fake is down.
 
+Strike accounts talk to a local fake of Strike's balances API. `helpers/verify strike set --main <btc> [--stack "<name>=<btc>"]...` sets what it reports (a run starts with 0.0125 BTC and no Stacks), and `strike revoke` / `strike restore` make it refuse or accept the API key. Any `Bearer` key works until `strike restore --key <key>`, which accepts only that key so a stale one gets 401. The app sees a change on its next Strike call: connecting, Refresh Balance, or the scheduled refresh. Coinbase, Kraken and Robinhood still call the real hosts.
+
 Never verify against `pnpm dev` or `turbo`: turbo drops `DATA_DIR`, so Sentinel would open the developer's own `apps/api-sentinel/data`.
 
 ## Doctor
@@ -159,7 +161,7 @@ If the daemon that started a container is gone for good, for example after reset
 
 `helpers/verify <command> [args]` runs `tools/verify/<command>.ts` with tsx from the repository root.
 
-Run `helpers/verify <command> --help` for a command's flags. The commands are `launch`, `seed`, `doctor`, `query`, `fault`, `evidence`, `cleanup`, `smoke`, `emulator` and `round`.
+Run `helpers/verify <command> --help` for a command's flags. The commands are `launch`, `seed`, `doctor`, `query`, `fault`, `strike`, `evidence`, `cleanup`, `smoke`, `emulator` and `round`.
 
 The seed data and fakes live in `tools/verify/chain.ts` and `tools/verify/fakes.ts`.
 

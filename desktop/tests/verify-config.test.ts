@@ -2,7 +2,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { loadDesktopVerifyConfig, parseDesktopVerifyConfig } from '../src/verify-config'
+import { desktopSentinelEnv, loadDesktopVerifyConfig, parseDesktopVerifyConfig } from '../src/verify-config'
 
 interface TempDirs {
   root: string
@@ -26,6 +26,7 @@ interface TestVerifyPayload {
   userDataDir: string
   electrum: { host: string; port: number; protocol: string }
   mempoolApiUrl: string
+  strikeApiUrl: string
   disableReleaseCheck: boolean
   downloadsDir: string
   releaseCheckUrl?: string
@@ -36,6 +37,7 @@ function validPayload(scratch: string): TestVerifyPayload {
     userDataDir: path.join(scratch, 'user-data'),
     electrum: { host: '127.0.0.1', port: 50001, protocol: 'tcp' },
     mempoolApiUrl: 'http://127.0.0.1:41234',
+    strikeApiUrl: 'http://127.0.0.1:41235',
     disableReleaseCheck: true,
     downloadsDir: path.join(scratch, 'downloads'),
   }
@@ -65,6 +67,7 @@ describe('desktop verify config', () => {
     expect(loaded?.downloadsDir).toBe(path.join(fs.realpathSync.native(scratch), 'downloads'))
     expect(loaded?.electrum).toEqual({ host: '127.0.0.1', port: 50001, protocol: 'tcp' })
     expect(loaded?.mempoolApiUrl).toBe('http://127.0.0.1:41234')
+    expect(loaded?.strikeApiUrl).toBe('http://127.0.0.1:41235')
     expect(loaded?.releaseCheckUrl).toBe('http://127.0.0.1:41234/latest.json')
     expect(loaded?.disableReleaseCheck).toBe(false)
   })
@@ -174,11 +177,22 @@ describe('desktop verify config', () => {
     const badMempool = { ...validPayload(scratch), mempoolApiUrl: 'https://mempool.space' }
     expect(() => parseDesktopVerifyConfig(JSON.stringify(badMempool), appData, scratch)).toThrow('127.0.0.1')
 
+    const badStrike = { ...validPayload(scratch), strikeApiUrl: 'https://api.strike.me' }
+    expect(() => parseDesktopVerifyConfig(JSON.stringify(badStrike), appData, scratch)).toThrow('127.0.0.1')
+
     const badReleaseCheck = {
       ...validPayload(scratch),
       disableReleaseCheck: false,
       releaseCheckUrl: 'https://www.bitcoincontrolcenter.com/latest.json',
     }
     expect(() => parseDesktopVerifyConfig(JSON.stringify(badReleaseCheck), appData, scratch)).toThrow('127.0.0.1')
+  })
+
+  it('pins STRIKE_API_URL to production when verify mode is off and uses the fake loopback URL in verify mode', () => {
+    expect(desktopSentinelEnv(null).STRIKE_API_URL).toBe('https://api.strike.me')
+
+    const { appData, scratch } = makeTempDirs()
+    const loaded = parseDesktopVerifyConfig(JSON.stringify(validPayload(scratch)), appData, scratch)
+    expect(desktopSentinelEnv(loaded).STRIKE_API_URL).toBe('http://127.0.0.1:41235')
   })
 })
