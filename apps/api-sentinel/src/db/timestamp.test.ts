@@ -1,7 +1,21 @@
 import { hosid } from '@hoseki/packages/schemas'
+import { SQL, is } from 'drizzle-orm'
+import { SQLiteTable, getTableConfig } from 'drizzle-orm/sqlite-core'
+import pino from 'pino'
 import { describe, expect, it, onTestFinished } from 'vitest'
+import { EtfService } from '../features/etf'
 import { owner, setupAppCaller } from '../modules/trpc/ownership.fixtures'
-import { accounts, challenges, exchangeAccounts, keystores, signedMessages, statements } from './schema'
+import * as schema from './schema'
+import {
+  accounts,
+  challenges,
+  etfAccounts,
+  etfHoldings,
+  exchangeAccounts,
+  keystores,
+  signedMessages,
+  statements,
+} from './schema'
 import { normalizeDbTimestamp, parseDbTimestamp } from './timestamp'
 
 // SQLite's datetime('now') text for 2026-11-17T01:40:43Z, which is 8:40 PM the day before in New York.
@@ -102,5 +116,36 @@ describe('database timestamps outside UTC', () => {
     expect(message.signedMessage.createdAt.toISOString()).toBe(utc)
     expect(message.signedMessage.updatedAt.toISOString()).toBe(utc)
     expect(exchange?.createdAt).toBe('2026-11-17T01:40:43Z')
+  })
+
+  it("reads every datetime('now') column back marked UTC", () => {
+    const columns = Object.values(schema)
+      .flatMap((table) => (is(table, SQLiteTable) ? getTableConfig(table).columns : []))
+      .filter(
+        (column) => is(column.default, SQL) && JSON.stringify(column.default.queryChunks).includes("datetime('now')"),
+      )
+    expect(columns).toHaveLength(14)
+    for (const column of columns) {
+      expect(column.mapFromDriverValue(sqliteNow), column.name).toBe('2026-11-17T01:40:43Z')
+    }
+  })
+
+  it('dates an ETF holding with no purchase date at its UTC creation time', async () => {
+    useTimezone('America/New_York')
+    const { db } = await setupAppCaller()
+    await db.insert(etfAccounts).values({ id: 'etf_created_time', displayName: 'ETF' })
+    await db.insert(etfHoldings).values({
+      id: 'etfh_created_time',
+      accountId: 'etf_created_time',
+      ticker: 'IBIT',
+      shares: '1',
+      createdAt: sqliteNow,
+    })
+
+    const [entry] = await new EtfService({ db, logger: pino({ level: 'silent' }) }).getAccumulationEntries([
+      'etf_created_time',
+    ])
+
+    expect(entry?.timestamp.toISOString()).toBe(utc)
   })
 })
