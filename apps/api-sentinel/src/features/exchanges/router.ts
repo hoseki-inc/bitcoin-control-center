@@ -139,9 +139,13 @@ export const exchangesRouter = router({
   }),
 
   strike: router({
-    check: protectedProcedure.input(z.object({ apiKey: z.string().min(1) })).mutation(async ({ ctx, input }) => {
-      return runSanitizedConnect('strike', ctx.app.logger, () => ctx.app.exchangeService.checkStrike(input.apiKey))
-    }),
+    check: protectedProcedure
+      .input(z.object({ apiKey: z.string().min(1), replaceAccountId: z.string().optional() }))
+      .mutation(async ({ ctx, input }) => {
+        return runSanitizedConnect('strike', ctx.app.logger, () =>
+          ctx.app.exchangeService.checkStrike(input.apiKey, input.replaceAccountId),
+        )
+      }),
 
     connect: protectedProcedure
       .input(

@@ -103,7 +103,11 @@ export const getStrikeBalances = asyncFn(
     if (!btc) {
       return Ok(null)
     }
-    const mainSats = parseBtcBalanceSats(btc.current ?? btc.total ?? '0')
+    const main = btc.current ?? btc.total
+    if (main === undefined) {
+      return Err(new StrikeResponseError())
+    }
+    const mainSats = parseBtcBalanceSats(main)
     if (mainSats.isErr()) {
       return Err(mainSats.unwrapErr())
     }

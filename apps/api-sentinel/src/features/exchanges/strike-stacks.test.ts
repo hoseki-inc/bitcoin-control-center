@@ -5,10 +5,11 @@ import {
   countedStatementRows,
   includedSats,
   looksLikeSameStrikeAccount,
+  partOfTransfer,
   reconcileStrikeBalances,
   redrawStrikeHistory,
   selectStrikeBalances,
-  stackOfTransfer,
+  strikeRename,
 } from './strike-stacks'
 
 function fetched(...stacks: Array<[string, string]>): StrikeBalances {
@@ -174,54 +175,33 @@ describe('looksLikeSameStrikeAccount', () => {
 })
 
 describe('redrawStrikeHistory', () => {
-  const part = (timestamp: string, name: string, balanceSats: string, included: boolean) => ({
-    timestamp,
-    kind: name === '' ? ('main' as const) : ('stack' as const),
-    name,
-    balanceSats,
-    included,
-  })
-
-  it("applies today's choices from the first recorded read, and leaves earlier history alone", () => {
+  it('takes the latest read at or before each snapshot, and leaves earlier history alone', () => {
     const snapshots = [
       { timestamp: '2026-01-01T00:00:00.000Z', balanceSats: '500' },
       { timestamp: '2026-02-01T00:00:00.000Z', balanceSats: '1200' },
       { timestamp: '2026-02-15T00:00:00.000Z', balanceSats: '1200' },
     ]
-    const parts = [
-      part('2026-02-01T00:00:00.000Z', '', '1000', true),
-      part('2026-02-01T00:00:00.000Z', 'House', '200', true),
-    ]
-    // House is left out today, so every snapshot since it was first recorded drops it.
-    expect(redrawStrikeHistory(snapshots, parts, [main(), stack('House', '200', false)])).toEqual([
+    const reads = [{ timestamp: '2026-02-01T00:00:00.000Z', balanceSats: '1000' }]
+    expect(redrawStrikeHistory(snapshots, reads)).toEqual([
       { timestamp: '2026-01-01T00:00:00.000Z', balanceSats: '500' },
       { timestamp: '2026-02-01T00:00:00.000Z', balanceSats: '1000' },
       { timestamp: '2026-02-15T00:00:00.000Z', balanceSats: '1000' },
     ])
   })
-
-  it('counts a Stack closed since then by the choice it had at the time', () => {
-    const snapshots = [{ timestamp: '2026-03-01T00:00:00.000Z', balanceSats: '1300' }]
-    const parts = [
-      part('2026-03-01T00:00:00.000Z', '', '1000', true),
-      part('2026-03-01T00:00:00.000Z', 'Old', '300', true),
-    ]
-    expect(redrawStrikeHistory(snapshots, parts, [main()])).toEqual(snapshots)
-  })
 })
 
-describe('stackOfTransfer', () => {
+describe('partOfTransfer', () => {
   it("reads the Stack from either side of a move, as Strike's activity export words it", () => {
-    expect(stackOfTransfer('To Savings')).toBe('Savings')
-    expect(stackOfTransfer('From Savings')).toBe('Savings')
-    expect(stackOfTransfer("To Kids' college fund")).toBe("Kids' college fund")
+    expect(partOfTransfer('To Savings')).toEqual({ kind: 'stack', name: 'Savings' })
+    expect(partOfTransfer('From Savings')).toEqual({ kind: 'stack', name: 'Savings' })
+    expect(partOfTransfer("To Kids' college fund")).toEqual({ kind: 'stack', name: "Kids' college fund" })
   })
 
-  it("returns null for the main balance's side and for rows Strike left blank", () => {
-    expect(stackOfTransfer('From bitcoin balance')).toBeNull()
-    expect(stackOfTransfer('To your bitcoin balance')).toBeNull()
-    expect(stackOfTransfer('')).toBeNull()
-    expect(stackOfTransfer(null)).toBeNull()
+  it("reads the main balance's side, and nothing from rows Strike left blank", () => {
+    expect(partOfTransfer('From bitcoin balance')).toEqual({ kind: 'main' })
+    expect(partOfTransfer('To your bitcoin balance')).toEqual({ kind: 'main' })
+    expect(partOfTransfer('')).toBeNull()
+    expect(partOfTransfer(null)).toBeNull()
   })
 })
 
@@ -234,18 +214,47 @@ describe('countedStatementRows', () => {
   // Strike's activity export lists each move as a pair: the Stack's side and the main balance's side.
   const intoSavings = [row('0.12', 'To Savings'), row('-0.12', 'From bitcoin balance')]
   const outOfSavings = [row('0.12', 'To your bitcoin balance'), row('-0.12', 'From Savings')]
+  const leftOut = (...stacks: string[]) => ({ main: false, stacks: new Set(stacks) })
 
   it('keeps only the main balance side of moves into and out of a Stack that is left out', () => {
-    const counted = countedStatementRows([...intoSavings, ...outOfSavings], new Set(['Savings']))
+    const counted = countedStatementRows([...intoSavings, ...outOfSavings], leftOut('Savings'))
     expect(counted.map((r) => r.amountBtc)).toEqual(['-0.12', '0.12'])
   })
 
   it('keeps both sides of a move into a Stack that counts, so they cancel', () => {
-    expect(countedStatementRows(intoSavings, new Set(['Other']))).toEqual(intoSavings)
+    expect(countedStatementRows(intoSavings, leftOut('Other'))).toEqual(intoSavings)
   })
 
   it("keeps moves whose Stack the file doesn't name, and every other kind of row", () => {
     const rows = [row('-0.12', null), row('0.12', null), row('0.001', null, 'purchase')]
-    expect(countedStatementRows(rows, new Set(['Savings']))).toEqual(rows)
+    expect(countedStatementRows(rows, leftOut('Savings'))).toEqual(rows)
+  })
+
+  it('drops main balance rows when the main balance is left out, keeping only the counted Stack side', () => {
+    const purchase = row('0.06', null, 'purchase')
+    const counted = countedStatementRows([purchase, ...intoSavings], { main: true, stacks: new Set() })
+    expect(counted).toEqual([row('0.12', 'To Savings')])
+  })
+})
+
+describe('strikeRename', () => {
+  it('takes one Stack gone and one new with the same amount as a rename', () => {
+    expect(strikeRename([main(), stack('Tokyo', '2000')], [{ name: 'Japan', balanceSats: '2000' }])).toEqual({
+      from: 'Tokyo',
+      to: 'Japan',
+    })
+  })
+
+  it('finds no rename when the amounts differ or more than one Stack changed', () => {
+    expect(strikeRename([stack('Tokyo', '2000')], [{ name: 'Japan', balanceSats: '2001' }])).toBeNull()
+    expect(
+      strikeRename(
+        [stack('A', '1'), stack('B', '1')],
+        [
+          { name: 'C', balanceSats: '1' },
+          { name: 'D', balanceSats: '1' },
+        ],
+      ),
+    ).toBeNull()
   })
 })

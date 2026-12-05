@@ -1275,8 +1275,12 @@ export class ControlCenterService {
               )
               return false
             }
-            const refreshed = result.unwrap()
-            await this.recordExchangeSnapshot(account.id, refreshed.balanceSats ?? '0', now)
+            // Strike's refresh records its balance with each Stack at the time it read them. A second balance dated
+            // when this pass started would have no Stacks behind it, and can predate a connection made mid-pass.
+            if (account.exchange !== 'strike') {
+              const refreshed = result.unwrap()
+              await this.recordExchangeSnapshot(account.id, refreshed.balanceSats ?? '0', now)
+            }
             return true
           })
           if (collected) {

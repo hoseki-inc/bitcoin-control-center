@@ -550,7 +550,7 @@ const MONTHLY_STATEMENT_WITH_STACK_MOVES = [
   'c,Oct 08 2026 16:26:32,Purchase,-73.00,,0.00085556,,85324.23,,,,',
 ].join('\n')
 
-async function mountStrikeWithSavings(savingsIncluded: boolean, batches: number[]) {
+async function mountStrikeWithSavings(savingsIncluded: boolean | null, batches: number[], mainIncluded = true) {
   const view = await mountDetailsPage({
     initialPath: '/accounts/strike/st-1',
     routePattern: '/accounts/strike/:accountId',
@@ -576,8 +576,10 @@ async function mountStrikeWithSavings(savingsIncluded: boolean, batches: number[
         return {
           includeNewStacks: true,
           balances: [
-            { kind: 'main', name: '', balanceSats: '25000000', included: true, ...part },
-            { kind: 'stack', name: 'Savings', balanceSats: '0', included: savingsIncluded, ...part },
+            { kind: 'main', name: '', balanceSats: '25000000', included: mainIncluded, ...part },
+            ...(savingsIncluded === null
+              ? []
+              : [{ kind: 'stack', name: 'Savings', balanceSats: '0', included: savingsIncluded, ...part }]),
           ],
         }
       }
@@ -631,6 +633,23 @@ it('Strike: warns before importing a monthly statement with Stack moves when a S
   await view.clickDialogButton('Import Anyway')
   await vi.waitFor(() => {
     expect(batches).toEqual([3])
+  })
+})
+
+it('Strike: warns before importing a monthly statement with Stack moves when the main balance is left out', async () => {
+  const { view, upload } = await mountStrikeWithSavings(true, [], false)
+
+  await upload()
+  await vi.waitFor(() => {
+    expect(view.dialog()?.textContent).toContain('This looks like a monthly statement')
+  })
+})
+
+it('Strike: keeps Choose Stacks when the main balance is left out and no Stack is left', async () => {
+  const { view } = await mountStrikeWithSavings(null, [], false)
+
+  await vi.waitFor(() => {
+    expect(view.container.querySelector('[aria-label="Choose Stacks"]')).not.toBeNull()
   })
 })
 

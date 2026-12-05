@@ -3,7 +3,7 @@ import type { Account as CoinbaseAdvancedTradeAccount } from '@hoseki/packages/c
 import { Kraken } from '@hoseki/packages/clients/kraken'
 import { RobinhoodClient, type RobinhoodHolding } from '@hoseki/packages/clients/robinhood'
 import { Err, Ok, Result, asyncFn, parseUnknown } from '@hoseki/packages/result'
-import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import type { Logger } from 'pino'
 import { z } from 'zod'
@@ -68,6 +68,7 @@ import {
   reconcileStrikeBalances,
   redrawStrikeHistory,
   selectStrikeBalances,
+  strikeRename,
 } from './strike-stacks'
 
 export {
@@ -109,6 +110,8 @@ export interface ExchangeAccountDto {
 export interface CheckedStrikeBalances extends StrikeBalances {
   /** The balances match a Strike account already connected, so this may be the same account again. */
   looksAlreadyConnected: boolean
+  /** For a reconnect: the fresh read with the account's earlier choices carried over, as a refresh would. */
+  reconnect?: StrikeBalancesDto
 }
 
 export interface StrikeBalancesDto {
@@ -729,33 +732,44 @@ export class ExchangeService {
    * Reads a Strike account's balances with a key that isn't saved, so someone can choose Stacks first, and says
    * whether they match a Strike account already connected.
    */
-  public checkStrike = asyncFn(async (apiKey: string): Promise<Result<CheckedStrikeBalances, Error>> => {
-    if (!isHeaderSafeApiKey(apiKey)) {
-      return Err(this.invalidCredentialsError('strike'))
-    }
-    const balances = await getStrikeBalances(apiKey, this.logger)
-    if (balances.isErr()) {
-      return Err(this.toSafeConnectError('strike', balances.unwrapErr()))
-    }
-    const fetched = balances.unwrap() ?? { mainSats: ZERO_VALIDATED_SATS, stacks: [] }
-    const stored = await this.db
-      .select({
-        accountId: strikeBalances.accountId,
-        kind: strikeBalances.kind,
-        name: strikeBalances.name,
-        balanceSats: strikeBalances.balanceSats,
-        included: strikeBalances.included,
-        isNew: strikeBalances.isNew,
-        isUnresolved: strikeBalances.isUnresolved,
-      })
-      .from(strikeBalances)
-    const byAccount = new Map<string, StrikeBalancePart[]>()
-    for (const { accountId, ...part } of stored) {
-      byAccount.set(accountId, [...(byAccount.get(accountId) ?? []), part])
-    }
-    const looksAlreadyConnected = [...byAccount.values()].some((parts) => looksLikeSameStrikeAccount(fetched, parts))
-    return Ok({ ...fetched, looksAlreadyConnected })
-  })
+  public checkStrike = asyncFn(
+    async (apiKey: string, replaceAccountId?: string): Promise<Result<CheckedStrikeBalances, Error>> => {
+      if (!isHeaderSafeApiKey(apiKey)) {
+        return Err(this.invalidCredentialsError('strike'))
+      }
+      const balances = await getStrikeBalances(apiKey, this.logger)
+      if (balances.isErr()) {
+        return Err(this.toSafeConnectError('strike', balances.unwrapErr()))
+      }
+      const fetched = balances.unwrap() ?? { mainSats: ZERO_VALIDATED_SATS, stacks: [] }
+      const stored = await this.db
+        .select({
+          accountId: strikeBalances.accountId,
+          kind: strikeBalances.kind,
+          name: strikeBalances.name,
+          balanceSats: strikeBalances.balanceSats,
+          included: strikeBalances.included,
+          isNew: strikeBalances.isNew,
+          isUnresolved: strikeBalances.isUnresolved,
+        })
+        .from(strikeBalances)
+      const byAccount = new Map<string, StrikeBalancePart[]>()
+      for (const { accountId, ...part } of stored) {
+        byAccount.set(accountId, [...(byAccount.get(accountId) ?? []), part])
+      }
+      const looksAlreadyConnected = [...byAccount.values()].some((parts) => looksLikeSameStrikeAccount(fetched, parts))
+      const earlier =
+        nonEmpty(replaceAccountId) === undefined ? null : await this.readStrikeBalances(replaceAccountId ?? '')
+      const checked: CheckedStrikeBalances = { ...fetched, looksAlreadyConnected }
+      if (earlier) {
+        checked.reconnect = {
+          includeNewStacks: earlier.includeNewStacks,
+          balances: reconcileStrikeBalances(earlier.balances, fetched, earlier.includeNewStacks),
+        }
+      }
+      return Ok(checked)
+    },
+  )
 
   public connectStrike = asyncFn(
     async (args: {
@@ -876,20 +890,29 @@ export class ExchangeService {
       .where(eq(exchangeBalanceSnapshots.accountId, accountId))
       .orderBy(asc(exchangeBalanceSnapshots.timestamp))
     const snapshots = rows.filter((row) => parseStoredBalanceSats(row.balanceSats) !== null)
-    const parts = await this.db
+    // Each refresh's total with today's choices: a part still open counts by its choice now, a Stack closed since
+    // then by the choice it had at the time. Summed in SQLite, since a long-running account has many reads.
+    const reads = await this.db
       .select({
         timestamp: strikeBalanceSnapshots.timestamp,
-        kind: strikeBalanceSnapshots.kind,
-        name: strikeBalanceSnapshots.name,
-        balanceSats: strikeBalanceSnapshots.balanceSats,
-        included: strikeBalanceSnapshots.included,
+        balanceSats: sql<string>`cast(sum(case when coalesce(${strikeBalances.included}, ${strikeBalanceSnapshots.included}) then cast(${strikeBalanceSnapshots.balanceSats} as integer) else 0 end) as text)`,
       })
       .from(strikeBalanceSnapshots)
+      .leftJoin(
+        strikeBalances,
+        and(
+          eq(strikeBalances.accountId, strikeBalanceSnapshots.accountId),
+          eq(strikeBalances.kind, strikeBalanceSnapshots.kind),
+          eq(strikeBalances.name, strikeBalanceSnapshots.name),
+        ),
+      )
       .where(eq(strikeBalanceSnapshots.accountId, accountId))
-    const redrawn =
-      parts.length === 0
-        ? snapshots
-        : redrawStrikeHistory(snapshots, parts, (await this.readStrikeBalances(accountId))?.balances ?? [])
+      .groupBy(strikeBalanceSnapshots.timestamp)
+      .orderBy(asc(strikeBalanceSnapshots.timestamp))
+    const redrawn = redrawStrikeHistory(
+      snapshots,
+      reads.filter((read) => parseStoredBalanceSats(read.balanceSats) !== null),
+    )
     return redrawn.map((row) => ({ balance_sats: row.balanceSats, timestamp: row.timestamp }))
   }
 
@@ -2143,7 +2166,12 @@ export class ExchangeService {
             txHash: item.txHash ?? null,
             statementMonth: item.statementMonth,
           })
-          .onConflictDoNothing({ target: [exchangeStatementTxs.accountId, exchangeStatementTxs.externalId] })
+          // An activity export names the Stack in moves a monthly statement left blank, so it fills them in.
+          .onConflictDoUpdate({
+            target: [exchangeStatementTxs.accountId, exchangeStatementTxs.externalId],
+            set: { description: sql`excluded.description` },
+            setWhere: sql`coalesce(${exchangeStatementTxs.description}, '') = '' and coalesce(excluded.description, '') <> ''`,
+          })
         if (inserted.rowsAffected > 0) {
           imported++
         } else {
@@ -2168,54 +2196,77 @@ export class ExchangeService {
     accountId: string,
   ): Promise<Awaited<ReturnType<ExchangeService['listStatementTransactions']>>> {
     const rows = await this.listStatementTransactions(accountId)
-    if (!rows.some((row) => row.type === 'stack transfer')) {
+    const stored = (await this.readStrikeBalances(accountId))?.balances ?? []
+    const mainLeftOut = stored.some((part) => part.kind === 'main' && !part.included)
+    if (!mainLeftOut && !rows.some((row) => row.type === 'stack transfer')) {
       return rows
     }
     const choices = new Map<string, boolean>()
+    // Each Stack's last recorded choice. With max() in the select, SQLite takes `included` from that latest row.
     const recorded = await this.db
-      .select({ name: strikeBalanceSnapshots.name, included: strikeBalanceSnapshots.included })
+      .select({
+        name: strikeBalanceSnapshots.name,
+        included: strikeBalanceSnapshots.included,
+        latest: sql<string>`max(${strikeBalanceSnapshots.timestamp})`,
+      })
       .from(strikeBalanceSnapshots)
       .where(and(eq(strikeBalanceSnapshots.accountId, accountId), eq(strikeBalanceSnapshots.kind, 'stack')))
-      .orderBy(asc(strikeBalanceSnapshots.timestamp))
+      .groupBy(strikeBalanceSnapshots.name)
     for (const row of recorded) {
       choices.set(row.name, row.included)
     }
-    for (const part of (await this.readStrikeBalances(accountId))?.balances ?? []) {
+    for (const part of stored) {
       if (part.kind === 'stack') {
         choices.set(part.name, part.included)
       }
     }
-    const leftOut = new Set([...choices].filter(([, included]) => !included).map(([name]) => name))
-    return countedStatementRows(rows, leftOut)
+    const leftOutStacks = new Set([...choices].filter(([, included]) => !included).map(([name]) => name))
+    return countedStatementRows(rows, { main: mainLeftOut, stacks: leftOutStacks })
   }
 
   /**
-   * How far imported history misses the balance recorded when the account was connected, as Portfolio's chart shows
-   * it: the step on that day. Null when it ties, or when there's nothing to compare. `stackMoves` says whether the
-   * import has Stack moves that don't name their Stack, the likely cause for Strike.
+   * How far imported history misses the first recorded balance, as Portfolio's chart shows it: the step on that
+   * day. Null when it ties, when no imported row comes before it, or when that balance can't be trusted: recorded
+   * before Stacks were read, for an account that has had a Stack, it left the Stacks out. `stackMoves` says whether
+   * the rows before it have Stack moves that don't name their Stack, the likely cause.
    */
   public async importedHistoryGap(accountId: string): Promise<{ gapSats: string; stackMoves: boolean } | null> {
     const [first] = await this.listBalanceSnapshots(accountId)
-    const rows = await this.listCountedStatementTransactions(accountId)
-    if (!first || rows.length === 0) {
+    const [reads] = await this.db
+      .select({
+        firstRead: sql<string | null>`min(${strikeBalanceSnapshots.timestamp})`,
+        hadStack: sql<number>`count(case when ${strikeBalanceSnapshots.kind} = 'stack' then 1 end)`,
+      })
+      .from(strikeBalanceSnapshots)
+      .where(eq(strikeBalanceSnapshots.accountId, accountId))
+    const firstRead = reads?.firstRead ?? null
+    if (!first || firstRead === null) {
       return null
     }
-    let imported = 0n
-    for (const row of rows) {
-      if (row.transactedAt >= first.timestamp) {
-        break
+    if (first.timestamp < firstRead && (reads?.hadStack ?? 0) > 0) {
+      return null
+    }
+    const imported = (await this.listStatementTransactions(accountId)).filter(
+      (row) => row.transactedAt < first.timestamp,
+    )
+    if (imported.length === 0) {
+      return null
+    }
+    let counted = 0n
+    for (const row of await this.listCountedStatementTransactions(accountId)) {
+      if (row.transactedAt < first.timestamp) {
+        const sats = parseSignedBtcAmountToSats(row.amountBtc)
+        counted += sats.isOk() ? sats.unwrap() : 0n
       }
-      const sats = parseSignedBtcAmountToSats(row.amountBtc)
-      imported += sats.isOk() ? sats.unwrap() : 0n
     }
     const recorded = storedSatsToBigInt(first.balance_sats)
-    const gap = (recorded.isOk() ? recorded.unwrap() : 0n) - imported
+    const gap = (recorded.isOk() ? recorded.unwrap() : 0n) - counted
     if (gap === 0n) {
       return null
     }
     return {
       gapSats: gap.toString(),
-      stackMoves: rows.some((row) => row.type === 'stack transfer' && (row.description ?? '') === ''),
+      stackMoves: imported.some((row) => row.type === 'stack transfer' && (row.description ?? '') === ''),
     }
   }
 
@@ -2803,6 +2854,39 @@ export class ExchangeService {
     includeNewStacks: boolean,
   ): Promise<void> {
     await tx.update(exchangeAccounts).set({ includeNewStacks }).where(eq(exchangeAccounts.id, accountId))
+    const previous = await tx
+      .select({ kind: strikeBalances.kind, name: strikeBalances.name, balanceSats: strikeBalances.balanceSats })
+      .from(strikeBalances)
+      .where(eq(strikeBalances.accountId, accountId))
+    const renamed = strikeRename(
+      previous,
+      parts.filter((part) => part.kind === 'stack'),
+    )
+    if (renamed) {
+      // The renamed Stack's history moves to its new name, so today's choice for it redraws its past too. Reads
+      // where an earlier Stack already had the new name keep the old one, so neither history overwrites the other.
+      const taken = tx
+        .select({ timestamp: strikeBalanceSnapshots.timestamp })
+        .from(strikeBalanceSnapshots)
+        .where(
+          and(
+            eq(strikeBalanceSnapshots.accountId, accountId),
+            eq(strikeBalanceSnapshots.kind, 'stack'),
+            eq(strikeBalanceSnapshots.name, renamed.to),
+          ),
+        )
+      await tx
+        .update(strikeBalanceSnapshots)
+        .set({ name: renamed.to })
+        .where(
+          and(
+            eq(strikeBalanceSnapshots.accountId, accountId),
+            eq(strikeBalanceSnapshots.kind, 'stack'),
+            eq(strikeBalanceSnapshots.name, renamed.from),
+            notInArray(strikeBalanceSnapshots.timestamp, taken),
+          ),
+        )
+    }
     await tx.delete(strikeBalances).where(eq(strikeBalances.accountId, accountId))
     await tx.insert(strikeBalances).values(parts.map((part) => ({ accountId, ...part })))
     await tx

@@ -51,14 +51,10 @@ export function reconcileStrikeBalances(
   const previousMain = previous.find((part) => part.kind === 'main')
   const previousStacks = previous.filter((part) => part.kind === 'stack')
   const fetchedNames = new Set(fetched.stacks.map((stack) => stack.name))
-  const previousNames = new Set(previousStacks.map((stack) => stack.name))
 
   const closed = previousStacks.filter((stack) => !fetchedNames.has(stack.name))
-  const opened = fetched.stacks.filter((stack) => !previousNames.has(stack.name))
-  const renamed =
-    closed.length === 1 && opened.length === 1 && closed[0]?.balanceSats === opened[0]?.balanceSats
-      ? { from: closed[0], to: opened[0]?.name }
-      : null
+  const found = strikeRename(previous, fetched.stacks)
+  const renamed = found ? { from: previousStacks.find((stack) => stack.name === found.from), to: found.to } : null
 
   const stacks = fetched.stacks.map((stack): StrikeBalancePart => {
     const earlier =
@@ -79,6 +75,25 @@ export function reconcileStrikeBalances(
     return { kind: 'stack', ...stack, included, isNew: !included, isUnresolved: false }
   })
   return [mainPart(fetched, previousMain?.included ?? true), ...stacks]
+}
+
+/**
+ * The Stack taken as renamed between two reads: exactly one name gone and one new, with the same amount. Its
+ * earlier choice and history carry over to the new name.
+ */
+export function strikeRename(
+  previous: Array<{ kind: 'main' | 'stack'; name: string; balanceSats: string }>,
+  stacks: Array<{ name: string; balanceSats: string }>,
+): { from: string; to: string } | null {
+  const previousStacks = previous.filter((part) => part.kind === 'stack')
+  const names = new Set(stacks.map((stack) => stack.name))
+  const previousNames = new Set(previousStacks.map((stack) => stack.name))
+  const [closed, ...moreClosed] = previousStacks.filter((stack) => !names.has(stack.name))
+  const [opened, ...moreOpened] = stacks.filter((stack) => !previousNames.has(stack.name))
+  if (!closed || !opened || moreClosed.length > 0 || moreOpened.length > 0) {
+    return null
+  }
+  return closed.balanceSats === opened.balanceSats ? { from: closed.name, to: opened.name } : null
 }
 
 /**
@@ -105,78 +120,57 @@ export function looksLikeSameStrikeAccount(fetched: StrikeBalances, stored: Stri
   )
 }
 
-/** One part of a Strike account as recorded at a refresh. */
-export interface StrikePartSnapshot {
-  timestamp: string
-  kind: 'main' | 'stack'
-  name: string
-  balanceSats: string
-  included: boolean
-}
-
 /**
  * A Strike account's balance history redrawn with today's choices, back to when its parts were first recorded.
- * Each snapshot from then on counts the parts as last read at or before it: open parts by today's choice, Stacks
- * closed since then by the choice recorded at the time. Earlier snapshots stay as they were.
+ * `reads` holds each refresh's total with today's choices applied, oldest first; each snapshot from then on takes
+ * the latest read at or before it. Earlier snapshots stay as they were.
  */
 export function redrawStrikeHistory(
   snapshots: Array<{ timestamp: string; balanceSats: string }>,
-  parts: StrikePartSnapshot[],
-  current: StrikeBalancePart[],
+  reads: Array<{ timestamp: string; balanceSats: string }>,
 ): Array<{ timestamp: string; balanceSats: string }> {
-  const choices = new Map(current.map((part) => [`${part.kind}:${part.name}`, part.included]))
-  const reads = new Map<string, StrikePartSnapshot[]>()
-  for (const part of parts) {
-    reads.set(part.timestamp, [...(reads.get(part.timestamp) ?? []), part])
-  }
-  const readTimes = [...reads.keys()].sort()
-  let latest: StrikePartSnapshot[] | undefined
+  let latest: string | undefined
   let next = 0
-  return [...snapshots]
-    .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-    .map((snapshot) => {
-      while (next < readTimes.length && (readTimes[next] ?? '') <= snapshot.timestamp) {
-        latest = reads.get(readTimes[next] ?? '')
-        next++
-      }
-      if (!latest) {
-        return snapshot
-      }
-      const counted = latest.filter((part) => choices.get(`${part.kind}:${part.name}`) ?? part.included)
-      const redrawn = sumStoredSats(counted.map((part) => part.balanceSats))
-      return redrawn.isOk() ? { timestamp: snapshot.timestamp, balanceSats: redrawn.unwrap() } : snapshot
-    })
+  return snapshots.map((snapshot) => {
+    while (next < reads.length && (reads[next]?.timestamp ?? '') <= snapshot.timestamp) {
+      latest = reads[next]?.balanceSats
+      next++
+    }
+    return latest === undefined ? snapshot : { timestamp: snapshot.timestamp, balanceSats: latest }
+  })
 }
 
 /**
- * The Stack a "Stack transfer" row moved bitcoin into or out of, from its description ("To Savings",
- * "From Savings"). Null for the main balance's side of the move ("From bitcoin balance", "To your bitcoin
- * balance") and for rows whose description is blank, as in Strike's monthly statements.
+ * Which part a "Stack transfer" row moved bitcoin into or out of, from its description: a Stack ("To Savings",
+ * "From Savings"), the main balance ("From bitcoin balance", "To your bitcoin balance"), or unknown when the
+ * description is blank, as in Strike's monthly statements.
  */
-export function stackOfTransfer(description: string | null): string | null {
-  const match = /^(?:To|From) (.+)$/.exec(description?.trim() ?? '')
-  const name = match?.[1]
-  if (name === undefined || name === 'bitcoin balance' || name === 'your bitcoin balance') {
+export function partOfTransfer(description: string | null): { kind: 'main' } | { kind: 'stack'; name: string } | null {
+  const name = /^(?:To|From) (.+)$/.exec(description?.trim() ?? '')?.[1]
+  if (name === undefined) {
     return null
   }
-  return name
+  return name === 'bitcoin balance' || name === 'your bitcoin balance' ? { kind: 'main' } : { kind: 'stack', name }
 }
 
 /**
- * Imported Strike rows as the balance counts them: the Stack side of each move into or out of a Stack that's
- * left out is dropped, so the main balance's side reads as bitcoin leaving or arriving. Everything else stays,
- * including moves whose Stack the file doesn't name.
+ * Imported Strike rows as the balance counts them. Rows belong to the main balance except the Stack side of a
+ * move, and rows for a part that's left out are dropped, so a move between a counted and a left-out part reads
+ * as bitcoin arriving or leaving. Moves whose part the file doesn't name always stay.
  */
 export function countedStatementRows<T extends { type: string; description: string | null }>(
   rows: T[],
-  leftOutStacks: Set<string>,
+  leftOut: { main: boolean; stacks: Set<string> },
 ): T[] {
   return rows.filter((row) => {
     if (row.type !== 'stack transfer') {
+      return !leftOut.main
+    }
+    const part = partOfTransfer(row.description)
+    if (part === null) {
       return true
     }
-    const stack = stackOfTransfer(row.description)
-    return stack === null || !leftOutStacks.has(stack)
+    return part.kind === 'main' ? !leftOut.main : !leftOut.stacks.has(part.name)
   })
 }
 

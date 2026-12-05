@@ -33,7 +33,7 @@ import {
 
 type ConnectedAccount = RouterOutput['portalProve']['exchanges']['strike']['connect']
 type CheckedBalances = RouterOutput['portalProve']['exchanges']['strike']['check']
-type EarlierBalances = RouterOutput['portalProve']['exchanges']['strike']['balances']
+type EarlierBalances = CheckedBalances['reconnect']
 
 const strikeFormSchema = z.object({
   apiKey: z.string().min(1, 'API Key is required'),
@@ -59,11 +59,6 @@ export function ConnectStrike(): JSX.Element {
   const utils = trpc.useUtils()
   const checkMutation = trpc.portalProve.exchanges.strike.check.useMutation()
   const connectMutation = trpc.portalProve.exchanges.strike.connect.useMutation()
-  // A reconnect starts from the account's earlier choices.
-  const earlierQuery = trpc.portalProve.exchanges.strike.balances.useQuery(
-    { accountId: replaceAccountId ?? '' },
-    { enabled: isReconnect },
-  )
 
   const {
     register,
@@ -99,9 +94,11 @@ export function ConnectStrike(): JSX.Element {
   async function onSubmit(data: StrikeFormData): Promise<void> {
     setStep('checking')
     try {
-      const balances = await checkMutation.mutateAsync({ apiKey: data.apiKey })
-      // A likely duplicate stops at the picker so the warning is seen before anything is saved.
-      if (balances.stacks.length === 0 && (isReconnect || !balances.looksAlreadyConnected)) {
+      const balances = await checkMutation.mutateAsync({ apiKey: data.apiKey, replaceAccountId })
+      // A likely duplicate stops at the picker so the warning is seen before anything is saved, and so does a
+      // reconnect that left the main balance out, so it can be counted again.
+      const leftMainOut = balances.reconnect?.balances.some((row) => row.kind === 'main' && !row.included) ?? false
+      if (balances.stacks.length === 0 && !leftMainOut && (isReconnect || !balances.looksAlreadyConnected)) {
         await connect(data)
         return
       }
@@ -114,8 +111,7 @@ export function ConnectStrike(): JSX.Element {
     }
   }
 
-  // A reconnect waits for the earlier choices so the picker can start from them.
-  if (step === 'checking' || (step === 'choose' && isReconnect && earlierQuery.isLoading)) {
+  if (step === 'checking') {
     return <ExchangeConnecting exchange="strike" />
   }
 
@@ -123,7 +119,7 @@ export function ConnectStrike(): JSX.Element {
     return (
       <ChooseStrikeBalances
         balances={submitted.balances}
-        earlier={earlierQuery.data}
+        earlier={submitted.balances.reconnect}
         isReconnect={isReconnect}
         looksAlreadyConnected={!isReconnect && submitted.balances.looksAlreadyConnected}
         onBack={() => {
@@ -259,13 +255,14 @@ function ChooseStrikeBalances({
   onConnect,
 }: {
   balances: CheckedBalances
-  earlier: EarlierBalances | undefined
+  earlier: EarlierBalances
   isReconnect: boolean
   looksAlreadyConnected: boolean
   onBack: () => void
   onConnect: (selection: StrikeSelection) => void
 }): JSX.Element {
-  const rows = [
+  // A reconnect shows the fresh read with earlier choices carried over, so renamed and unmatched Stacks show as such.
+  const rows = earlier?.balances ?? [
     { kind: 'main' as const, name: '', balanceSats: balances.mainSats },
     ...balances.stacks.map((stack) => ({ kind: 'stack' as const, ...stack })),
   ]

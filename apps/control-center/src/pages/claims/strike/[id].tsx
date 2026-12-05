@@ -87,7 +87,8 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const needsReconnect = needsExchangeReconnect(account)
   const accountDisplayName = account.displayName
   const strikeBalances = balancesQuery.data
-  const hasStacks = strikeBalances?.balances.some((row) => row.kind === 'stack') ?? false
+  // With the main balance left out and no Stack left, this is the only way to count the main balance again.
+  const hasStacks = strikeBalances?.balances.some((row) => row.kind === 'stack' || !row.included) ?? false
   const hasNewStack = strikeBalances?.balances.some((row) => row.isNew || row.isUnresolved) ?? false
 
   function handleReconnect(): void {
@@ -166,13 +167,13 @@ export function StrikeAccountDetailsPage(): JSX.Element {
         toast.error('No Bitcoin transactions found. Upload a CSV exported from Strike.')
         return
       }
-      // A monthly statement lists Stack moves without saying which Stack. That only matters when a Stack is left
-      // out; when every Stack counts, the moves cancel out.
+      // A monthly statement lists Stack moves without saying which Stack. That only matters when a part is left
+      // out; when everything counts, the moves cancel out.
       const hasUnnamedStackMoves = transactions.some(
         (tx) => tx.type === 'stack transfer' && (tx.description ?? '') === '',
       )
-      const leavesStackOut = strikeBalances?.balances.some((row) => row.kind === 'stack' && !row.included) ?? false
-      if (hasUnnamedStackMoves && leavesStackOut) {
+      const leavesPartOut = strikeBalances?.balances.some((row) => !row.included) ?? false
+      if (hasUnnamedStackMoves && leavesPartOut) {
         setStatementToConfirm(transactions)
         return
       }
