@@ -63,27 +63,22 @@ interface RawVerifyConfig {
   downloadsDir?: unknown
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- JSON.parse produces unknown and is validated structurally here.
 function isRawObject(value: unknown): value is RawVerifyConfig {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Nested JSON config field validated structurally here.
 function isRawElectrum(value: unknown): value is RawVerifyElectrum {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- JSON property validated structurally here.
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- JSON property validated structurally here.
 function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean'
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- JSON property validated structurally here.
 function isValidPort(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65_535
 }

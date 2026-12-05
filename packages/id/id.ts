@@ -12,7 +12,6 @@ const generate = customAlphabet(ID_ALPHABET, ID_SIZE)
 /** Generic prefixed ID type */
 export type Id<T extends string> = `${T}_${string}`
 
-// eslint-disable-next-line @typescript-eslint/no-namespace
 export namespace Id {
   export const SIZE = 21
   export const ALPHABET = lowercase + uppercase + numbers
