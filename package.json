@@ -18,8 +18,8 @@
     "format:check": "oxlint --config .oxlintrc.imports.json --deny-warnings . && oxfmt --check .",
     "ladle:build": "ladle build",
     "ladle:serve": "ladle serve",
-    "lint": "oxlint --deny-warnings . && turbo run lint -- --max-warnings=0",
-    "lint:oxlint": "oxlint --deny-warnings .",
+    "lint": "oxlint --deny-warnings --report-unused-disable-directives-severity=error . && turbo run lint -- --max-warnings=0",
+    "lint:oxlint": "oxlint --deny-warnings --report-unused-disable-directives-severity=error .",
     "prepare": "husky install",
     "security:audit": "node .github/scripts/security-audit.mjs",
     "test": "turbo run test && vitest run --root .github/scripts && vitest run --root tools/verify"

@@ -231,8 +231,6 @@ export class Address {
             return 'script'
         }
 
-      // ESlint is stupid here, there is no fallthrough, in fact I can't even add a break statement because TS will report unreachable code
-      // @eslint-disable-next-line no-fallthrough
       case 'bech32':
         switch (this.format.version) {
           case 0:

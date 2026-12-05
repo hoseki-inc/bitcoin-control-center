@@ -187,6 +187,26 @@ it('asks for the value itself, not toFixed, inside formatUsd', async () => {
   })
 })
 
+it('asks for a decimal parser instead of float BTC text times 1e8', async () => {
+  await withTestSetup(async () => {
+    const stdout = lintProbes({
+      'apps/api-sentinel/src/sats-probe.ts': [
+        'export const a = BigInt(Math.round(parseFloat(tx.amountBtc) * 1e8))',
+        'export const b = Math.round(Number(balance.total) * 100_000_000)',
+        'export const c = 1e8 * Number.parseFloat(text)',
+        'export const d = BigInt(Math.round(btcPerShare * shares * 1e8))',
+        'export const e = Math.ceil((yMax + yPad) * 100_000_000)',
+        'export const f = Number(sats) / 1e8',
+      ].join('\n'),
+    })
+    const lines = stdout
+      .split('\n')
+      .filter((line) => line.includes('control-center(no-float-sats)'))
+      .map((line) => line.split(':')[1])
+    expect(lines, stdout).toEqual(['1', '2', '3'])
+  })
+})
+
 // Code outside a feature folder may import only the folder itself, which resolves to its index.ts.
 const featureBoundaryProbes = {
   allowed: {
