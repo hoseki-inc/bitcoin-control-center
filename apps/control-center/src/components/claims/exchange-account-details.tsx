@@ -19,6 +19,8 @@ export interface ExchangeAccountDetailsProps {
   onReconnect: () => void
   onRefresh: () => void
   onDelete: () => void
+  /** Shown beside the Amount label while the account is connected. */
+  amountAction?: ReactNode
   children?: ReactNode
 }
 
@@ -36,6 +38,7 @@ export function ExchangeAccountDetails({
   onReconnect,
   onRefresh,
   onDelete,
+  amountAction,
   children,
 }: ExchangeAccountDetailsProps): JSX.Element {
   const removeConfirm = useDisclosure()
@@ -73,7 +76,7 @@ export function ExchangeAccountDetails({
             {displayName}
           </Text>
           <HStack spacing={1}>
-            <Box w={2} h={2} bg={needsReconnect ? 'warning.600' : 'success.600'} borderRadius="full" />
+            <Box w={2} h={2} bg={needsReconnect ? 'error.500' : 'success.600'} borderRadius="full" />
             <Text textStyle="text/xs" color="neutral.600">
               First Connected
             </Text>
@@ -149,7 +152,9 @@ export function ExchangeAccountDetails({
                       <InfoIcon size={14} aria-hidden="true" />
                     </Box>
                   </Tooltip>
-                ) : null}
+                ) : (
+                  amountAction
+                )}
               </HStack>
               {balance === null ? (
                 <Text textStyle="label/sm" color="neutral.400" fontWeight="medium">
@@ -167,7 +172,7 @@ export function ExchangeAccountDetails({
                 Status
               </Text>
               {needsReconnect ? (
-                <StatusBadge status="warning" label="Expired" w="fit-content" mx="auto" />
+                <StatusBadge status="error" label="Expired" w="fit-content" mx="auto" />
               ) : (
                 <StatusBadge
                   status="success"

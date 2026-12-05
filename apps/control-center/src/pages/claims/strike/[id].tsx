@@ -5,42 +5,42 @@ import {
   HStack,
   Heading,
   Icon,
+  IconButton,
+  Modal,
+  ModalBody,
+  ModalCloseButton,
+  ModalContent,
+  ModalFooter,
+  ModalHeader,
+  ModalOverlay,
   Spinner,
   Stack,
-  Table,
-  Tbody,
-  Td,
   Text,
-  Th,
-  Thead,
-  Tr,
+  Tooltip,
   chakra,
 } from '@chakra-ui/react'
-import { getRecordValue } from '@hoseki/packages/lib'
 import { ErrorBanner } from '@hoseki/packages/ui/design-system'
 import { format } from 'date-fns'
-import { useCallback, useRef, useState } from 'react'
+import { Decimal } from 'decimal.js'
+import { InfoIcon, TriangleAlertIcon } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { ExchangeAccountDetails } from '../../../components/claims/exchange-account-details'
+import { StacksIcon } from '../../../components/claims/strike/new-stack-pulse'
+import {
+  STRIKE_PICKER_DESCRIPTION,
+  STRIKE_PICKER_TITLE,
+  StrikeBalancePicker,
+  useStrikeChoice,
+} from '../../../components/claims/strike/strike-balance-picker'
 import { AccountDetailsSkeleton } from '../../../components/loading/page-skeletons'
-import { parseStrikeCsv } from '../../../lib/strike-csv'
-import { trpc } from '../../../trpc'
+import { type ParsedStrikeTx, parseStrikeCsv } from '../../../lib/strike-csv'
+import { type RouterOutput, trpc } from '../../../trpc'
 import { needsExchangeReconnect } from '../../../utils/exchange-connection-status'
 
-const TX_TYPE_COLORS = {
-  purchase: 'success.600',
-  receive: 'success.600',
-  send: 'error.600',
-  sale: 'error.600',
-} satisfies Record<string, string>
-
-const TX_TYPE_LABELS = {
-  purchase: 'Purchase',
-  receive: 'Receive',
-  send: 'Send',
-  sale: 'Sale',
-} satisfies Record<string, string>
+/** Rows per import request, well under Sentinel's 1 MB request limit at about 250 bytes a row. */
+const IMPORT_BATCH_SIZE = 1000
 
 export function StrikeAccountDetailsPage(): JSX.Element {
   const { accountId } = useParams<{ accountId: string }>()
@@ -50,23 +50,28 @@ export function StrikeAccountDetailsPage(): JSX.Element {
   const [isDeleting, setIsDeleting] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
-  const [selectedMonth, setSelectedMonth] = useState<string | null>(null)
+  const [isChoosingStacks, setIsChoosingStacks] = useState(false)
+  const [statementToConfirm, setStatementToConfirm] = useState<ParsedStrikeTx[] | null>(null)
+  const [isStacksTooltipOpen, setIsStacksTooltipOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const listQuery = trpc.portalProve.exchanges.strike.list.useQuery()
+  const balancesQuery = trpc.portalProve.exchanges.strike.balances.useQuery(
+    { accountId: accountId ?? '' },
+    { enabled: accountId != null && accountId !== '' },
+  )
   const refreshMutation = trpc.portalProve.exchanges.refreshBalance.useMutation()
   const deleteMutation = trpc.portalProve.exchanges.delete.useMutation()
   const importMutation = trpc.portalProve.exchanges.strike.importStatement.useMutation()
   const deleteMonthMutation = trpc.portalProve.exchanges.strike.deleteStatementMonth.useMutation()
 
-  const monthsQuery = trpc.portalProve.exchanges.strike.listStatementMonths.useQuery(
+  const gapQuery = trpc.portalProve.exchanges.strike.historyGap.useQuery(
     { accountId: accountId ?? '' },
     { enabled: accountId != null && accountId !== '' },
   )
-
-  const txQuery = trpc.portalProve.exchanges.strike.listStatementTransactions.useQuery(
-    { accountId: accountId ?? '', statementMonth: selectedMonth ?? undefined },
-    { enabled: accountId != null && accountId !== '' && selectedMonth != null && selectedMonth !== '' },
+  const monthsQuery = trpc.portalProve.exchanges.strike.listStatementMonths.useQuery(
+    { accountId: accountId ?? '' },
+    { enabled: accountId != null && accountId !== '' },
   )
 
   if (listQuery.isLoading) {
@@ -81,6 +86,10 @@ export function StrikeAccountDetailsPage(): JSX.Element {
 
   const needsReconnect = needsExchangeReconnect(account)
   const accountDisplayName = account.displayName
+  const strikeBalances = balancesQuery.data
+  // With the main balance left out and no Stack left, this is the only way to count the main balance again.
+  const hasStacks = strikeBalances?.balances.some((row) => row.kind === 'stack' || !row.included) ?? false
+  const hasNewStack = strikeBalances?.balances.some((row) => row.isNew || row.isUnresolved) ?? false
 
   function handleReconnect(): void {
     if (accountId == null || accountId === '') {
@@ -102,7 +111,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
     setIsRefreshing(true)
     try {
       await refreshMutation.mutateAsync({ accountId })
-      await utils.portalProve.exchanges.strike.list.invalidate()
+      await utils.portalProve.exchanges.strike.invalidate()
       await utils.portalProve.exchanges.list.invalidate()
       await utils.portalProve.portfolio.invalidate()
       toast.success('Balance refreshed')
@@ -158,20 +167,50 @@ export function StrikeAccountDetailsPage(): JSX.Element {
         toast.error('No Bitcoin transactions found. Upload a CSV exported from Strike.')
         return
       }
+      // A monthly statement lists Stack moves without saying which Stack. That only matters when a part is left
+      // out; when everything counts, the moves cancel out.
+      const hasUnnamedStackMoves = transactions.some(
+        (tx) => tx.type === 'stack transfer' && (tx.description ?? '') === '',
+      )
+      const leavesPartOut = strikeBalances?.balances.some((row) => !row.included) ?? false
+      if (hasUnnamedStackMoves && leavesPartOut) {
+        setStatementToConfirm(transactions)
+        return
+      }
+      await importRows(transactions)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to import statement'
+      toast.error(message)
+    } finally {
+      setIsImporting(false)
+    }
+  }
 
-      const result = await importMutation.mutateAsync({ accountId, transactions })
-      await monthsQuery.refetch()
-      if (selectedMonth != null && selectedMonth !== '') {
-        await txQuery.refetch()
+  async function importRows(transactions: ParsedStrikeTx[]): Promise<void> {
+    if (accountId == null || accountId === '') {
+      return
+    }
+    setIsImporting(true)
+    try {
+      // Sentinel caps a request at 1 MB, and an activity export can hold years of rows.
+      let imported = 0
+      let skipped = 0
+      for (let start = 0; start < transactions.length; start += IMPORT_BATCH_SIZE) {
+        const batch = transactions.slice(start, start + IMPORT_BATCH_SIZE)
+        const result = await importMutation.mutateAsync({ accountId, transactions: batch })
+        imported += result.imported
+        skipped += result.skipped
       }
 
       toast.success(
-        `Imported ${result.imported} transactions${result.skipped > 0 ? ` (${result.skipped} duplicates skipped)` : ''}`,
+        `Imported ${imported} transaction${imported === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} duplicates skipped)` : ''}`,
       )
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to import statement'
       toast.error(message)
     } finally {
+      // Batches that landed before an error stay; importing the file again skips them.
+      await Promise.all([monthsQuery.refetch(), gapQuery.refetch()])
       setIsImporting(false)
     }
   }
@@ -182,10 +221,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
     }
     try {
       await deleteMonthMutation.mutateAsync({ accountId, statementMonth: month })
-      await monthsQuery.refetch()
-      if (selectedMonth === month) {
-        setSelectedMonth(null)
-      }
+      await Promise.all([monthsQuery.refetch(), gapQuery.refetch()])
       toast.success(`Removed ${formatMonth(month)} statement`)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to delete statement'
@@ -210,17 +246,75 @@ export function StrikeAccountDetailsPage(): JSX.Element {
       onDelete={() => {
         void handleDelete()
       }}
+      amountAction={
+        hasStacks ? (
+          // Closing the window puts focus back on this button; show the tooltip then only for keyboard focus.
+          <Tooltip label="Choose Stacks" hasArrow isOpen={isStacksTooltipOpen}>
+            <IconButton
+              aria-label="Choose Stacks"
+              icon={<StacksIcon hasNewStack={hasNewStack} />}
+              size="xs"
+              h="20px"
+              minW="20px"
+              variant="ghost"
+              color="neutral.500"
+              onMouseEnter={() => {
+                setIsStacksTooltipOpen(true)
+              }}
+              onMouseLeave={() => {
+                setIsStacksTooltipOpen(false)
+              }}
+              onFocus={(event) => {
+                setIsStacksTooltipOpen(event.currentTarget.matches(':focus-visible'))
+              }}
+              onBlur={() => {
+                setIsStacksTooltipOpen(false)
+              }}
+              onClick={() => {
+                setIsStacksTooltipOpen(false)
+                setIsChoosingStacks(true)
+              }}
+            />
+          </Tooltip>
+        ) : null
+      }
     >
       <hr />
 
       <Box maxW="640px" mx="auto" w="100%">
-        <Heading textStyle="text/lg" fontWeight="semibold" mb={1}>
-          Account Statements
+        <Heading textStyle="text/lg" fontWeight="semibold" mb={3}>
+          Import Strike Activity
         </Heading>
-        <Text textStyle="text/xs" color="neutral.500" mb={4}>
-          Import your Strike statements as CSV files to add transaction detail. Any data imported here will appear on
-          your Bitcoin Control Center statements.
-        </Text>
+        <HStack align="start" spacing={1.5} mb={4} px={3} py={2} bg="neutral.50" borderRadius="md" color="neutral.500">
+          <Box as="span" mt="3px" flexShrink={0}>
+            <InfoIcon size={12} aria-hidden />
+          </Box>
+          <Text textStyle="text/xs">
+            Using Stacks? Import the activity export from your Strike dashboard for accurate portfolio history.
+          </Text>
+        </HStack>
+
+        {gapQuery.data && (
+          <HStack
+            align="start"
+            spacing={1.5}
+            mb={4}
+            px={3}
+            py={2}
+            bg="warning.50"
+            borderRadius="md"
+            color="warning.800"
+          >
+            <Box as="span" mt="3px" flexShrink={0}>
+              <TriangleAlertIcon size={12} aria-hidden />
+            </Box>
+            <Text textStyle="text/xs">
+              Your imported history is off from your balance by {formatBtc(gapQuery.data.gapSats)}
+              {gapQuery.data.stackMoves ? ' because of Stack moves' : ''}. Import the activity export from the Activity
+              screen in your Strike dashboard to {gapQuery.data.stackMoves ? 'fix it' : 'fill the gaps'}.
+            </Text>
+          </HStack>
+        )}
 
         {/* CSV Drop Zone */}
         <CsvDropZone
@@ -233,7 +327,7 @@ export function StrikeAccountDetailsPage(): JSX.Element {
           }}
         />
 
-        {/* Imported Months */}
+        {/* Imported months, one line each: a statement is hundreds of rows for anyone buying often. */}
         {monthsQuery.data && monthsQuery.data.length > 0 && (
           <Box mt={6}>
             <Text textStyle="label/sm" fontWeight="semibold" mb={2}>
@@ -242,40 +336,28 @@ export function StrikeAccountDetailsPage(): JSX.Element {
             <Stack spacing={2}>
               {monthsQuery.data.map((month) => (
                 <Flex
-                  key={month}
+                  key={month.statementMonth}
                   align="center"
-                  justify="space-between"
+                  gap={3}
                   px={4}
                   py={2.5}
                   borderWidth="1px"
-                  borderColor={selectedMonth === month ? 'neutral.900' : 'neutral.200'}
+                  borderColor="neutral.200"
                   borderRadius="md"
-                  cursor="pointer"
-                  bg={selectedMonth === month ? 'neutral.50' : 'shades.0'}
-                  _hover={{ borderColor: 'neutral.400' }}
-                  transition="all 0.15s ease"
                 >
-                  <Text
-                    as="button"
-                    type="button"
-                    flex={1}
-                    textAlign="left"
-                    textStyle="text/sm"
-                    fontWeight="medium"
-                    aria-pressed={selectedMonth === month}
-                    onClick={() => {
-                      setSelectedMonth(selectedMonth === month ? null : month)
-                    }}
-                  >
-                    {formatMonth(month)}
+                  <Text textStyle="text/sm" fontWeight="medium" flex={1}>
+                    {formatMonth(month.statementMonth)}
+                  </Text>
+                  <Text textStyle="text/sm" color="neutral.500" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {month.transactions} transaction{month.transactions === 1 ? '' : 's'} ·{' '}
+                    {formatNetBtc(month.netSats)} net
                   </Text>
                   <Button
                     size="xs"
                     variant="ghost"
                     color="error.500"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void handleDeleteMonth(month)
+                    onClick={() => {
+                      void handleDeleteMonth(month.statementMonth)
                     }}
                   >
                     Remove
@@ -285,84 +367,147 @@ export function StrikeAccountDetailsPage(): JSX.Element {
             </Stack>
           </Box>
         )}
-
-        {/* Transaction Table */}
-        {selectedMonth != null && selectedMonth !== '' && txQuery.data && txQuery.data.length > 0 && (
-          <Box mt={4}>
-            <Text textStyle="label/sm" fontWeight="semibold" mb={2}>
-              {formatMonth(selectedMonth)} — {txQuery.data.length} transaction{txQuery.data.length !== 1 ? 's' : ''}
-            </Text>
-            <Box borderWidth="1px" borderColor="neutral.200" borderRadius="md" overflow="hidden">
-              <Box overflowX="auto">
-                <Table size="sm">
-                  <Thead>
-                    <Tr>
-                      <Th>Date</Th>
-                      <Th>Type</Th>
-                      <Th isNumeric>BTC</Th>
-                      <Th isNumeric>USD</Th>
-                      <Th isNumeric>Rate</Th>
-                      <Th>Description</Th>
-                    </Tr>
-                  </Thead>
-                  <Tbody>
-                    {txQuery.data.map((tx) => (
-                      <Tr key={tx.id}>
-                        <Td>
-                          <Text textStyle="text/xs" whiteSpace="nowrap">
-                            {format(new Date(tx.transactedAt), 'MMM d, HH:mm')}
-                          </Text>
-                        </Td>
-                        <Td>
-                          <Text
-                            textStyle="text/xs"
-                            fontWeight="medium"
-                            color={getRecordValue(TX_TYPE_COLORS, tx.type) ?? 'neutral.600'}
-                          >
-                            {getRecordValue(TX_TYPE_LABELS, tx.type) ?? tx.type}
-                          </Text>
-                        </Td>
-                        <Td isNumeric>
-                          <Text textStyle="text/xs" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {formatBtcAmount(tx.amountBtc)}
-                          </Text>
-                        </Td>
-                        <Td isNumeric>
-                          <Text textStyle="text/xs" color="neutral.500" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {tx.amountUsd != null && tx.amountUsd !== ''
-                              ? `$${Math.abs(Number(tx.amountUsd)).toFixed(2)}`
-                              : '—'}
-                          </Text>
-                        </Td>
-                        <Td isNumeric>
-                          <Text textStyle="text/xs" color="neutral.500">
-                            {tx.exchangeRate != null && tx.exchangeRate !== ''
-                              ? `$${Number(tx.exchangeRate).toLocaleString()}`
-                              : '—'}
-                          </Text>
-                        </Td>
-                        <Td>
-                          <Text textStyle="text/xs" color="neutral.500" maxW="200px" isTruncated>
-                            {(tx.description != null && tx.description !== '') ||
-                            (tx.txHash != null && tx.txHash !== '')
-                              ? truncateHash(tx.txHash)
-                              : '—'}
-                          </Text>
-                        </Td>
-                      </Tr>
-                    ))}
-                  </Tbody>
-                </Table>
-              </Box>
-            </Box>
-          </Box>
-        )}
-
-        {selectedMonth != null && selectedMonth !== '' && txQuery.isLoading && (
-          <Spinner mt={4} display="block" mx="auto" />
-        )}
       </Box>
+
+      <Modal
+        isOpen={statementToConfirm !== null}
+        onClose={() => {
+          setStatementToConfirm(null)
+        }}
+        isCentered
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ModalHeader textStyle="text/lg">This looks like a monthly statement</ModalHeader>
+          <ModalCloseButton />
+          <ModalBody>
+            <Text textStyle="text/sm" color="neutral.600">
+              Monthly statements don&apos;t show which Stack each move belongs to. For accurate Stacks reporting, import
+              the activity export from the Activity screen in your Strike dashboard.
+            </Text>
+          </ModalBody>
+          <ModalFooter gap={2}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setStatementToConfirm(null)
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => {
+                const rows = statementToConfirm
+                setStatementToConfirm(null)
+                if (rows) {
+                  void importRows(rows)
+                }
+              }}
+            >
+              Import Anyway
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
+
+      <Modal
+        isOpen={isChoosingStacks}
+        onClose={() => {
+          setIsChoosingStacks(false)
+        }}
+        size="lg"
+        isCentered
+      >
+        <ModalOverlay />
+        {isChoosingStacks && strikeBalances && (
+          <ChooseStacksModalContent
+            accountId={account.id}
+            earlier={strikeBalances}
+            onClose={() => {
+              setIsChoosingStacks(false)
+            }}
+          />
+        )}
+      </Modal>
     </ExchangeAccountDetails>
+  )
+}
+
+/** The connect step's picker, starting from the account's current choices; Save applies them. */
+function ChooseStacksModalContent({
+  accountId,
+  earlier,
+  onClose,
+}: {
+  accountId: string
+  earlier: RouterOutput['portalProve']['exchanges']['strike']['balances']
+  onClose: () => void
+}): JSX.Element {
+  const utils = trpc.useUtils()
+  const setSelection = trpc.portalProve.exchanges.strike.setSelection.useMutation()
+  const markStacksSeen = trpc.portalProve.exchanges.strike.markStacksSeen.useMutation()
+  // Keep the rows as they were on opening, so new Stacks stay tagged while the window is open.
+  const [balances] = useState(earlier.balances)
+  const choice = useStrikeChoice(balances, earlier)
+  const hasNewStack = balances.some((row) => row.isNew || row.isUnresolved)
+  const markSeen = markStacksSeen.mutate
+
+  // Opening the window counts as seeing the new Stacks, so the notice goes away everywhere.
+  useEffect(() => {
+    if (hasNewStack) {
+      markSeen(
+        { accountId },
+        {
+          onSuccess: () => {
+            void utils.portalProve.exchanges.strike.newStacks.invalidate()
+            void utils.portalProve.exchanges.strike.balances.invalidate({ accountId })
+          },
+        },
+      )
+    }
+  }, [accountId, hasNewStack, markSeen, utils])
+
+  async function save(): Promise<void> {
+    try {
+      await setSelection.mutateAsync({ accountId, selection: choice.selection() })
+      await Promise.all([
+        utils.portalProve.exchanges.strike.invalidate(),
+        utils.portalProve.exchanges.list.invalidate(),
+        utils.portalProve.portfolio.invalidate(),
+      ])
+      onClose()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Couldn't save your choices")
+    }
+  }
+
+  return (
+    <ModalContent>
+      <ModalHeader textStyle="text/lg">{STRIKE_PICKER_TITLE}</ModalHeader>
+      <ModalCloseButton />
+      <ModalBody>
+        <Stack gap={5}>
+          <Text textStyle="text/sm" color="neutral.600">
+            {STRIKE_PICKER_DESCRIPTION}
+          </Text>
+          <StrikeBalancePicker balances={balances} choice={choice} />
+        </Stack>
+      </ModalBody>
+      <ModalFooter gap={2}>
+        <Button variant="outline" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          isDisabled={choice.included.size === 0}
+          isLoading={setSelection.isLoading}
+          onClick={() => {
+            void save()
+          }}
+        >
+          Save
+        </Button>
+      </ModalFooter>
+    </ModalContent>
   )
 }
 
@@ -455,7 +600,7 @@ function CsvDropZone({
               Drop Strike CSV here or click to browse
             </Text>
             <Text as="span" textStyle="text/xs" color="neutral.400" mt={0.5}>
-              In Strike, open Documents, pick a statement, then ⋯ → Export as CSV. CSV files only.
+              CSV files only.
             </Text>
           </>
         )}
@@ -483,17 +628,11 @@ function formatMonth(yyyymm: string): string {
   return format(date, 'MMMM yyyy')
 }
 
-function formatBtcAmount(amount: string): string {
-  const num = Number(amount)
-  return num >= 0 ? `+${num.toFixed(8)}` : num.toFixed(8)
+function formatNetBtc(sats: string): string {
+  const btc = new Decimal(sats).div(100_000_000).toFixed(8)
+  return sats.startsWith('-') ? `−₿${btc.slice(1)}` : `+₿${btc}`
 }
 
-function truncateHash(hash: string | null): string {
-  if (hash == null || hash === '') {
-    return ''
-  }
-  if (hash.length <= 16) {
-    return hash
-  }
-  return `${hash.slice(0, 8)}...${hash.slice(-8)}`
+function formatBtc(sats: string): string {
+  return `₿${new Decimal(sats).abs().div(100_000_000).toFixed(8)}`
 }

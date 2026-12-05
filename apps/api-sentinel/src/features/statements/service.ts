@@ -8,16 +8,16 @@ import type { Result } from '@hoseki/packages/result'
 import { type StatementQuoteCurrency, StatementQuoteCurrencySchema } from '@hoseki/packages/schemas/statement-quote'
 import { isUsableTimezone } from '@hoseki/packages/schemas/timezone'
 import Decimal from 'decimal.js'
-import { and, asc, desc, eq, inArray, isNull, max, ne, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull, max, ne, sql } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import type { Logger } from 'pino'
 import { z } from 'zod'
 import type { SentinelDb } from '../../db/drizzle'
-import { accounts, challenges, exchangeBalanceSnapshots, settings, statementCounter, statements } from '../../db/schema'
+import { accounts, challenges, settings, statementCounter, statements } from '../../db/schema'
 import { parseDbTimestamp } from '../../db/timestamp'
 import type { DailyRates } from '../../features/price'
 import { type DailyRatesService, MIN_MEMPOOL_PRICE_DATE } from '../../features/price'
-import { type ExchangeService, describeSafeProviderFailure, parseStoredBalanceSats } from '../exchanges'
+import { type ExchangeService, describeSafeProviderFailure } from '../exchanges'
 import { toTransactionEntries } from './entries'
 import { type AccountHistory, collectAccountHistory } from './history'
 import { type Sleep, lookupTransactions } from './lookup'
@@ -649,7 +649,7 @@ export class StatementService {
           const label = exchangeStatementName(account)
 
           // Check for imported statement transactions — aggregate to daily net in/out
-          const stmtTxs = await this.exchangeService.listStatementTransactions(account.id)
+          const stmtTxs = await this.exchangeService.listCountedStatementTransactions(account.id)
           if (stmtTxs.length > 0) {
             const dailyAgg = new Map<string, { netIn: bigint; netOut: bigint; date: Date }>()
             for (const tx of stmtTxs) {
@@ -703,7 +703,7 @@ export class StatementService {
             )
           } else {
             // Fall back to snapshot deltas
-            const snapshots = await this.getExchangeSnapshots(account.id)
+            const snapshots = await this.exchangeService.listBalanceSnapshots(account.id)
 
             const dailyBalances = new Map<string, { balance: bigint; date: Date }>()
             for (const snapshot of snapshots) {
@@ -798,15 +798,6 @@ export class StatementService {
     return new Map(
       rows.flatMap(({ accountId, completedAt }) => (completedAt === null ? [] : [[accountId, new Date(completedAt)]])),
     )
-  }
-
-  private async getExchangeSnapshots(accountId: string): Promise<Array<{ balance_sats: string; timestamp: string }>> {
-    const rows = await this.db
-      .select({ balance_sats: exchangeBalanceSnapshots.balanceSats, timestamp: exchangeBalanceSnapshots.timestamp })
-      .from(exchangeBalanceSnapshots)
-      .where(eq(exchangeBalanceSnapshots.accountId, accountId))
-      .orderBy(asc(exchangeBalanceSnapshots.timestamp))
-    return rows.filter((row) => parseStoredBalanceSats(row.balance_sats) !== null)
   }
 
   /** The source a new statement records: Electrum if chosen, otherwise the configured mempool. */

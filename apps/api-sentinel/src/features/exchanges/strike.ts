@@ -7,18 +7,28 @@ import { type ValidatedSats, parseBtcBalanceSats } from './amounts'
 
 const REQUEST_TIMEOUT_MS = 30_000
 
+// Strike deprecated `total` for `current` in July 2024; older responses may only have `total`.
+// Funds in Stacks are not part of `current` or any other top-level property.
 const StrikeBalanceSchema = z.array(
   z.object({
     currency: z.string(),
-    total: z.string(),
-    available: z.string(),
+    current: z.string().optional(),
+    total: z.string().optional(),
+    stacks: z.array(z.object({ name: z.string(), amount: z.string() })).optional(),
   }),
 )
 
-export interface StrikeBalance {
-  currency: string
-  total: string
-  available: string
+type StrikeBalance = z.infer<typeof StrikeBalanceSchema>[number]
+
+export interface StrikeStack {
+  name: string
+  balanceSats: ValidatedSats
+}
+
+/** The BTC held on Strike: the main bitcoin balance and each open Stack. */
+export interface StrikeBalances {
+  mainSats: ValidatedSats
+  stacks: StrikeStack[]
 }
 
 export class StrikeApiError extends Error {
@@ -81,34 +91,35 @@ async function fetchStrikeBalances(apiKey: string): Promise<Result<StrikeBalance
   return Ok(parsed.unwrap())
 }
 
-export const getStrikeBtcBalance = asyncFn(
-  async (apiKey: string, logger: Logger): Promise<Result<ValidatedSats, Error>> => {
+/** Reads the main BTC balance and each open Stack, or null when the response has no BTC entry. */
+export const getStrikeBalances = asyncFn(
+  async (apiKey: string, logger: Logger): Promise<Result<StrikeBalances | null, Error>> => {
     const balances = await fetchStrikeBalances(apiKey)
     if (balances.isErr()) {
       return Err(balances.unwrapErr())
     }
 
-    const btcBalance = balances.unwrap().find((b) => b.currency === 'BTC')
-    if (!btcBalance) {
-      return Err(new Error('No BTC balance found in Strike account'))
+    const btc = balances.unwrap().find((balance) => balance.currency === 'BTC')
+    if (!btc) {
+      return Ok(null)
     }
-
-    const sats = parseBtcBalanceSats(btcBalance.total)
-    if (sats.isErr()) {
-      return Err(sats.unwrapErr())
+    const main = btc.current ?? btc.total
+    if (main === undefined) {
+      return Err(new StrikeResponseError())
     }
-    logger.debug({ sats: sats.unwrap() }, 'Fetched Strike BTC balance')
-    return Ok(sats.unwrap())
-  },
-)
-
-export const validateStrikeApiKey = asyncFn(
-  async (apiKey: string, logger: Logger): Promise<Result<StrikeBalance[], Error>> => {
-    const balances = await fetchStrikeBalances(apiKey)
-    if (balances.isErr()) {
-      return Err(balances.unwrapErr())
+    const mainSats = parseBtcBalanceSats(main)
+    if (mainSats.isErr()) {
+      return Err(mainSats.unwrapErr())
     }
-    logger.info('Strike API key validated successfully')
-    return Ok(balances.unwrap())
+    const stacks: StrikeStack[] = []
+    for (const stack of btc.stacks ?? []) {
+      const sats = parseBtcBalanceSats(stack.amount)
+      if (sats.isErr()) {
+        return Err(sats.unwrapErr())
+      }
+      stacks.push({ name: stack.name, balanceSats: sats.unwrap() })
+    }
+    logger.debug({ sats: mainSats.unwrap(), stackCount: stacks.length }, 'Fetched Strike BTC balances')
+    return Ok({ mainSats: mainSats.unwrap(), stacks })
   },
 )

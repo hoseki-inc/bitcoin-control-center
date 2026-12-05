@@ -1,4 +1,7 @@
 import {
+  Alert,
+  AlertDescription,
+  AlertIcon,
   Box,
   Button,
   Flex,
@@ -20,8 +23,17 @@ import { z } from 'zod'
 import { parseNavigationState } from '../../../lib/navigation-state'
 import { type RouterOutput, trpc } from '../../../trpc'
 import { ExchangeConnected, ExchangeConnecting } from '../exchange-connection'
+import {
+  STRIKE_PICKER_DESCRIPTION,
+  STRIKE_PICKER_TITLE,
+  StrikeBalancePicker,
+  type StrikeSelection,
+  useStrikeChoice,
+} from './strike-balance-picker'
 
 type ConnectedAccount = RouterOutput['portalProve']['exchanges']['strike']['connect']
+type CheckedBalances = RouterOutput['portalProve']['exchanges']['strike']['check']
+type EarlierBalances = CheckedBalances['reconnect']
 
 const strikeFormSchema = z.object({
   apiKey: z.string().min(1, 'API Key is required'),
@@ -30,7 +42,8 @@ const strikeFormSchema = z.object({
 
 type StrikeFormData = z.infer<typeof strikeFormSchema>
 
-type Step = 'form' | 'loading' | 'success'
+// The key is checked before anything is saved, so someone can choose Stacks first.
+type Step = 'form' | 'checking' | 'choose' | 'loading' | 'success'
 
 export function ConnectStrike(): JSX.Element {
   const navigate = useNavigate()
@@ -41,8 +54,10 @@ export function ConnectStrike(): JSX.Element {
   const isReconnect = Boolean(replaceAccountId)
   const [step, setStep] = useState<Step>('form')
   const [connectedAccount, setConnectedAccount] = useState<ConnectedAccount | null>(null)
+  const [submitted, setSubmitted] = useState<{ form: StrikeFormData; balances: CheckedBalances } | null>(null)
 
   const utils = trpc.useUtils()
+  const checkMutation = trpc.portalProve.exchanges.strike.check.useMutation()
   const connectMutation = trpc.portalProve.exchanges.strike.connect.useMutation()
 
   const {
@@ -54,24 +69,67 @@ export function ConnectStrike(): JSX.Element {
     defaultValues: { apiKey: '', displayName: routeState?.displayName ?? '' },
   })
 
-  async function onSubmit(data: StrikeFormData): Promise<void> {
+  async function connect(data: StrikeFormData, selection?: StrikeSelection): Promise<void> {
     setStep('loading')
     try {
       const account = await connectMutation.mutateAsync({
         apiKey: data.apiKey,
         displayName: data.displayName,
         replaceAccountId,
+        selection,
       })
       setConnectedAccount(account)
       setStep('success')
       // Invalidate cached control center data so charts refresh with new exchange data
       void utils.portalProve.portfolio.getData.invalidate()
       void utils.portalProve.exchanges.list.invalidate()
+      void utils.portalProve.exchanges.strike.invalidate()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to connect Strike account'
+      toast.error(message)
+      setStep(selection ? 'choose' : 'form')
+    }
+  }
+
+  async function onSubmit(data: StrikeFormData): Promise<void> {
+    setStep('checking')
+    try {
+      const balances = await checkMutation.mutateAsync({ apiKey: data.apiKey, replaceAccountId })
+      // A likely duplicate stops at the picker so the warning is seen before anything is saved, and so does a
+      // reconnect that left the main balance out, so it can be counted again.
+      const leftMainOut = balances.reconnect?.balances.some((row) => row.kind === 'main' && !row.included) ?? false
+      if (balances.stacks.length === 0 && !leftMainOut && (isReconnect || !balances.looksAlreadyConnected)) {
+        await connect(data)
+        return
+      }
+      setSubmitted({ form: data, balances })
+      setStep('choose')
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to connect Strike account'
       toast.error(message)
       setStep('form')
     }
+  }
+
+  if (step === 'checking') {
+    return <ExchangeConnecting exchange="strike" />
+  }
+
+  if (step === 'choose' && submitted) {
+    return (
+      <ChooseStrikeBalances
+        balances={submitted.balances}
+        earlier={submitted.balances.reconnect}
+        isReconnect={isReconnect}
+        looksAlreadyConnected={!isReconnect && submitted.balances.looksAlreadyConnected}
+        onBack={() => {
+          setStep('form')
+        }}
+        onConnect={(selection) => {
+          void connect(submitted.form, selection)
+        }}
+      />
+    )
   }
 
   if (step === 'loading') {
@@ -181,9 +239,74 @@ export function ConnectStrike(): JSX.Element {
               Cancel
             </Button>
           }
-          rightButton={<Button type="submit">{isReconnect ? 'Reconnect Account' : 'Connect Account'}</Button>}
+          rightButton={<Button type="submit">Continue</Button>}
         />
       </form>
+    </ClaimConnectionWrapper>
+  )
+}
+
+function ChooseStrikeBalances({
+  balances,
+  earlier,
+  isReconnect,
+  looksAlreadyConnected,
+  onBack,
+  onConnect,
+}: {
+  balances: CheckedBalances
+  earlier: EarlierBalances
+  isReconnect: boolean
+  looksAlreadyConnected: boolean
+  onBack: () => void
+  onConnect: (selection: StrikeSelection) => void
+}): JSX.Element {
+  // A reconnect shows the fresh read with earlier choices carried over, so renamed and unmatched Stacks show as such.
+  const rows = earlier?.balances ?? [
+    { kind: 'main' as const, name: '', balanceSats: balances.mainSats },
+    ...balances.stacks.map((stack) => ({ kind: 'stack' as const, ...stack })),
+  ]
+  const choice = useStrikeChoice(rows, earlier)
+
+  return (
+    <ClaimConnectionWrapper>
+      <Stack gap={6} pt={8} pb={WizardFooter.padding}>
+        <Flex align="center" gap={3}>
+          <img src="/images/exchanges/strike-icon.svg" alt="Strike" style={{ height: '32px' }} />
+          <Heading as="h1" textStyle="text/2xl" fontWeight="medium" color="neutral.900">
+            {STRIKE_PICKER_TITLE}
+          </Heading>
+        </Flex>
+        <Text textStyle="text/md" color="neutral.600">
+          {STRIKE_PICKER_DESCRIPTION}
+        </Text>
+        {looksAlreadyConnected && (
+          <Alert status="warning" borderRadius="md">
+            <AlertIcon />
+            <AlertDescription textStyle="text/sm">
+              This looks like a Strike account you&apos;ve already connected.
+            </AlertDescription>
+          </Alert>
+        )}
+        <StrikeBalancePicker balances={rows} choice={choice} />
+      </Stack>
+      <WizardFooter
+        leftButton={
+          <Button variant="outline" onClick={onBack}>
+            Back
+          </Button>
+        }
+        rightButton={
+          <Button
+            isDisabled={choice.included.size === 0}
+            onClick={() => {
+              onConnect(choice.selection())
+            }}
+          >
+            {isReconnect ? 'Reconnect Account' : 'Connect Account'}
+          </Button>
+        }
+      />
     </ClaimConnectionWrapper>
   )
 }

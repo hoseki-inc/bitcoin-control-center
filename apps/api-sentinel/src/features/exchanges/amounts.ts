@@ -73,6 +73,19 @@ export function parseBtcBalanceSats(raw: string): Result<ValidatedSats, InvalidP
 
 export const ZERO_VALIDATED_SATS: ValidatedSats = parseBtcBalanceSats('0').expect('0 is a valid satoshi amount')
 
+/** Adds satoshi amounts that were validated before they were stored. */
+export function sumStoredSats(values: readonly string[]): Result<ValidatedSats, InvalidProviderAmountError> {
+  let total = 0n
+  for (const value of values) {
+    if (parseStoredBalanceSats(value) === null) {
+      return Err(new InvalidProviderAmountError())
+    }
+    total += BigInt(value)
+  }
+  const formatted = total.toString()
+  return isValidatedSats(formatted) ? Ok(formatted) : Err(new InvalidProviderAmountError())
+}
+
 export function parseSignedBtcAmountToSats(raw: string): Result<bigint, InvalidProviderAmountError> {
   const parsed = parseStrictBtcDecimal(raw)
   if (parsed.isErr()) {
@@ -102,6 +115,11 @@ export function parseStoredBalanceSats(raw: string | null): string | null {
     return null
   }
   return raw
+}
+
+/** A stored satoshi amount, already validated when it was saved, as a number to compute with. */
+export function storedSatsToBigInt(raw: string): Result<bigint, InvalidProviderAmountError> {
+  return parseStoredBalanceSats(raw) === null ? Err(new InvalidProviderAmountError()) : Ok(BigInt(raw))
 }
 
 export function isHeaderSafeApiKey(value: string): boolean {

@@ -57,6 +57,13 @@ function toRefreshTrpcError(error: Error): TRPCError {
   })
 }
 
+const strikeSelectionInput = z.object({
+  includeMain: z.boolean(),
+  includedStacks: z.array(z.string()),
+  excludedStacks: z.array(z.string()),
+  includeNewStacks: z.boolean(),
+})
+
 async function runSanitizedConnect<T>(
   provider: SupportedExchange,
   logger: Logger,
@@ -132,12 +139,21 @@ export const exchangesRouter = router({
   }),
 
   strike: router({
+    check: protectedProcedure
+      .input(z.object({ apiKey: z.string().min(1), replaceAccountId: z.string().optional() }))
+      .mutation(async ({ ctx, input }) => {
+        return runSanitizedConnect('strike', ctx.app.logger, () =>
+          ctx.app.exchangeService.checkStrike(input.apiKey, input.replaceAccountId),
+        )
+      }),
+
     connect: protectedProcedure
       .input(
         z.object({
           apiKey: z.string().min(1),
           displayName: z.string().optional(),
           replaceAccountId: z.string().optional(),
+          selection: strikeSelectionInput.optional(),
         }),
       )
       .mutation(async ({ ctx, input }) => {
@@ -147,6 +163,29 @@ export const exchangesRouter = router({
     list: protectedProcedure.query(async ({ ctx }) => {
       const accounts = await ctx.app.exchangeService.listAccounts('strike')
       return accounts.map(exchangeAccountToDto)
+    }),
+
+    balances: protectedProcedure.input(z.object({ accountId: z.string() })).query(async ({ ctx, input }) => {
+      return runSanitizedRefresh(ctx.app.logger, async () =>
+        ctx.app.exchangeService.listStrikeBalances(input.accountId),
+      )
+    }),
+
+    setSelection: protectedProcedure
+      .input(z.object({ accountId: z.string(), selection: strikeSelectionInput }))
+      .mutation(async ({ ctx, input }) => {
+        const account = await runSanitizedRefresh(ctx.app.logger, () =>
+          ctx.app.exchangeService.setStrikeSelection(input.accountId, input.selection),
+        )
+        return exchangeAccountToDto(account)
+      }),
+
+    newStacks: protectedProcedure.query(async ({ ctx }) => {
+      return ctx.app.exchangeService.listNewStrikeStacks()
+    }),
+
+    markStacksSeen: protectedProcedure.input(z.object({ accountId: z.string() })).mutation(async ({ ctx, input }) => {
+      await ctx.app.exchangeService.markStrikeStacksSeen(input.accountId)
     }),
 
     importStatement: protectedProcedure
@@ -178,11 +217,9 @@ export const exchangesRouter = router({
         return result.unwrap()
       }),
 
-    listStatementTransactions: protectedProcedure
-      .input(z.object({ accountId: z.string(), statementMonth: z.string().optional() }))
-      .query(async ({ ctx, input }) => {
-        return ctx.app.exchangeService.listStatementTransactions(input.accountId, input.statementMonth)
-      }),
+    historyGap: protectedProcedure.input(z.object({ accountId: z.string() })).query(async ({ ctx, input }) => {
+      return ctx.app.exchangeService.importedHistoryGap(input.accountId)
+    }),
 
     listStatementMonths: protectedProcedure.input(z.object({ accountId: z.string() })).query(async ({ ctx, input }) => {
       return ctx.app.exchangeService.listStatementMonths(input.accountId)

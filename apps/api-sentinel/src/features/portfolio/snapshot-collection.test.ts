@@ -494,3 +494,31 @@ it.each(['resolve', 'reject'] as const)(
     ])
   },
 )
+
+it("leaves a Strike account's snapshots to its own refresh, which records them with its Stacks", async () => {
+  const { db, service, refresh, rows } = await setupCollection()
+  await db.insert(exchangeAccounts).values({
+    id: 'strike-1',
+    provider: 'strike',
+    displayName: 'Strike',
+    encryptedCredentials: 'synthetic-unused-credentials',
+    createdAt: '2024-02-01T12:00:00.000Z',
+  })
+  refresh.mockImplementation(
+    asyncFn(async (id) =>
+      Ok({
+        id,
+        exchange: id === 'strike-1' ? ('strike' as const) : ('coinbase' as const),
+        displayName: 'Exchange',
+        balanceSats: '200',
+        balanceAsOf: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+        connectionStatus: 'connected' as const,
+      }),
+    ),
+  )
+  expect((await service.recordAllSnapshots()).isOk()).toBe(true)
+  const recorded = (await rows('exchange')).map((row) => row.accountId)
+  expect(recorded).toContain('exchange-1')
+  expect(recorded).not.toContain('strike-1')
+})

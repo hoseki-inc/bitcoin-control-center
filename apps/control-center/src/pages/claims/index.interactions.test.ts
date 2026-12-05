@@ -54,6 +54,7 @@ it('asks again for only the account lists that failed', async () => {
     useWalletBalances: () => ({ rows: [], isError: false }),
     useRestore: () => ({ restore: () => undefined, restoringId: null }),
     useAutoRefresh: () => undefined,
+    useStackSignals: () => new Map(),
   }
   const container = document.createElement('div')
   document.body.append(container)
@@ -105,6 +106,7 @@ it('counts only wallets waiting to be proven as pending, not tracked ones', asyn
     useWalletBalances: () => ({ rows: [], isError: false }),
     useRestore: () => ({ restore: () => undefined, restoringId: null }),
     useAutoRefresh: () => undefined,
+    useStackSignals: () => new Map(),
   }
   vi.stubGlobal('Image', document.defaultView?.Image)
   const container = document.createElement('div')
@@ -171,6 +173,7 @@ it('explains the Unverified badge with Bitkey’s reason only on a Bitkey', asyn
     useWalletBalances: () => ({ rows: [], isError: false }),
     useRestore: () => ({ restore: () => undefined, restoringId: null }),
     useAutoRefresh: () => undefined,
+    useStackSignals: () => new Map(),
   }
   vi.stubGlobal('Image', document.defaultView?.Image)
   const container = document.createElement('div')

@@ -1,4 +1,5 @@
 import { toast } from 'sonner'
+import { type StackSignal, useStackSignals } from '../../components/claims/strike/new-stack-pulse'
 import { type ExchangeRefreshSnapshotAccount, useAutoRefreshExchanges } from '../../hooks/use-auto-refresh-exchanges'
 import { type WalletBalancesQuery, useWalletBalances } from '../../lib/wallet-balances'
 import { type RouterOutput, trpc } from '../../trpc'
@@ -37,6 +38,8 @@ export interface AccountsDataSource {
   useWalletBalances: (claimIds: string[], options: { enabled: boolean }) => WalletBalancesQuery
   useRestore: () => AccountRestore
   useAutoRefresh: (accounts: readonly ExchangeRefreshSnapshotAccount[] | undefined) => void
+  /** Strike accounts with a Stack waiting to be counted or left out. */
+  useStackSignals: () => Map<string, StackSignal>
 }
 
 export const accountsDataSource: AccountsDataSource = {
@@ -72,4 +75,5 @@ export const accountsDataSource: AccountsDataSource = {
     }
   },
   useAutoRefresh: useAutoRefreshExchanges,
+  useStackSignals,
 }

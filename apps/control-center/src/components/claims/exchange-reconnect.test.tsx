@@ -512,7 +512,7 @@ it('Strike: transient connect error shows exact retryable toast without navigati
     element: <ConnectStrike />,
     route: '/accounts/verify/strike',
     handle: async (op) => {
-      if (op.path === 'portalProve.exchanges.strike.connect') {
+      if (op.path === 'portalProve.exchanges.strike.check') {
         throw trpcInternalServerError(safeMessage)
       }
       return null
@@ -526,7 +526,7 @@ it('Strike: transient connect error shows exact retryable toast without navigati
 
   await view.fill(displayNameInput, 'My Strike')
   await view.fill(apiKeyInput, 'strike-key-retryable')
-  await view.clickButton('Connect Account')
+  await view.clickButton('Continue')
 
   await vi.waitFor(() => {
     expect(view.toastErrorSpy).toHaveBeenCalledWith(safeMessage)
@@ -534,6 +534,104 @@ it('Strike: transient connect error shows exact retryable toast without navigati
   expect(view.text()).toContain('Connect Strike Account')
   expect(view.text()).not.toContain('Accounts list')
   expect(useGate.getState()).toMatchObject({ epoch: 0, phase: 'open' })
+})
+
+const StrikeConnectInputSchema = z.object({
+  selection: z.object({ includeMain: z.boolean(), excludedStacks: z.array(z.string()) }).optional(),
+})
+
+/** What Sentinel's Strike check returns, as the test sends it over the wire. */
+interface CheckedStrike {
+  mainSats: string
+  stacks: Array<{ name: string; balanceSats: string }>
+  looksAlreadyConnected: boolean
+  reconnect?: {
+    includeNewStacks: boolean
+    balances: Array<{
+      kind: 'main' | 'stack'
+      name: string
+      balanceSats: string
+      included: boolean
+      isNew: boolean
+      isUnresolved: boolean
+    }>
+  }
+}
+
+async function reconnectStrike(checked: CheckedStrike) {
+  const view = await mountConnectForm({
+    element: <ConnectStrike />,
+    route: '/accounts/verify/strike',
+    state: { returnTo: '/accounts/strike/st-a', replaceAccountId: 'st-a', displayName: 'Strike' },
+    handle: async (op) => {
+      if (op.path === 'portalProve.exchanges.strike.check') {
+        // Sentinel only carries the earlier choices over when Continue names the account being reconnected.
+        return hasReplaceAccountId(op) ? checked : { ...checked, reconnect: undefined }
+      }
+      if (op.path === 'portalProve.exchanges.strike.connect') {
+        return {
+          id: 'st-a',
+          exchange: 'strike',
+          displayName: 'Strike',
+          balanceSats: '100000',
+          balanceAsOf: '2026-01-01T00:00:00.000Z',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          connectionStatus: 'connected',
+        }
+      }
+      return null
+    },
+  })
+  const apiKeyInput = view.container.querySelector<HTMLInputElement>('input[name="apiKey"]')
+  assert.exists(apiKeyInput)
+  await view.fill(apiKeyInput, 'strike-new-key')
+  await view.clickButton('Continue')
+  return view
+}
+
+const part = { isNew: false, isUnresolved: false }
+
+it('Strike: a reconnect keeps a Stack left out after Strike renamed it', async () => {
+  const view = await reconnectStrike({
+    mainSats: '100000',
+    stacks: [{ name: 'Japan', balanceSats: '200000' }],
+    looksAlreadyConnected: false,
+    reconnect: {
+      includeNewStacks: true,
+      balances: [
+        { kind: 'main' as const, name: '', balanceSats: '100000', included: true, ...part },
+        { kind: 'stack' as const, name: 'Japan', balanceSats: '200000', included: false, ...part },
+      ],
+    },
+  })
+  await vi.waitFor(() => {
+    expect(view.hasButton('Reconnect Account')).toBe(true)
+  })
+  await view.clickButton('Reconnect Account')
+  await vi.waitFor(() => {
+    expect(view.requests.some((op) => op.path === 'portalProve.exchanges.strike.connect')).toBe(true)
+  })
+  const connect = view.requests.find((op) => op.path === 'portalProve.exchanges.strike.connect')
+  expect(parseUnknown(StrikeConnectInputSchema, connect?.input).expect('connect input').selection).toMatchObject({
+    includeMain: true,
+    excludedStacks: ['Japan'],
+  })
+})
+
+it('Strike: a reconnect with no Stacks left asks again when the main balance was left out', async () => {
+  const view = await reconnectStrike({
+    mainSats: '100000',
+    stacks: [],
+    looksAlreadyConnected: false,
+    reconnect: {
+      includeNewStacks: true,
+      balances: [{ kind: 'main' as const, name: '', balanceSats: '100000', included: false, ...part }],
+    },
+  })
+  await vi.waitFor(() => {
+    expect(view.text()).toContain('Choose what counts toward your balance')
+  })
+  expect(view.requests.some((op) => op.path === 'portalProve.exchanges.strike.connect')).toBe(false)
 })
 
 it('parseExchangeConnectError treats stale reconnect INTERNAL_SERVER_ERROR as non-mismatch', () => {

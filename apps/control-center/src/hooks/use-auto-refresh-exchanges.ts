@@ -68,7 +68,7 @@ export function useAutoRefreshExchanges(accounts: readonly ExchangeRefreshSnapsh
           utils.portalProve.exchanges.coinbase.list.invalidate(),
           utils.portalProve.exchanges.kraken.list.invalidate(),
           utils.portalProve.exchanges.robinhood.list.invalidate(),
-          utils.portalProve.exchanges.strike.list.invalidate(),
+          utils.portalProve.exchanges.strike.invalidate(),
         ])
 
         if (shouldInvalidatePortfolio) {
