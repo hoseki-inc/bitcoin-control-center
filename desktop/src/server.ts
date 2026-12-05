@@ -33,7 +33,6 @@ function hasShutdown(value: unknown): value is { shutdown: () => unknown } {
   return value !== null && typeof value === 'object' && 'shutdown' in value && isCallable(value.shutdown)
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-returns -- Runtime-loaded server values are checked structurally before use.
 function hasPort(value: unknown): value is { port: number } {
   return (
     value !== null &&

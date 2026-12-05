@@ -42,7 +42,6 @@ class FakeProvider extends OnchainBitcoinProvider {
     throw new Error('Not used by discovery')
   }
 
-  // oxlint-disable-next-line require-yield -- discovery never reads transactions
   public async *getTransactionEntries(): AsyncGenerator<Result<TransactionEntry, Error>, void> {
     throw new Error('Not used by discovery')
   }
@@ -140,7 +139,6 @@ describe('provider logs', () => {
     vi.spyOn(provider, 'getConfirmedAddressBalances').mockReturnValue(
       Result.fromPromise(Promise.resolve(new IndexMap<Address, bigint>())),
     )
-    // oxlint-disable-next-line require-yield -- an address without transactions
     vi.spyOn(provider, 'getTransactionEntries').mockImplementation(async function* () {})
 
     await provider.getConfirmedAccountBalances(new IndexSet([account]))
