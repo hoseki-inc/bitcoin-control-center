@@ -16,7 +16,12 @@ import {
 import type { WalletBalanceService } from '../../modules/wallet_balances/service'
 import { isWalletActive, upsertWalletSnapshot } from '../../modules/wallet_balances/snapshots'
 import type { EtfService } from '../etf'
-import { type ExchangeService, describeSafeProviderFailure, parseStoredBalanceSats } from '../exchanges'
+import {
+  type ExchangeService,
+  describeSafeProviderFailure,
+  parseSignedBtcAmountToSats,
+  parseStoredBalanceSats,
+} from '../exchanges'
 import type { ManualService } from '../manual'
 import type { PriceService } from '../price'
 import { type Sleep, type TransactionLoadError, loadAccountEntries } from '../statements'
@@ -280,7 +285,7 @@ export class ControlCenterService {
             if (txTime >= firstSnapshotTime) {
               break
             } // snapshots take over from here
-            const sats = BigInt(Math.round(parseFloat(tx.amountBtc) * 1e8))
+            const sats = parseSignedBtcAmountToSats(tx.amountBtc).unwrapOr(0n)
             if (sats !== 0n) {
               exchangeEntries.push({ timestamp: txTime, value: sats })
               previousBalance += sats
@@ -289,7 +294,7 @@ export class ControlCenterService {
         } else if (stmtTxs.length > 0 && !firstSnapshotTime) {
           // No snapshots at all — use all imported transactions
           for (const tx of stmtTxs) {
-            const sats = BigInt(Math.round(parseFloat(tx.amountBtc) * 1e8))
+            const sats = parseSignedBtcAmountToSats(tx.amountBtc).unwrapOr(0n)
             if (sats !== 0n) {
               exchangeEntries.push({ timestamp: new Date(tx.transactedAt), value: sats })
             }

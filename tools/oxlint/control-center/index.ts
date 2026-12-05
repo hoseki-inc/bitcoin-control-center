@@ -599,6 +599,55 @@ const noSwallowedSigningErrorRule = defineRule({
   },
 })
 
+type Operand = { type: string; value?: unknown; callee?: Operand; name?: string; object?: Operand; property?: Operand }
+
+function isSatsPerBtc(node: Operand): boolean {
+  return node.type === 'Literal' && node.value === 100_000_000
+}
+
+/** `Number(text)`, `parseFloat(text)` or `Number.parseFloat(text)`. */
+function isFloatParse(node: Operand): boolean {
+  if (node.type !== 'CallExpression' || node.callee === undefined) {
+    return false
+  }
+  const { callee } = node
+  if (callee.type === 'Identifier') {
+    return callee.name === 'Number' || callee.name === 'parseFloat'
+  }
+  return (
+    callee.type === 'MemberExpression' &&
+    callee.object?.type === 'Identifier' &&
+    callee.object.name === 'Number' &&
+    callee.property?.type === 'Identifier' &&
+    callee.property.name === 'parseFloat'
+  )
+}
+
+/** A BTC amount read as a float loses satoshis once multiplied up, so text goes through a decimal parser instead. */
+const noFloatSatsRule = defineRule({
+  meta: {
+    type: 'problem',
+    docs: { description: 'Disallow parsing BTC text as a float and multiplying by 1e8 to get satoshis.' },
+    messages: {
+      useDecimalParser:
+        'Floats lose satoshis. Parse BTC text with parseSignedBtcAmountToSats (features/exchanges/amounts.ts) or the parsers in packages/lib/manual-amounts.ts, which use decimal.js and return a Result.',
+    },
+  },
+  createOnce(context) {
+    return {
+      BinaryExpression(node) {
+        if (node.operator !== '*') {
+          return
+        }
+        const { left, right } = node
+        if ((isSatsPerBtc(left) && isFloatParse(right)) || (isSatsPerBtc(right) && isFloatParse(left))) {
+          context.report({ node, messageId: 'useDecimalParser' })
+        }
+      },
+    }
+  },
+})
+
 /** Electron and StartOS must draw the UI without Hoseki's asset CDN, so images ship in apps/control-center/public/images. */
 // oxlint-disable-next-line control-center/no-remote-assets -- the host this rule looks for.
 const remoteAssetHost = 'assets.hoseki.app'
@@ -636,6 +685,7 @@ export default eslintCompatPlugin({
     'exchange-provider-input': exchangeProviderInputRule,
     'feature-boundary': featureBoundaryRule,
     'format-usd-rounds': formatUsdRoundsRule,
+    'no-float-sats': noFloatSatsRule,
     'no-remote-assets': noRemoteAssetsRule,
     'no-swallowed-signing-error': noSwallowedSigningErrorRule,
     'use-text-style': useTextStyleRule,

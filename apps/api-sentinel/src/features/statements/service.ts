@@ -17,7 +17,7 @@ import { accounts, challenges, settings, statementCounter, statements } from '..
 import { parseDbTimestamp } from '../../db/timestamp'
 import type { DailyRates } from '../../features/price'
 import { type DailyRatesService, MIN_MEMPOOL_PRICE_DATE } from '../../features/price'
-import { type ExchangeService, describeSafeProviderFailure } from '../exchanges'
+import { type ExchangeService, describeSafeProviderFailure, parseSignedBtcAmountToSats } from '../exchanges'
 import { toTransactionEntries } from './entries'
 import { type AccountHistory, collectAccountHistory } from './history'
 import { type Sleep, lookupTransactions } from './lookup'
@@ -658,7 +658,7 @@ export class StatementService {
               // Use noon UTC so the date displays correctly in any timezone
               const noonUtc = new Date(dayKey + 'T12:00:00.000Z')
               const existing = dailyAgg.get(dayKey) ?? { netIn: 0n, netOut: 0n, date: noonUtc }
-              const sats = BigInt(Math.round(parseFloat(tx.amountBtc) * 1e8))
+              const sats = parseSignedBtcAmountToSats(tx.amountBtc).unwrapOr(0n)
               if (sats > 0n) {
                 existing.netIn += sats
               } else if (sats < 0n) {
