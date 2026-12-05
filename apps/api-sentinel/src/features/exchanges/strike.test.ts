@@ -68,30 +68,20 @@ describe('Strike client timeout', () => {
       behavior: 'sends nothing',
       sendHeaders: false,
       expectedError: StrikeTransportError,
-      call: (logger: Logger) => getStrikeBalances('test-key', logger),
+      call: (logger: Logger, url: string) => getStrikeBalances('test-key', logger, url),
     },
     {
       behavior: 'sends headers then goes quiet',
       sendHeaders: true,
       expectedError: StrikeResponseError,
-      call: (logger: Logger) => getStrikeBalances('test-key', logger),
+      call: (logger: Logger, url: string) => getStrikeBalances('test-key', logger, url),
     },
   ])('times out when Strike $behavior', async ({ sendHeaders, expectedError, call }) => {
     const silentUrl = await startSilentServer({ sendHeaders })
-    const realFetch = globalThis.fetch
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      if (input === 'https://api.strike.me/v1/balances') {
-        return realFetch(`${silentUrl}/v1/balances`, init)
-      }
-      return realFetch(input, init)
-    })
-    onTestFinished(() => {
-      fetchSpy.mockRestore()
-    })
     const requested = shortenDefaultTimeout()
     const logger = pino({ level: 'silent' })
 
-    const result = await call(logger)
+    const result = await call(logger, silentUrl)
 
     expect(result.expectErr('timed out request')).toBeInstanceOf(expectedError)
     expect(requested).toEqual([30_000])

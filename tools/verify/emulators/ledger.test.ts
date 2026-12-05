@@ -77,6 +77,7 @@ function tempPaths(root: string, runId = `ledger-test-${Math.random().toString(3
     requestLog: join(runDir, 'logs', 'fake-requests.log'),
     faultsFile: join(runDir, 'faults.json'),
     appliedFaultsFile: join(runDir, 'faults-applied.json'),
+    strikeFile: join(runDir, 'strike.json'),
     lockDir: join(root, 'locks', `${runId}.lock`),
   }
 }
@@ -93,7 +94,7 @@ function runState(runId: string): RunState {
     build: { commit: 'abc', tree: 't', dirty: false },
     url: 'http://127.0.0.1:4000',
     sentinel: { name: 'sentinel', pid: 1003, startedAt: 't3', port: 4000 },
-    fakes: { name: 'fakes', pid: 1001, startedAt: 't1', electrumPort: 4001, mempoolPort: 4002 },
+    fakes: { name: 'fakes', pid: 1001, startedAt: 't1', electrumPort: 4001, mempoolPort: 4002, strikePort: 4003 },
   }
 }
 
@@ -2020,7 +2021,7 @@ describe('launch on a live run', { timeout: 60_000 }, () => {
       writeJson(paths.stateFile, {
         ...runState(paths.runId),
         sentinel: { name: 'sentinel', ...self, port: 4000 },
-        fakes: { name: 'fakes', ...self, electrumPort: 4001, mempoolPort: 4002 },
+        fakes: { name: 'fakes', ...self, electrumPort: 4001, mempoolPort: 4002, strikePort: 4003 },
       })
       const wrong = cli(['launch', '--emulator', 'ledger', '--ledger-model', 'nanosp', '--emulator-seed', 'empty'])
       assert.equal(wrong.status, 1, said(wrong))
@@ -2053,7 +2054,7 @@ describe('launch on a live run', { timeout: 60_000 }, () => {
       writeJson(paths.stateFile, {
         ...runState(paths.runId),
         sentinel: { name: 'sentinel', ...self, port: 4000 },
-        fakes: { name: 'fakes', ...self, electrumPort: 4001, mempoolPort: 4002 },
+        fakes: { name: 'fakes', ...self, electrumPort: 4001, mempoolPort: 4002, strikePort: 4003 },
         emulators: [
           {
             device: 'ledger',

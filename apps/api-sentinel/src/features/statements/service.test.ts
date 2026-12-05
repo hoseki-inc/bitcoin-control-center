@@ -343,6 +343,7 @@ function statementCaller(service: StatementService, appLogger: Logger = logger) 
       DATA_DIR: directory,
       APP_DIR: directory,
       MEMPOOL_API_URL: 'https://example.invalid',
+      STRIKE_API_URL: 'https://example.invalid',
       LOG_LEVEL: 'error',
     },
     logger: appLogger,

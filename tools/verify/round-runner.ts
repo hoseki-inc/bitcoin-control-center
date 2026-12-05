@@ -1904,6 +1904,7 @@ function captureRunResourcesInto(runId: string, acc: TrackedRunResources, log?: 
       acc.ports.add(state.sentinel.port)
       acc.ports.add(state.fakes.electrumPort)
       acc.ports.add(state.fakes.mempoolPort)
+      acc.ports.add(state.fakes.strikePort)
       if (state.cdpPort !== undefined) {
         acc.ports.add(state.cdpPort)
       }
@@ -2062,6 +2063,9 @@ export const RECIPE_CEILING_MS = {
   'statements-list-empty': DEFAULT_JOURNEY_CEILING_MS,
   'statements-list-pending': DEFAULT_JOURNEY_CEILING_MS,
   'statements-slow': DEFAULT_JOURNEY_CEILING_MS,
+  'strike-activity-import': DEFAULT_JOURNEY_CEILING_MS,
+  'strike-connect-stacks': DEFAULT_JOURNEY_CEILING_MS,
+  'strike-new-stack': DEFAULT_JOURNEY_CEILING_MS,
   'unconfirmed-stop': DEFAULT_JOURNEY_CEILING_MS,
 } as const satisfies Readonly<Record<string, number>>
 

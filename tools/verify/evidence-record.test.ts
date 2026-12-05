@@ -30,7 +30,7 @@ function runState(overrides: Partial<RunState> = {}): RunState {
     build: { commit: CHECKOUT, tree: 'abc123', dirty: false },
     url: 'http://127.0.0.1:61664',
     sentinel: { name: 'sentinel', pid: 10, startedAt: 'x', port: 61664 },
-    fakes: { name: 'fakes', pid: 11, startedAt: 'x', electrumPort: 2, mempoolPort: 3 },
+    fakes: { name: 'fakes', pid: 11, startedAt: 'x', electrumPort: 2, mempoolPort: 3, strikePort: 4 },
     ...overrides,
   }
 }

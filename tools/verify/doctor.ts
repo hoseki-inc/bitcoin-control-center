@@ -112,6 +112,7 @@ async function checkProcesses(
     port('Sentinel', sentinel.port, sentinel.pid),
     port('Electrum', fakes.electrumPort, fakes.pid),
     port('mempool', fakes.mempoolPort, fakes.pid),
+    port('Strike', fakes.strikePort, fakes.pid),
   ]
   if (state.electron) {
     ports.push(
@@ -523,7 +524,12 @@ const state = readRunState(paths)
 const listenersByPort = state.status === 'ok' ? listeningPidsByPort() : new Map<number, number[]>()
 const allHolderPids: number[] = []
 if (state.status === 'ok') {
-  const checkedPorts = [state.value.sentinel.port, state.value.fakes.electrumPort, state.value.fakes.mempoolPort]
+  const checkedPorts = [
+    state.value.sentinel.port,
+    state.value.fakes.electrumPort,
+    state.value.fakes.mempoolPort,
+    state.value.fakes.strikePort,
+  ]
   if (state.value.cdpPort !== undefined) {
     checkedPorts.push(state.value.cdpPort)
   }

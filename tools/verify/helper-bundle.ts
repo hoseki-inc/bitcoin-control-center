@@ -23,6 +23,7 @@ export const BUNDLED_HELPER_COMMANDS = [
   'doctor',
   'query',
   'fault',
+  'strike',
   'evidence',
   'cleanup',
   'smoke',

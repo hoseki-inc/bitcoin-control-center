@@ -59,10 +59,10 @@ export class StrikeResponseError extends Error {
   }
 }
 
-async function fetchStrikeBalances(apiKey: string): Promise<Result<StrikeBalance[], Error>> {
+async function fetchStrikeBalances(apiKey: string, apiUrl: string): Promise<Result<StrikeBalance[], Error>> {
   let response: Response
   try {
-    response = await fetch('https://api.strike.me/v1/balances', {
+    response = await fetch(`${apiUrl}/v1/balances`, {
       method: 'GET',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: {
@@ -93,8 +93,8 @@ async function fetchStrikeBalances(apiKey: string): Promise<Result<StrikeBalance
 
 /** Reads the main BTC balance and each open Stack, or null when the response has no BTC entry. */
 export const getStrikeBalances = asyncFn(
-  async (apiKey: string, logger: Logger): Promise<Result<StrikeBalances | null, Error>> => {
-    const balances = await fetchStrikeBalances(apiKey)
+  async (apiKey: string, logger: Logger, apiUrl: string): Promise<Result<StrikeBalances | null, Error>> => {
+    const balances = await fetchStrikeBalances(apiKey, apiUrl)
     if (balances.isErr()) {
       return Err(balances.unwrapErr())
     }

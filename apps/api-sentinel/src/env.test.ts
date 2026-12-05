@@ -34,4 +34,39 @@ describe('loadEnv', () => {
     await expect(loadEnvWith({ SENTINEL_ALLOW_IP_HOSTS: 'TRUE' })).rejects.toThrow('SENTINEL_ALLOW_IP_HOSTS')
     await expect(loadEnvWith({ SENTINEL_WAIT_FOR_ELECTRUM: '0' })).rejects.toThrow('SENTINEL_WAIT_FOR_ELECTRUM')
   })
+
+  it('defaults STRIKE_API_URL when unset or blank and strips a trailing slash', async () => {
+    expect((await loadEnvWith({ STRIKE_API_URL: undefined })).STRIKE_API_URL).toBe('https://api.strike.me')
+    expect((await loadEnvWith({ STRIKE_API_URL: '' })).STRIKE_API_URL).toBe('https://api.strike.me')
+    expect((await loadEnvWith({ STRIKE_API_URL: '   ' })).STRIKE_API_URL).toBe('https://api.strike.me')
+    expect((await loadEnvWith({ STRIKE_API_URL: ' https://api.strike.me/ ' })).STRIKE_API_URL).toBe(
+      'https://api.strike.me',
+    )
+  })
+
+  it('accepts http loopback STRIKE_API_URL values with a port and strips a trailing slash', async () => {
+    expect((await loadEnvWith({ STRIKE_API_URL: 'http://127.0.0.1:4321/' })).STRIKE_API_URL).toBe(
+      'http://127.0.0.1:4321',
+    )
+    expect((await loadEnvWith({ STRIKE_API_URL: 'http://localhost:4321' })).STRIKE_API_URL).toBe(
+      'http://localhost:4321',
+    )
+    expect((await loadEnvWith({ STRIKE_API_URL: 'http://[::1]:4321/' })).STRIKE_API_URL).toBe('http://[::1]:4321')
+  })
+
+  it('refuses non-loopback http, other https hosts, and malformed STRIKE_API_URL values', async () => {
+    const invalid = [
+      'http://example.com',
+      'https://evil.example.com',
+      'http://api.strike.me',
+      'http://127.0.0.1',
+      'https://127.0.0.1:4321',
+      'https://api.strike.me/v1',
+      'https://user:pass@api.strike.me',
+      'not-a-url',
+    ]
+    for (const value of invalid) {
+      await expect(loadEnvWith({ STRIKE_API_URL: value })).rejects.toThrow('STRIKE_API_URL')
+    }
+  })
 })

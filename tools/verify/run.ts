@@ -296,6 +296,7 @@ const RunStateSchema = z.object({
   fakes: ProcessSchema.extend({
     electrumPort: z.number().int().positive(),
     mempoolPort: z.number().int().positive(),
+    strikePort: z.number().int().positive(),
   }),
 })
 export type RunState = z.infer<typeof RunStateSchema>
@@ -303,7 +304,19 @@ export type RunState = z.infer<typeof RunStateSchema>
 export const FakesRecordSchema = z.object({
   electrumPort: z.number().int().positive(),
   mempoolPort: z.number().int().positive(),
+  strikePort: z.number().int().positive(),
 })
+
+/** What the fake Strike API answers, written by `helpers/verify strike`. Amounts are BTC strings, as Strike sends them. */
+export const StrikeStateSchema = z.object({
+  revoked: z.boolean(),
+  main: z.string(),
+  stacks: z.array(z.object({ name: z.string(), amount: z.string() })),
+  /** Set by `strike restore --key`: the only API key the fake accepts, so a stale key gets 401. */
+  onlyKey: z.string().optional(),
+})
+export type StrikeState = z.infer<typeof StrikeStateSchema>
+export const DEFAULT_STRIKE_STATE: StrikeState = { revoked: false, main: '0.0125', stacks: [] }
 
 export const FAULT_MODES = ['ok', 'down', 'slow', 'error'] as const
 export type FaultMode = (typeof FAULT_MODES)[number]
@@ -344,6 +357,8 @@ export interface RunPaths {
   faultsFile: string
   /** Written by the fakes once they act on faultsFile. */
   appliedFaultsFile: string
+  /** Written by the strike command; the fake Strike API reads it on every request. */
+  strikeFile: string
   /** Held while run.json, processes.json or containers.json is updated; outside runDir, so cleanup never removes it. */
   lockDir: string
 }
@@ -371,6 +386,7 @@ export function runPaths(runId: string): RunPaths {
     requestLog: join(runDir, 'logs', 'fake-requests.log'),
     faultsFile: join(runDir, 'faults.json'),
     appliedFaultsFile: join(runDir, 'faults-applied.json'),
+    strikeFile: join(runDir, 'strike.json'),
     lockDir: join(LOCKS_ROOT, `${runId}.lock`),
   }
 }
@@ -1059,6 +1075,7 @@ type JsonRecord =
   | RecordedContainer[]
   | ContainerIntent[]
   | Faults
+  | StrikeState
   | Reservation
   | BridgeRecord
   | TrezorAgentRecord
@@ -1709,6 +1726,9 @@ export function verifyCapableBundleProblem(appBundle: string): string | null {
   }
   if (!mainIndex.includes('BCC_VERIFY_CONFIG')) {
     return `does not contain the BCC_VERIFY_CONFIG marker in Contents/Resources/app.asar (older or non-verify-capable bundle): ${appBundle}`
+  }
+  if (!mainIndex.includes('strikeApiUrl')) {
+    return `predates the fake Strike server (no strikeApiUrl in Contents/Resources/app.asar), so it would call live Strike; rebuild it: ${appBundle}`
   }
   return null
 }

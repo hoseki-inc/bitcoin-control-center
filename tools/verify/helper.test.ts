@@ -251,7 +251,7 @@ function runStateRecord(runId: string, emulators: EmulatorState[] = []): RunStat
     build: { commit: 'abc', tree: 't', dirty: false },
     url: 'http://127.0.0.1:4000',
     sentinel: { name: 'sentinel', pid: 999_999, startedAt: 'never', port: 4000 },
-    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 4001, mempoolPort: 4002 },
+    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 4001, mempoolPort: 4002, strikePort: 4003 },
   }
   if (emulators.length > 0) {
     state.emulators = emulators

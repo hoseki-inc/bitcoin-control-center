@@ -633,6 +633,7 @@ if (electron) {
       userDataDir: string
       electrum: { host: '127.0.0.1'; port: number; protocol: 'tcp' }
       mempoolApiUrl: string
+      strikeApiUrl: string
       disableReleaseCheck: boolean
       releaseCheckUrl?: string
       downloadsDir: string
@@ -641,6 +642,7 @@ if (electron) {
       userDataDir,
       electrum: { host: '127.0.0.1', port: fakes.electrumPort, protocol: 'tcp' },
       mempoolApiUrl: `http://127.0.0.1:${fakes.mempoolPort}`,
+      strikeApiUrl: `http://127.0.0.1:${fakes.strikePort}`,
       disableReleaseCheck: releaseTag === undefined,
       downloadsDir,
     }
@@ -952,6 +954,7 @@ try {
       ELECTRUM_PROTOCOL: 'tcp',
       BITCOIN_NETWORK: 'mainnet',
       MEMPOOL_API_URL: `http://127.0.0.1:${fakes.mempoolPort}`,
+      STRIKE_API_URL: `http://127.0.0.1:${fakes.strikePort}`,
       LOG_LEVEL: 'info',
     }
     const sentinelEnv = ChildEnv.with(pin ? { ...sentinelVars, SENTINEL_PIN: 'umbrel' } : sentinelVars)

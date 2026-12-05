@@ -183,7 +183,7 @@ describe('buildStamp', () => {
 describe('ownsSentinel', () => {
   it('refuses a run whose Sentinel process is gone', () => {
     const gone = { name: 'sentinel', pid: 999_999, startedAt: 'never', port: 1 }
-    const fakes = { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 2, mempoolPort: 3 }
+    const fakes = { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 2, mempoolPort: 3, strikePort: 4 }
     const state = {
       runId: 'test',
       launchedAt: '',
@@ -220,7 +220,7 @@ describe('Electron run paths and isolation', () => {
       url: 'http://127.0.0.1:1',
       dataDir: electronData,
       sentinel: { name: 'electron', pid: 1, startedAt: 'x', port: 1 },
-      fakes: { name: 'fakes', pid: 2, startedAt: 'x', electrumPort: 2, mempoolPort: 3 },
+      fakes: { name: 'fakes', pid: 2, startedAt: 'x', electrumPort: 2, mempoolPort: 3, strikePort: 4 },
     }
     assert.equal(resolveDataDir(paths, state), electronData)
     assert.equal(resolveSeedFile(paths, state), join(electronData, 'verify-seed.json'))
@@ -284,6 +284,12 @@ describe('Electron run paths and isolation', () => {
       writeFileSync(
         join(verifyApp, 'Contents', 'Resources', 'app.asar'),
         buildMinimalAsar('const env = process.env["BCC_VERIFY_CONFIG"];'),
+      )
+      assert.ok(verifyCapableBundleProblem(verifyApp)?.includes('predates the fake Strike server') === true)
+
+      writeFileSync(
+        join(verifyApp, 'Contents', 'Resources', 'app.asar'),
+        buildMinimalAsar('const env = process.env["BCC_VERIFY_CONFIG"]; config.strikeApiUrl;'),
       )
       assert.equal(verifyCapableBundleProblem(verifyApp), null)
     } finally {
@@ -411,6 +417,7 @@ function tempPaths(root: string, runId = 'container-test'): ReturnType<typeof ru
     requestLog: join(runDir, 'logs', 'fake-requests.log'),
     faultsFile: join(runDir, 'faults.json'),
     appliedFaultsFile: join(runDir, 'faults-applied.json'),
+    strikeFile: join(runDir, 'strike.json'),
     lockDir: join(root, 'locks', `${runId}.lock`),
   }
 }
@@ -508,7 +515,7 @@ function runStateFixture(runId: string, emulators: EmulatorState[] = []): RunSta
     build: { commit: 'abc', tree: 't', dirty: false },
     url: 'http://127.0.0.1:4000',
     sentinel: { name: 'sentinel', pid: 1003, startedAt: 't3', port: 4000 },
-    fakes: { name: 'fakes', pid: 1001, startedAt: 't1', electrumPort: 4001, mempoolPort: 4002 },
+    fakes: { name: 'fakes', pid: 1001, startedAt: 't1', electrumPort: 4001, mempoolPort: 4002, strikePort: 4003 },
   }
   if (emulators.length > 0) {
     state.emulators = emulators

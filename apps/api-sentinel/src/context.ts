@@ -287,6 +287,7 @@ export const createAppContext = asyncFn(
     const exchangeService = new ExchangeService({
       db: database,
       logger,
+      strikeApiUrl: env.STRIKE_API_URL,
     })
 
     const manualService = new ManualService({

@@ -23,10 +23,12 @@ import {
 } from './chain'
 import { faultedAnswer } from './rules'
 import {
+  DEFAULT_STRIKE_STATE,
   type FaultTarget,
   type Faults,
   FaultsSchema,
   NO_FAULTS,
+  StrikeStateSchema,
   boundPort,
   fail,
   readJsonFile,
@@ -35,7 +37,7 @@ import {
   writeJson,
 } from './run'
 
-// Local stand-ins for the Electrum server and the mempool API, serving the synthetic chain and prices in chain.ts.
+// Local stand-ins for the Electrum server, the mempool API and Strike's balances API, serving the synthetic chain and prices in chain.ts.
 // Started by launch.ts. Every request is logged; UNHANDLED and ERROR lines are requests the fakes could not serve,
 // which the doctor's `fake coverage` check reports. `helpers/verify fault` makes them fail on purpose: FAULT lines are
 // requests they failed that way.
@@ -279,15 +281,63 @@ const mempoolServer = createHttpServer((request, response) => {
   void mempool(request, response)
 })
 
+/** Strike's GET /v1/balances, from the state `helpers/verify strike` wrote; a revoked key gets 401. */
+function strike(request: IncomingMessage, response: ServerResponse): void {
+  const url = new URL(request.url ?? '/', 'http://fake.invalid')
+  const method = request.method ?? 'GET'
+  if (method !== 'GET' || url.pathname !== '/v1/balances') {
+    log(`strike ${method} ${url.pathname} UNHANDLED`)
+    response.writeHead(404).end()
+    return
+  }
+  const stored = readJsonFile(StrikeStateSchema, paths.strikeFile)
+  if (stored.status === 'invalid') {
+    log(`strike ${method} ${url.pathname} 500 ERROR unreadable state`)
+    response.writeHead(500).end()
+    return
+  }
+  const state = stored.status === 'ok' ? stored.value : DEFAULT_STRIKE_STATE
+  // Never log the key itself, only why it was refused.
+  const key = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '')?.[1]
+  const refusal =
+    key === undefined
+      ? 'missing key'
+      : state.revoked
+        ? 'revoked'
+        : state.onlyKey !== undefined && key !== state.onlyKey
+          ? 'old key'
+          : null
+  if (refusal !== null) {
+    log(`strike ${method} ${url.pathname} 401 ${refusal}`)
+    response.writeHead(401, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ data: { status: 401, code: 'UNAUTHORIZED' } }))
+    return
+  }
+  log(`strike ${method} ${url.pathname} 200`)
+  response.writeHead(200, { 'content-type': 'application/json' })
+  response.end(
+    JSON.stringify([
+      { currency: 'USD', current: '0', available: '0', total: '0' },
+      { currency: 'BTC', current: state.main, available: state.main, total: state.main, stacks: state.stacks },
+    ]),
+  )
+}
+
+const strikeServer = createHttpServer(strike)
+
 await new Promise<void>((done) => {
   electrumServer.listen(0, '127.0.0.1', done)
 })
 await new Promise<void>((done) => {
   mempoolServer.listen(0, '127.0.0.1', done)
 })
+await new Promise<void>((done) => {
+  strikeServer.listen(0, '127.0.0.1', done)
+})
 const ports = {
   electrumPort: boundPort(electrumServer.address()),
   mempoolPort: boundPort(mempoolServer.address()),
+  strikePort: boundPort(strikeServer.address()),
 }
 writeJson(paths.fakesFile, ports)
 log('fakes ready')
@@ -359,6 +409,7 @@ function stop(): void {
   }
   electrumServer.close()
   mempoolServer.close()
+  strikeServer.close()
   process.exit(0)
 }
 process.once('SIGTERM', stop)

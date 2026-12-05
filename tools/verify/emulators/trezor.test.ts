@@ -122,6 +122,7 @@ function makeFakeRun(runId: string): FakeRunFixture {
     fakesFile: join(runDir, 'fakes.json'),
     faultsFile: join(runDir, 'faults.json'),
     appliedFaultsFile: join(runDir, 'faults-applied.json'),
+    strikeFile: join(runDir, 'strike.json'),
     lockDir: join(root, `${runId}.lock`),
   }
   mkdirSync(paths.runDir, { recursive: true })
@@ -136,7 +137,7 @@ function makeFakeRun(runId: string): FakeRunFixture {
     build: { commit: 'abc', tree: 't', dirty: false },
     url: 'http://127.0.0.1:9',
     sentinel: { name: 'sentinel', pid: 999_999, startedAt: 'never', port: 9 },
-    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11 },
+    fakes: { name: 'fakes', pid: 999_998, startedAt: 'never', electrumPort: 10, mempoolPort: 11, strikePort: 12 },
   }
   writeJson(paths.stateFile, state)
   return { root, paths }

@@ -54,7 +54,7 @@ function runState(startedAt: string): RunState {
     build,
     url: 'http://127.0.0.1:1',
     sentinel: { name: 'sentinel', pid: 1, startedAt, port: 1 },
-    fakes: { name: 'fakes', pid: 2, startedAt, electrumPort: 2, mempoolPort: 3 },
+    fakes: { name: 'fakes', pid: 2, startedAt, electrumPort: 2, mempoolPort: 3, strikePort: 4 },
   }
 }
 function live(startedAt: string): LiveRun {
