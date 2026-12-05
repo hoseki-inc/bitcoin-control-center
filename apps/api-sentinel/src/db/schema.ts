@@ -1,14 +1,25 @@
 import { sql } from 'drizzle-orm'
-import { check, index, integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core'
+import { check, customType, index, integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core'
+import { normalizeDbTimestamp } from './timestamp'
 
-const now = sql`(datetime('now'))`
+/** SQLite's datetime('now') text has no zone, so reads come back marked UTC for `new Date` to read correctly. */
+const utcText = customType<{ data: string; driverData: string }>({
+  dataType: () => 'text',
+  fromDriver: normalizeDbTimestamp,
+})
+
+function nowColumn(name: string) {
+  return utcText(name)
+    .notNull()
+    .default(sql`(datetime('now'))`)
+}
 
 export const accounts = sqliteTable('accounts', {
   id: text('id').primaryKey(),
   network: text('network').notNull().default('mainnet'),
   descriptor: text('descriptor').notNull(),
   displayName: text('display_name').notNull(),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
   status: text('status', { enum: ['pending', 'unverified', 'verified', 'expired'] })
     .notNull()
     .default('pending'),
@@ -21,7 +32,7 @@ export const discoveryCache = sqliteTable('discovery_cache', {
     .references(() => accounts.id, { onDelete: 'cascade' }),
   lastUsedReceiveIndex: integer('last_used_receive_index').notNull().default(0),
   lastUsedChangeIndex: integer('last_used_change_index').notNull().default(0),
-  updatedAt: text('updated_at').notNull().default(now),
+  updatedAt: nowColumn('updated_at'),
 })
 
 export const balanceSnapshots = sqliteTable(
@@ -46,7 +57,7 @@ export const exchangeAccounts = sqliteTable(
     encryptedCredentials: text('encrypted_credentials').notNull(),
     balanceSats: text('balance_sats'),
     balanceAsOf: text('balance_as_of'),
-    createdAt: text('created_at').notNull().default(now),
+    createdAt: nowColumn('created_at'),
     externalAccountId: text('external_account_id'),
     credentialsConnectedAt: text('credentials_connected_at'),
     // Strike only: whether Stacks opened after connecting count toward the balance.
@@ -126,8 +137,8 @@ export const statements = sqliteTable(
     transactionMap: text('transaction_map'),
     dailyRates: text('daily_rates'),
     counter: integer('counter').notNull().default(1),
-    createdAt: text('created_at').notNull().default(now),
-    updatedAt: text('updated_at').notNull().default(now),
+    createdAt: nowColumn('created_at'),
+    updatedAt: nowColumn('updated_at'),
     exchangeAccountIds: text('exchange_account_ids'),
     quoteCurrency: text('quote_currency', { enum: ['USD', 'CAD', 'GBP', 'EUR'] })
       .notNull()
@@ -234,7 +245,7 @@ export const keystores = sqliteTable('keystores', {
   model: text('model'),
   derivationPath: text('derivation_path'),
   xpub: text('xpub').notNull(),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
 })
 
 export const challenges = sqliteTable('challenges', {
@@ -244,7 +255,7 @@ export const challenges = sqliteTable('challenges', {
     .references(() => accounts.id, { onDelete: 'cascade' }),
   isSatisfied: integer('is_satisfied').notNull().default(0),
   completedAt: text('completed_at'),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
 })
 
 export const signedMessages = sqliteTable('signed_messages', {
@@ -259,7 +270,7 @@ export const signedMessages = sqliteTable('signed_messages', {
   messageText: text('message_text').notNull(),
   signature: text('signature'),
   signedAt: text('signed_at'),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
 })
 
 export const manualAccounts = sqliteTable('manual_accounts', {
@@ -267,7 +278,7 @@ export const manualAccounts = sqliteTable('manual_accounts', {
   displayName: text('display_name').notNull(),
   balanceSats: text('balance_sats').notNull().default('0'),
   balanceAsOf: text('balance_as_of'),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
 })
 
 export const manualTransactions = sqliteTable(
@@ -281,7 +292,7 @@ export const manualTransactions = sqliteTable(
     amountSats: text('amount_sats').notNull(),
     transactedAt: text('transacted_at').notNull(),
     note: text('note'),
-    createdAt: text('created_at').notNull().default(now),
+    createdAt: nowColumn('created_at'),
   },
   (table) => [
     check('manual_transactions_type_check', sql`${table.type} IN ('buy', 'sell', 'transfer_in', 'transfer_out')`),
@@ -319,7 +330,7 @@ export const exchangeStatementTxs = sqliteTable(
     description: text('description'),
     txHash: text('tx_hash'),
     statementMonth: text('statement_month').notNull(),
-    createdAt: text('created_at').notNull().default(now),
+    createdAt: nowColumn('created_at'),
   },
   (table) => [unique('exchange_statement_txs_account_id_external_id_unique').on(table.accountId, table.externalId)],
 )
@@ -327,7 +338,7 @@ export const exchangeStatementTxs = sqliteTable(
 export const etfAccounts = sqliteTable('etf_accounts', {
   id: text('id').primaryKey(),
   displayName: text('display_name').notNull(),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
 })
 
 export const etfHoldings = sqliteTable('etf_holdings', {
@@ -338,7 +349,7 @@ export const etfHoldings = sqliteTable('etf_holdings', {
   ticker: text('ticker').notNull(),
   shares: text('shares').notNull(),
   datePurchased: text('date_purchased'),
-  createdAt: text('created_at').notNull().default(now),
+  createdAt: nowColumn('created_at'),
 })
 
 export const etfBalanceSnapshots = sqliteTable(
@@ -365,7 +376,7 @@ export const accountHistorySyncs = sqliteTable(
     toBlockHeight: integer('to_block_height').notNull(),
     rangeStart: text('range_start').notNull(),
     rangeEnd: text('range_end').notNull(),
-    syncedAt: text('synced_at').notNull().default(now),
+    syncedAt: nowColumn('synced_at'),
     syncVersion: integer('sync_version').notNull().default(1),
   },
   (table) => [
