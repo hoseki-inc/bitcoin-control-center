@@ -6,9 +6,14 @@ import { fileURLToPath } from 'node:url'
 
 // Each skip is tracked in https://github.com/hoseki-inc/bitcoin-control-center/issues/383,
 // with why it's safe for now and what clears it.
+// Bare GHSA keys apply across projects. Prefix a key with the project to limit its scope.
 const skipped = new Map([
   ['GHSA-g3hv-75wg-m249', 'minimatch, until our dependencies move to minimatch 11'],
   ['GHSA-c859-jr93-m5j4', 'minimatch, until our dependencies move to minimatch 11'],
+  [
+    'desktop:GHSA-c6wh-w8c3-cv3g',
+    "glob, desktop packaging only. Builder streams files into asar and unused Squirrel cleanup passes no glob ignore. Sentinel bundles patched glob 14.0.6. Remove when desktop's lock clears it.",
+  ],
 ])
 
 const blockingSeverities = new Set(['moderate', 'high', 'critical'])
@@ -82,8 +87,10 @@ for (const { name, advisories } of projects) {
     const url = String(field(advisory, 'url'))
     const ghsa = url.split('/').at(-1) ?? url
     const severity = String(field(advisory, 'severity'))
+    const projectKey = `${name}:${ghsa}`
+    seen.add(projectKey)
     seen.add(ghsa)
-    if (blockingSeverities.has(severity) && !skipped.has(ghsa) && !reported.has(ghsa)) {
+    if (blockingSeverities.has(severity) && !skipped.has(ghsa) && !skipped.has(projectKey) && !reported.has(ghsa)) {
       reported.add(ghsa)
       const module = String(field(advisory, 'module_name') ?? field(advisory, 'name'))
       blocking.push(`${name}: ${severity} ${module}: ${String(field(advisory, 'title'))} (${url})`)
