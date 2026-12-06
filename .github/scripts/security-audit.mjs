@@ -9,8 +9,6 @@ import { fileURLToPath } from 'node:url'
 const skipped = new Map([
   ['GHSA-g3hv-75wg-m249', 'minimatch, until our dependencies move to minimatch 11'],
   ['GHSA-c859-jr93-m5j4', 'minimatch, until our dependencies move to minimatch 11'],
-  ['GHSA-ghv9-86vm-4v8m', 'cross-spawn, temporary until 7.1.2 clears the 7-day wait (Sunday Dec 6, 2026)'],
-  ['GHSA-m6qr-m48x-3xhh', 'cross-spawn, temporary until 7.1.2 clears the 7-day wait (Sunday Dec 6, 2026)'],
 ])
 
 const blockingSeverities = new Set(['moderate', 'high', 'critical'])
