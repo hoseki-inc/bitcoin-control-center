@@ -1,10 +1,11 @@
-import { existsSync, lstatSync, readdirSync, readlinkSync } from 'node:fs'
+import { lstatSync, readdirSync, readlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
 import { z } from 'zod'
 import type { AsyncCommandResult } from './process'
 import type { TorMode } from './rules'
 import { isPathInside, processStartTime, wait } from './run'
+import type { freshControl, torInput } from './tor-fixture'
 
 const EnoentErrorSchema = z.object({ code: z.literal('ENOENT') })
 
@@ -430,259 +431,87 @@ export async function waitForCondition(
   await waitForValue(description, async () => ((await check()) ? true : null), timeoutMs, intervalMs)
 }
 
-export interface TorBootstrapSnapshot {
-  state: 'stopped' | 'starting' | 'ready' | 'failed' | 'unavailable'
-  message?: string
-  socksReady?: boolean
-  progress?: number
-}
+export const TorSnapshot = z.object({
+  state: z.enum(['stopped', 'starting', 'ready', 'failed', 'unavailable']),
+  attempt: z.number().int().nonnegative().optional(),
+  socksReady: z.boolean().optional(),
+  progress: z.number().int().min(0).max(100).optional(),
+  message: z.string().optional(),
+  diagnostics: z
+    .object({
+      exitCode: z.number().int().nullable(),
+      signal: z.enum(['SIGTERM', 'SIGKILL', 'SIGINT', 'SIGABRT', 'SIGSEGV']).nullable().catch(null),
+    })
+    .optional(),
+})
 
-export interface TorAttemptDiagnostic {
-  attempt: number
-  durationMs: number
-  socksReadyMs: number | null
-  lastState: TorBootstrapSnapshot['state']
-  lastProgress: number | null
-  message: string | null
-  timeline: string[]
-  torDataSummary: string
-}
-
-export interface TorDataDirSummary {
-  exists: boolean
-  summary: string
-}
-
-export interface RunTorBootstrapWithRetryOptions {
+export async function observeTor(options: {
   torMode: TorMode
-  pollStatus: () => Promise<TorBootstrapSnapshot>
-  clearTorDataDir: () => void
-  triggerStartTor: () => Promise<void>
-  inspectTorDataDir: () => TorDataDirSummary
-  initialTimeoutMs?: number
-  retryTimeoutMs?: number
-  offlineWaitAfterSocksMs?: number
-  pollIntervalMs?: number
-  settleWaitMs?: number
-  waitForFailedTimeoutMs?: number
-  confirmRestartTimeoutMs?: number
+  input: ReturnType<typeof torInput>
+  pollStatus: () => Promise<z.input<typeof TorSnapshot>>
+  control: () => ReturnType<typeof freshControl>
+  save: (facts: string) => void
   sleep?: (ms: number) => Promise<void>
   now?: () => number
-}
-
-export interface RunTorBootstrapWithRetryResult {
-  finalSnapshot: TorBootstrapSnapshot
-  torDataExists: boolean
-  retried: boolean
-  attempts: TorAttemptDiagnostic[]
-  diagnosticSummary: string
-}
-
-export function summarizeTorDataDir(torDataDir: string): TorDataDirSummary {
-  if (!existsSync(torDataDir)) {
-    return { exists: false, summary: 'absent' }
-  }
-  try {
-    const names = readdirSync(torDataDir).sort((a, b) => a.localeCompare(b))
-    if (names.length === 0) {
-      return { exists: true, summary: 'empty' }
-    }
-    const items = names.slice(0, 12).map((name) => {
-      try {
-        const stat = lstatSync(join(torDataDir, name))
-        return stat.isDirectory() ? `${name}/` : `${name}(${stat.size}B)`
-      } catch {
-        return name
-      }
-    })
-    if (names.length > 12) {
-      items.push(`+${names.length - 12} more`)
-    }
-    return { exists: true, summary: items.join(', ') }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return { exists: true, summary: `unreadable(${detail})` }
-  }
-}
-
-export function formatTorBootstrapDiagnostics(attempts: readonly TorAttemptDiagnostic[]): string {
-  return attempts
-    .map((entry) => {
-      const progressText = entry.lastProgress === null ? 'none' : `${entry.lastProgress}%`
-      const socksText = entry.socksReadyMs === null ? 'no' : `@${(entry.socksReadyMs / 1000).toFixed(1)}s`
-      const messageText = entry.message === null ? '' : ` message=${JSON.stringify(entry.message)}`
-      return `attempt ${entry.attempt} (${(entry.durationMs / 1000).toFixed(1)}s): state=${entry.lastState} lastProgress=${progressText} socksReady=${socksText} timeline=[${entry.timeline.join(' -> ')}] torData=[${entry.torDataSummary}]${messageText}`
-    })
-    .join(' | ')
-}
-
-export async function runTorBootstrapWithRetry(
-  options: RunTorBootstrapWithRetryOptions,
-): Promise<RunTorBootstrapWithRetryResult> {
-  const initialTimeoutMs = options.initialTimeoutMs ?? 125_000
-  const retryTimeoutMs = options.retryTimeoutMs ?? 60_000
-  const offlineWaitAfterSocksMs = options.offlineWaitAfterSocksMs ?? 30_000
-  const pollIntervalMs = options.pollIntervalMs ?? 1_000
-  const settleWaitMs = options.settleWaitMs ?? 1_000
-  const waitForFailedTimeoutMs = options.waitForFailedTimeoutMs ?? 15_000
-  const confirmRestartTimeoutMs = options.confirmRestartTimeoutMs ?? 10_000
-  const sleep = options.sleep ?? wait
-  const now = options.now ?? (() => Date.now())
-
-  const runAttempt = async (
-    attemptNumber: number,
-    timeoutMs: number,
-  ): Promise<{ snapshot: TorBootstrapSnapshot; diagnostic: TorAttemptDiagnostic; torDataExists: boolean }> => {
-    const startedAt = now()
-    let socksReadyAt: number | null = null
-    let lastTor: TorBootstrapSnapshot = { state: 'stopped' }
-    let maxProgress: number | null = null
-    const timeline: string[] = []
-    let lastTimelineKey = ''
-
-    const recordEvent = (label: string, elapsedMs: number): void => {
-      if (timeline.length >= 24) {
-        return
-      }
-      timeline.push(`${label}@${(elapsedMs / 1000).toFixed(1)}s`)
-    }
-
-    for (;;) {
-      const tor = await options.pollStatus()
-      const elapsedMs = Math.max(0, now() - startedAt)
-      lastTor = tor
-      if (tor.progress !== undefined) {
-        maxProgress = maxProgress === null ? tor.progress : Math.max(maxProgress, tor.progress)
-      }
-      if (tor.socksReady === true && socksReadyAt === null) {
-        socksReadyAt = now()
-        recordEvent('socksReady', elapsedMs)
-      }
-      const key = `${tor.state}:${tor.progress ?? ''}`
-      if (key !== lastTimelineKey) {
-        lastTimelineKey = key
-        recordEvent(tor.progress === undefined ? tor.state : `${tor.state}:${tor.progress}%`, elapsedMs)
-      }
-      if (tor.state === 'ready' || tor.state === 'failed' || tor.state === 'unavailable') {
-        break
-      }
-      if (elapsedMs >= timeoutMs) {
-        recordEvent('timeout', elapsedMs)
-        break
-      }
-      if (
-        options.torMode === 'allow-offline' &&
-        socksReadyAt !== null &&
-        now() - socksReadyAt >= offlineWaitAfterSocksMs
-      ) {
-        break
-      }
-      await sleep(pollIntervalMs)
-    }
-
-    const torData = options.inspectTorDataDir()
-    const diagnostic: TorAttemptDiagnostic = {
-      attempt: attemptNumber,
-      durationMs: Math.max(0, now() - startedAt),
-      socksReadyMs: socksReadyAt === null ? null : Math.max(0, socksReadyAt - startedAt),
-      lastState: lastTor.state,
-      lastProgress: maxProgress,
-      message: lastTor.message ?? null,
-      timeline,
-      torDataSummary: torData.summary,
-    }
-    return { snapshot: lastTor, diagnostic, torDataExists: torData.exists }
-  }
-
-  const attempts: TorAttemptDiagnostic[] = []
-  const first = await runAttempt(1, initialTimeoutMs)
-  attempts.push(first.diagnostic)
-
-  const canRetry =
-    options.torMode === 'online' &&
-    first.snapshot.state !== 'ready' &&
-    first.snapshot.state !== 'unavailable' &&
-    first.diagnostic.socksReadyMs !== null
-
-  if (!canRetry) {
-    return {
-      finalSnapshot: first.snapshot,
-      torDataExists: first.torDataExists,
-      retried: false,
-      attempts,
-      diagnosticSummary: formatTorBootstrapDiagnostics(attempts),
-    }
-  }
-
-  let settledSnapshot = first.snapshot
-  if (settledSnapshot.state === 'starting') {
-    const waitDeadline = now() + waitForFailedTimeoutMs
-    while (settledSnapshot.state === 'starting' && now() < waitDeadline) {
-      await sleep(pollIntervalMs)
-      settledSnapshot = await options.pollStatus()
-    }
-    if (settledSnapshot.state === 'ready') {
-      const torData = options.inspectTorDataDir()
-      return {
-        finalSnapshot: settledSnapshot,
-        torDataExists: torData.exists,
-        retried: false,
-        attempts,
-        diagnosticSummary: formatTorBootstrapDiagnostics(attempts),
-      }
-    }
-    if (settledSnapshot.state === 'starting') {
-      const torData = options.inspectTorDataDir()
-      return {
-        finalSnapshot: settledSnapshot,
-        torDataExists: torData.exists,
-        retried: false,
-        attempts,
-        diagnosticSummary: `${formatTorBootstrapDiagnostics(attempts)} | retrySkipped=still-starting-after-${waitForFailedTimeoutMs}ms`,
-      }
-    }
-  }
-
-  await sleep(settleWaitMs)
-  const confirmedFailed = await options.pollStatus()
-  if (confirmedFailed.state === 'ready') {
-    const torData = options.inspectTorDataDir()
-    return {
-      finalSnapshot: confirmedFailed,
-      torDataExists: torData.exists,
-      retried: false,
-      attempts,
-      diagnosticSummary: formatTorBootstrapDiagnostics(attempts),
-    }
-  }
-
-  options.clearTorDataDir()
-  await options.triggerStartTor()
-
-  const confirmDeadline = now() + confirmRestartTimeoutMs
-  let retriggered = false
+}): Promise<{ status: z.output<typeof TorSnapshot>; diagnosticSummary: string; controlled: boolean }> {
+  const now = options.now ?? Date.now
+  const started = now()
+  let boundAt: number | undefined
+  const timeline: string[] = []
   for (;;) {
-    const postStart = await options.pollStatus()
-    const restarted = postStart.state === 'ready' || (postStart.state === 'starting' && (postStart.progress ?? 0) <= 50)
-    if (restarted || now() >= confirmDeadline) {
-      break
+    const status = parseUnknown(TorSnapshot, await options.pollStatus()).unwrap()
+    if (status === undefined) {
+      throw new Error('Invalid Tor status')
     }
-    if (!retriggered) {
-      retriggered = true
-      await sleep(Math.min(pollIntervalMs, Math.max(1, confirmDeadline - now())))
-      await options.triggerStartTor()
-      continue
+    const { state, attempt, progress, socksReady, message, diagnostics } = status
+    if (socksReady === true) {
+      boundAt ??= now()
     }
-    await sleep(Math.min(pollIntervalMs, Math.max(1, confirmDeadline - now())))
-  }
-
-  const second = await runAttempt(2, retryTimeoutMs)
-  attempts.push(second.diagnostic)
-  return {
-    finalSnapshot: second.snapshot,
-    torDataExists: second.torDataExists,
-    retried: true,
-    attempts,
-    diagnosticSummary: formatTorBootstrapDiagnostics(attempts),
+    const milestone = [state, progress, socksReady === true ? 'bound' : undefined]
+      .filter((x) => x !== undefined)
+      .join(' ')
+    if (timeline.at(-1) !== milestone && timeline.length < 24) {
+      timeline.push(milestone)
+    }
+    const settled = state === 'ready' || state === 'failed' || state === 'unavailable'
+    const expired = now() - started >= 150_000
+    const offline = options.torMode === 'allow-offline' && boundAt !== undefined && now() - boundAt >= 30_000
+    const changed = attempt !== 1 && state !== 'stopped' && state !== 'unavailable'
+    const first = {
+      input: options.input,
+      attempt,
+      state,
+      socksReady,
+      progress,
+      timeline,
+      exitCode: diagnostics?.exitCode ?? null,
+      signal: diagnostics?.signal ?? null,
+      termination:
+        state === 'failed' && message?.includes('two minutes') === true
+          ? 'manager deadline'
+          : state === 'ready'
+            ? 'running'
+            : 'unknown',
+    }
+    options.save(JSON.stringify({ first }))
+    if (changed) {
+      throw new Error('Expected Tor attempt one')
+    }
+    if (settled || expired || offline) {
+      let diagnosticSummary = JSON.stringify({ first })
+      if (state === 'failed' && options.torMode === 'online') {
+        const result = await options.control()
+        diagnosticSummary = JSON.stringify({
+          first,
+          control: { mode: 'fresh', attempt: 1, dormant: null, cache: 'absent', ...result },
+          outcome: result.ready ? 'first attempt failed' : 'unresolved',
+        })
+      } else if (!settled && !offline) {
+        diagnosticSummary = JSON.stringify({ first, outcome: 'unresolved: harness deadline' })
+      }
+      options.save(diagnosticSummary)
+      return { status, diagnosticSummary, controlled: state === 'failed' && options.torMode === 'online' }
+    }
+    await (options.sleep ?? wait)(500)
   }
 }

@@ -453,11 +453,11 @@ export function classifyTorOutcome(
   if (tor.socksReady !== true) {
     return {
       status: 'failed',
-      detail: `Bundled Tor failed before binding local SOCKS listener (state=${tor.state}${tor.message !== undefined ? `: ${tor.message}` : ''})`,
+      detail: `Bundled Tor failed before binding local SOCKS listener (state=${tor.state})`,
     }
   }
   if (tor.state === 'failed' && tor.message !== undefined && !tor.message.includes('two minutes')) {
-    return { status: 'failed', detail: `Bundled Tor failed after SOCKS bind: ${tor.message}` }
+    return { status: 'failed', detail: 'Bundled Tor failed after SOCKS bind' }
   }
   const progressText = tor.progress !== undefined ? ` at ${tor.progress}%` : ''
   if (mode === 'allow-offline') {
@@ -468,7 +468,7 @@ export function classifyTorOutcome(
   }
   return {
     status: 'failed',
-    detail: `Bundled Tor bound SOCKS but did not finish bootstrapping${progressText}${tor.message !== undefined ? `: ${tor.message}` : ''}`,
+    detail: `Bundled Tor bound SOCKS but did not finish bootstrapping${progressText}`,
   }
 }
 

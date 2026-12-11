@@ -1,5 +1,5 @@
 import { ChildProcess, type SpawnOptions } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -13,25 +13,26 @@ function setup() {
   const child = new ChildProcess()
   const stdout = new PassThrough()
   child.stdout = stdout
-  child.stderr = new PassThrough()
+  const stderr = new PassThrough()
+  child.stderr = stderr
   const kill = vi.spyOn(child, 'kill').mockImplementation(() => {
     queueMicrotask(() => {
       child.emit('exit', 0)
-      child.emit('close', 0)
+      child.emit('close', 0, null)
     })
     return true
   })
   const spawnProcess = vi
     .fn<(command: string, args: string[], options: SpawnOptions) => ChildProcess>()
     .mockReturnValue(child)
-  const tor = new TorManager(directory, join(directory, 'tor'), 1000, spawnProcess, 4242)
+  const tor = new TorManager(directory, join(directory, 'tor'), undefined, spawnProcess, 4242)
   onTestFinished(async () => {
     await tor.stop()
     vi.restoreAllMocks()
     vi.useRealTimers()
     rmSync(directory, { recursive: true, force: true })
   })
-  return { directory, child, stdout, kill, spawnProcess, tor }
+  return { directory, child, stdout, stderr, kill, spawnProcess, tor }
 }
 
 // Tor reports the loopback port it chose before bootstrap completes.
@@ -44,6 +45,26 @@ async function launch(tor: TorManager) {
 }
 
 describe('bundled Tor lifecycle', () => {
+  it('wakes saved dormant state before exposing the proxy', async () => {
+    const { directory, tor, spawnProcess, child, stdout } = setup()
+    const data = join(directory, 'tor-data')
+    mkdirSync(data)
+    writeFileSync(join(data, 'state'), 'Dormant 1\n')
+    spawnProcess.mockImplementationOnce((_, args) => {
+      const dir = args[args.indexOf('--DataDirectory') + 1]
+      const dormant = readFileSync(join(dir, 'state'), 'utf8').includes('Dormant 1')
+      stdout.write(`${LISTENER}Bootstrapped 0% (starting): Starting\n`)
+      if (!dormant || args[args.indexOf('--DormantCanceledByStartup') + 1] === '1') {
+        stdout.write('Bootstrapped 100% (done): Done\n')
+      }
+      return child
+    })
+    const { pending } = await launch(tor)
+    await vi.advanceTimersByTimeAsync(120_000)
+    await expect(pending).resolves.toMatchObject({ state: 'ready', socksReady: true })
+    expect(tor.getSocksProxy()?.port).toBe(49321)
+  })
+
   it('waits for complete bootstrap output across chunks and uses the loopback port Tor chose', async () => {
     const { tor, stdout, spawnProcess } = setup()
     const { pending } = await launch(tor)
@@ -115,13 +136,60 @@ describe('bundled Tor lifecycle', () => {
   it('fails a bootstrap timeout, terminates that child, and permits an explicit retry', async () => {
     const { tor, stdout, kill, spawnProcess } = setup()
     const { pending } = await launch(tor)
-    await vi.advanceTimersByTimeAsync(1000)
-    await expect(pending).resolves.toMatchObject({ state: 'failed' })
+    stdout.write(`${LISTENER}Bootstrapped 0% (starting): Starting\n`)
+    const args = spawnProcess.mock.calls[0]?.[1] ?? []
+    const wake = args.indexOf('--DormantCanceledByStartup')
+    expect(args.slice(wake, wake + 2)).toEqual(['--DormantCanceledByStartup', '1'])
+    await vi.advanceTimersByTimeAsync(119_999)
+    expect(tor.getStatus()).toEqual({ state: 'starting', attempt: 1, progress: 0, socksReady: true })
+    expect(tor.getSocksProxy()).toBeNull()
+    expect(kill).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
     expect(kill).toHaveBeenCalledWith('SIGTERM')
+    await expect(pending).resolves.toMatchObject({
+      state: 'failed',
+      attempt: 1,
+      socksReady: true,
+      message: 'Tor could not connect within two minutes.',
+    })
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(spawnProcess).toHaveBeenCalledTimes(1)
+    expect(tor.getSocksProxy()).toBeNull()
     const { pending: retry } = await launch(tor)
+    expect(tor.getStatus()).toMatchObject({ state: 'starting', attempt: 2 })
+    expect(tor.getSocksProxy()).toBeNull()
     stdout.write(`${LISTENER}Bootstrapped 100% (done): Done\n`)
     await expect(retry).resolves.toMatchObject({ state: 'ready' })
     expect(spawnProcess).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports a neutral timeout and only bounded, redacted output after shutdown', async () => {
+    const { tor, stdout, stderr } = setup()
+    const { pending } = await launch(tor)
+    stdout.write(LISTENER + '[notice] private.example\n'.repeat(100) + 'Bootstrapped ')
+    stdout.write('0% (starting): Starting\n')
+    stderr.write('[warn] secret@private.example\n')
+    await vi.advanceTimersByTimeAsync(120_000)
+    await expect(pending).resolves.toMatchObject({
+      state: 'failed',
+      message: 'Tor could not connect within two minutes.',
+      diagnostics: {
+        events: [...Array<string>(14).fill('stdout notice'), 'stdout bootstrap 0%', 'stderr warn'],
+        exitCode: 0,
+        signal: null,
+      },
+    })
+  })
+
+  it('retains the termination signal when Tor dies during bootstrap', async () => {
+    const { tor, child } = setup()
+    const { pending } = await launch(tor)
+    child.emit('exit', null, 'SIGKILL')
+    child.emit('close', null, 'SIGKILL')
+    await expect(pending).resolves.toMatchObject({
+      state: 'failed',
+      diagnostics: { exitCode: null, signal: 'SIGKILL' },
+    })
   })
 
   it('revokes readiness when a running Tor process exits', async () => {
@@ -131,7 +199,8 @@ describe('bundled Tor lifecycle', () => {
     await pending
     expect(tor.getSocksProxy()).not.toBeNull()
     child.emit('exit', 1)
-    child.emit('close', 1)
+    child.emit('close', 1, null)
+    expect(tor.getStatus().diagnostics?.exitCode).toBe(1)
     expect(tor.getStatus().state).toBe('failed')
     expect(tor.getSocksProxy()).toBeNull()
   })
@@ -151,7 +220,7 @@ describe('bundled Tor lifecycle', () => {
     kill.mockImplementation((signal) => {
       if (signal === 'SIGKILL') {
         queueMicrotask(() => {
-          child.emit('close', 0)
+          child.emit('close', 0, null)
         })
       }
       return true

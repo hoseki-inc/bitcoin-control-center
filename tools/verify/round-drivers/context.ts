@@ -206,7 +206,7 @@ export const HELPER_STEP_BOUNDS_MS = {
   emulatorPressMargin: 30_000,
   launch: 60_000,
   cleanup: 45_000,
-  smoke: 270_000,
+  smoke: 420_000,
   fallback: 60_000,
 } as const
 

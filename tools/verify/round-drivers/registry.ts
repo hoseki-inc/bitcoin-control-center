@@ -61,6 +61,7 @@ const DESKTOP_WEB_RECIPES = new Set([
 const ELECTRON_RECIPES = new Set([
   'notices-release',
   'settings-electrum-tor',
+  'settings-tor-dormant',
   'onboarding-server-tor',
   'statement-pdf-download',
   'desktop-shell',
@@ -114,6 +115,9 @@ export function launchSpecForMappedRecipe(recipeId: string, appBundle?: string):
   }
   if (pin) {
     flags.push('--pin')
+  }
+  if (recipeId === 'settings-tor-dormant') {
+    flags.push('--tor-dormant')
   }
   if (recipeId === 'notices-release') {
     flags.push('--release-tag', 'v99.0.0_0')

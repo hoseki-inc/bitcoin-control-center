@@ -119,6 +119,8 @@ Recipes on one run share its database, its fakes and its faults. `evidence begin
 
 ### Retries
 
+- Pair settings-electrum-tor with settings-tor-dormant (`launch --electron --tor-dormant`) on separate runs. Preserve the first Tor outcome and input facts. Never clear tor-data to retry. A separate fresh control only diagnoses failure. Keep a failed first start failed, and mark dual failure unresolved. Never infer network blockage from a timeout.
+
 - One retry per recipe: a first attempt and one more, to tell a flake from a failure. `evidence begin` refuses a third recorded attempt on a run. Fix the cause and try again on a new run, which counts as a new attempt in the results.
 - A pass after a failed first attempt is reported as `Verified on retry (flaky)`, with the earlier failure, until the cause is fixed. Never leave a failed attempt out of the totals.
 - Abandon only an attempt that is open. Once recorded, an attempt stays.
