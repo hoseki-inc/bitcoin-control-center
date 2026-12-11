@@ -1,13 +1,4 @@
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { parseUnknown } from '@hoseki/packages/result/lib/parse'
@@ -47,14 +38,13 @@ import {
   evaluateCleanShutdown,
   findMainProcessErrors,
   matchesAnyPortfolioUsdQuote,
+  observeTor,
   parseLsofOpenFiles,
   parseScopedUsdAmount,
   parseVerifyDownloadEvent,
   reloadAfterInitialLoad,
-  runTorBootstrapWithRetry,
   smokeRunProblem,
   snapshotDir,
-  summarizeTorDataDir,
   verifyFolderUntouched,
   waitForCondition,
   waitForValue,
@@ -64,9 +54,8 @@ const VERIFY_BIN = join(REPO_ROOT, HELPER)
 const LAUNCH_TIMEOUT_MS = 15 * 60_000
 const HELPER_TIMEOUT_MS = 180_000
 const UI_TIMEOUT_MS = 30_000
-const TOR_ONLINE_TIMEOUT_MS = 125_000
-const TOR_RETRY_TIMEOUT_MS = 60_000
-const TOR_OFFLINE_WAIT_AFTER_SOCKS_MS = 30_000
+import { freshControl, torInput } from './tor-fixture'
+
 const SEEDED_TOTAL_BTC = 1.79999
 const SEEDED_ACCOUNT_COUNT = 3
 
@@ -774,30 +763,34 @@ try {
 
       await runStep('5. Bundled Tor startup', async () => {
         await page.getByRole('button', { name: 'New connection' }).click()
+        const torDataDir = join(userDataDir, 'tor-data')
+        const input = torInput(torDataDir)
+        if (input.mode !== 'fresh') {
+          throw new Error('Expected fresh Tor input')
+        }
         const torCheckbox = page.locator('#connection-tor')
         if (!(await torCheckbox.isChecked())) {
           await page.locator('label[for="connection-tor"]').click()
         }
 
-        const torDataDir = join(userDataDir, 'tor-data')
-        const bootstrap = await runTorBootstrapWithRetry({
+        const bootstrap = await observeTor({
           torMode,
+          input,
           pollStatus: async () => (await client.portalProve.settings.electrumStatus.query()).tor,
-          clearTorDataDir: () => {
-            rmSync(torDataDir, { recursive: true, force: true })
+          control: async () => freshControl(appBundle, paths.runDir),
+          save: (facts) => {
+            ctx.torDiagnostics = facts
+            writeFileSync(join(evidenceDir, 'tor.json'), facts)
           },
-          triggerStartTor: async () => {
-            await client.portalProve.settings.startTor.mutate()
-          },
-          inspectTorDataDir: () => summarizeTorDataDir(torDataDir),
-          initialTimeoutMs: TOR_ONLINE_TIMEOUT_MS,
-          retryTimeoutMs: TOR_RETRY_TIMEOUT_MS,
-          offlineWaitAfterSocksMs: TOR_OFFLINE_WAIT_AFTER_SOCKS_MS,
         })
-        ctx.torRetried = bootstrap.retried
-        ctx.torDiagnostics = bootstrap.diagnosticSummary
-
-        const outcome = classifyTorOutcome(torMode, bootstrap.finalSnapshot, bootstrap.torDataExists)
+        ctx.torRetried = bootstrap.controlled
+        const outcome = classifyTorOutcome(torMode, bootstrap.status, existsSync(torDataDir))
+        if (outcome.status === 'connected') {
+          await page.locator('label.chakra-switch[data-tor="ready"]').waitFor()
+          if (!(await torCheckbox.isChecked())) {
+            throw new Error('Tor switch disabled')
+          }
+        }
         const shot = await capture(page, '07-settings-tor.png')
 
         if (await torCheckbox.isChecked()) {
@@ -807,10 +800,9 @@ try {
         if (outcome.status === 'failed') {
           throw new Error(`${outcome.detail} [${bootstrap.diagnosticSummary}]`)
         }
-        const retryNote = bootstrap.retried ? ` after 1 bootstrap retry [${bootstrap.diagnosticSummary}]` : ''
         return {
           status: outcome.status === 'offline-unverified' ? 'offline-unverified' : 'pass',
-          detail: `${outcome.detail}${retryNote}`,
+          detail: outcome.detail,
           screenshot: shot,
         }
       })

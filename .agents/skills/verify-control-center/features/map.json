@@ -2317,7 +2317,13 @@
             {
               "id": "tor",
               "kind": "edge",
-              "does": "Connect via Tor starts Tor with its progress; an onion address keeps Tor on; leaving Tor asks first",
+              "does": "Connect via Tor starts fresh Tor to readiness; an onion address keeps Tor on; leaving Tor asks first",
+              "needs": "electron"
+            },
+            {
+              "id": "tor-dormant",
+              "kind": "edge",
+              "does": "Connect via Tor wakes saved dormant state and reaches ready",
               "needs": "electron"
             },
             {
@@ -2342,6 +2348,7 @@
                 "invalid"
               ]
             },
+            { "file": "settings-tor-dormant.md", "proves": ["tor-dormant"] },
             { "file": "settings-electrum-tor.md", "proves": ["tor"] }
           ]
         }

@@ -13,6 +13,7 @@ export interface TorStatus {
   attempt?: number
   /** True once Tor has bound its local loopback SOCKS listener. */
   socksReady?: boolean
+  diagnostics?: { events: string[]; exitCode: number | null; signal: NodeJS.Signals | null }
 }
 
 export class TorManager {
@@ -106,6 +107,9 @@ export class TorManager {
           '127.0.0.1:auto',
           '--DataDirectory',
           dataDir,
+          // A saved dormant client would wait for traffic we withhold until bootstrap.
+          '--DormantCanceledByStartup',
+          '1',
           '--GeoIPFile',
           '',
           '--GeoIPv6File',
@@ -125,6 +129,27 @@ export class TorManager {
     }
     const child = this.child
     await new Promise<void>((resolve) => {
+      // Keep only recognized events. Even notice lines can contain network details.
+      const events: string[] = []
+      const record = (event: string): void => {
+        events.push(event)
+        if (events.length > 16) {
+          events.shift()
+        }
+      }
+      const monitor = (source: string) => {
+        let tail = ''
+        return (chunk: Buffer): void => {
+          const text = tail + chunk.toString()
+          for (const match of text.matchAll(/Bootstrapped (100|\d{1,2})%|\[(warn|err|notice)\]/g)) {
+            if (match.index + match[0].length > tail.length) {
+              record(match[1] ? `${source} bootstrap ${match[1]}%` : `${source} ${match[2]}`)
+            }
+          }
+          // Allow a token to span chunks without retaining whole lines.
+          tail = text.slice(-18)
+        }
+      }
       let buffer = ''
       let finished = false
       const finish = (): void => {
@@ -166,21 +191,23 @@ export class TorManager {
         }
       }
       const timer = setTimeout(() => {
-        fail('Tor could not connect within two minutes. Check your network.')
+        fail('Tor could not connect within two minutes.')
       }, this.bootstrapTimeout)
       this.finishStart = finish
       child.stdout?.on('data', onData)
-      // Consume both pipes without logging network details or unbounded daemon output.
-      child.stdout?.resume()
-      child.stderr?.resume()
+      child.stdout?.on('data', monitor('stdout'))
+      child.stderr?.on('data', monitor('stderr'))
       child.once('error', () => {
         fail('Tor could not start.')
       })
       child.once('exit', () => {
         fail('Tor stopped unexpectedly.')
       })
-      child.once('close', () => {
+      child.once('close', (exitCode, signal) => {
         if (this.child === child) {
+          if (this.status.state === 'failed') {
+            this.status.diagnostics = { events, exitCode, signal }
+          }
           this.child = null
           this.socksPort = null
         }

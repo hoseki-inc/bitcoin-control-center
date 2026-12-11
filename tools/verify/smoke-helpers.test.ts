@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'vitest'
+import { launchSpecForMappedRecipe } from './round-drivers/registry'
 import {
   type StepResult,
   computeSmokeVerdict,
@@ -12,18 +13,18 @@ import {
   isCleanShutdownStepDetail,
   isWithinPortfolioUsdTolerance,
   matchesAnyPortfolioUsdQuote,
+  observeTor,
   parseLsofOpenFiles,
   parseScopedUsdAmount,
   parseVerifyDownloadEvent,
   reloadAfterInitialLoad,
-  runTorBootstrapWithRetry,
   smokeRunProblem,
   snapshotDir,
-  summarizeTorDataDir,
   verifyCleanShutdownLog,
   verifyFolderUntouched,
   waitForCondition,
 } from './smoke-helpers'
+import { dormantState } from './tor-fixture'
 
 function makeAllEightPassingSteps(): StepResult[] {
   return [
@@ -466,226 +467,85 @@ describe('reloadAfterInitialLoad', () => {
   })
 })
 
-describe('runTorBootstrapWithRetry', () => {
-  it('waits for failed state to settle, clears tor-data, confirms restart, and records both attempts on recovery', async () => {
-    let clock = 0
-    let clears = 0
-    let triggers = 0
-    const events: string[] = []
-    const polls: Array<{
-      state: 'stopped' | 'starting' | 'ready' | 'failed' | 'unavailable'
-      progress?: number
-      socksReady?: boolean
-      message?: string
-    }> = [
-      { state: 'starting', progress: 0, socksReady: false },
-      { state: 'starting', progress: 10, socksReady: true },
-      { state: 'starting', progress: 25, socksReady: true },
-      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
-      // Settle check after 1 s
-      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
-      // Post-first-mutate check still shows stale failed -> re-mutate once
-      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
-      // Post-second-mutate confirms starting with low progress
-      { state: 'starting', progress: 0, socksReady: false },
-      // Attempt 2 polls
-      { state: 'starting', progress: 50, socksReady: true },
-      { state: 'ready', progress: 100, socksReady: true },
-    ]
-
-    const res = await runTorBootstrapWithRetry({
-      torMode: 'online',
-      pollStatus: async () => polls.shift() ?? { state: 'failed', socksReady: true },
-      clearTorDataDir: () => {
-        clears += 1
-        events.push(`clear@${clock}`)
-      },
-      triggerStartTor: async () => {
-        triggers += 1
-        events.push(`trigger#${triggers}@${clock}`)
-      },
-      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B), cached-certs(1200B)' }),
-      initialTimeoutMs: 125_000,
-      retryTimeoutMs: 60_000,
-      pollIntervalMs: 1_000,
-      settleWaitMs: 1_000,
-      confirmRestartTimeoutMs: 10_000,
-      sleep: async (ms) => {
-        clock += ms
-      },
-      now: () => clock,
-    })
-
-    assert.equal(clears, 1)
-    assert.equal(triggers, 2)
-    assert.deepEqual(events, ['clear@4000', 'trigger#1@4000', 'trigger#2@5000'])
-    assert.equal(res.retried, true)
-    assert.equal(res.finalSnapshot.state, 'ready')
-    assert.equal(res.attempts.length, 2)
-    assert.equal(res.attempts[0]?.lastProgress, 25)
-    assert.equal(res.attempts[1]?.lastProgress, 100)
-    assert.ok(res.diagnosticSummary.includes('attempt 1'))
-    assert.ok(res.diagnosticSummary.includes('lastProgress=25%'))
-    assert.ok(res.diagnosticSummary.includes('attempt 2'))
-    assert.ok(res.diagnosticSummary.includes('state=ready'))
+describe('Tor preconditions', () => {
+  it('pairs independent seeded app launches with different Tor histories', () => {
+    const spec = launchSpecForMappedRecipe('settings-tor-dormant')
+    assert.ok(spec.seed && spec.electron)
+    assert.deepEqual(spec.flags, ['--electron', '--tor-dormant'])
+    assert.deepEqual(launchSpecForMappedRecipe('settings-electrum-tor').flags, ['--electron'])
   })
-
-  it('waits for product failed state first when attempt 1 ends on smoke timeout while still starting', async () => {
-    let clock = 0
-    let clears = 0
-    let triggers = 0
-    const polls: Array<{
-      state: 'stopped' | 'starting' | 'ready' | 'failed' | 'unavailable'
-      progress?: number
-      socksReady?: boolean
-      message?: string
-    }> = [
-      // Attempt 1 hits smoke timeout at 2_000ms while still starting
-      { state: 'starting', progress: 20, socksReady: true },
-      { state: 'starting', progress: 20, socksReady: true },
-      { state: 'starting', progress: 20, socksReady: true },
-      // waitForFailed sees starting once, then failed
-      { state: 'starting', progress: 20, socksReady: true },
-      { state: 'failed', socksReady: true, message: 'Tor could not connect within two minutes.' },
-      // settle check after 1s
-      { state: 'failed', socksReady: true },
-      // post-mutate confirms starting
-      { state: 'starting', progress: 5, socksReady: false },
-      // Attempt 2 succeeds
-      { state: 'ready', progress: 100, socksReady: true },
-    ]
-
-    const res = await runTorBootstrapWithRetry({
-      torMode: 'online',
-      pollStatus: async () => polls.shift() ?? { state: 'failed', socksReady: true },
-      clearTorDataDir: () => {
-        clears += 1
-      },
-      triggerStartTor: async () => {
-        triggers += 1
-      },
-      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B)' }),
-      initialTimeoutMs: 2_000,
-      retryTimeoutMs: 10_000,
-      pollIntervalMs: 1_000,
-      settleWaitMs: 1_000,
-      waitForFailedTimeoutMs: 5_000,
-      sleep: async (ms) => {
-        clock += ms
-      },
-      now: () => clock,
-    })
-
-    assert.equal(clears, 1)
-    assert.equal(triggers, 1)
-    assert.equal(res.retried, true)
-    assert.equal(res.finalSnapshot.state, 'ready')
-    assert.equal(res.attempts[0]?.lastState, 'starting')
-  })
-
-  it('skips retry without clearing tor-data if product stays stuck in starting past waitForFailedTimeoutMs', async () => {
-    let clock = 0
-    let clears = 0
-    let triggers = 0
-    const res = await runTorBootstrapWithRetry({
-      torMode: 'online',
-      pollStatus: async () => ({ state: 'starting', progress: 20, socksReady: true }),
-      clearTorDataDir: () => {
-        clears += 1
-      },
-      triggerStartTor: async () => {
-        triggers += 1
-      },
-      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B)' }),
-      initialTimeoutMs: 2_000,
-      waitForFailedTimeoutMs: 3_000,
-      pollIntervalMs: 1_000,
-      sleep: async (ms) => {
-        clock += ms
-      },
-      now: () => clock,
-    })
-
-    assert.equal(clears, 0)
-    assert.equal(triggers, 0)
-    assert.equal(res.retried, false)
-    assert.equal(res.finalSnapshot.state, 'starting')
-    assert.ok(res.diagnosticSummary.includes('retrySkipped=still-starting-after-3000ms'))
-  })
-
-  it('caps retries at one and reports full bootstrap timeline and tor-data summary when both attempts fail', async () => {
-    let clock = 0
-    let clears = 0
-    let triggers = 0
-    const res = await runTorBootstrapWithRetry({
-      torMode: 'online',
-      pollStatus: async () => ({
-        state: 'failed',
-        socksReady: true,
-        progress: clears === 0 ? 15 : 40,
-        message: 'Tor could not connect within two minutes.',
-      }),
-      clearTorDataDir: () => {
-        clears += 1
-      },
-      triggerStartTor: async () => {
-        triggers += 1
-      },
-      inspectTorDataDir: () => ({ exists: true, summary: 'state(512B)' }),
-      pollIntervalMs: 1_000,
-      settleWaitMs: 1_000,
-      confirmRestartTimeoutMs: 2_000,
-      sleep: async (ms) => {
-        clock += ms
-      },
-      now: () => clock,
-    })
-
-    assert.equal(clears, 1)
-    assert.equal(triggers, 2)
-    assert.equal(res.retried, true)
-    assert.equal(res.finalSnapshot.state, 'failed')
-    assert.equal(res.attempts.length, 2)
-    assert.ok(res.diagnosticSummary.includes('lastProgress=15%'))
-    assert.ok(res.diagnosticSummary.includes('lastProgress=40%'))
-    assert.ok(res.diagnosticSummary.includes('torData=[state(512B)]'))
-  })
-
-  it('does not retry when Tor fails before binding SOCKS, and summarizes tor-data directory files safely', async () => {
-    let clears = 0
-    let triggers = 0
-    const res = await runTorBootstrapWithRetry({
-      torMode: 'online',
-      pollStatus: async () => ({
-        state: 'failed',
-        socksReady: false,
-        message: 'Bundled Tor is missing.',
-      }),
-      clearTorDataDir: () => {
-        clears += 1
-      },
-      triggerStartTor: async () => {
-        triggers += 1
-      },
-      inspectTorDataDir: () => ({ exists: false, summary: 'absent' }),
-    })
-
-    assert.equal(clears, 0)
-    assert.equal(triggers, 0)
-    assert.equal(res.retried, false)
-    assert.equal(res.attempts.length, 1)
-    assert.ok(res.diagnosticSummary.includes('socksReady=no'))
-
-    const root = mkdtempSync(join(tmpdir(), 'verify-tor-data-'))
-    try {
-      assert.deepEqual(summarizeTorDataDir(join(root, 'missing')), { exists: false, summary: 'absent' })
-      const torDir = join(root, 'tor-data')
-      mkdirSync(torDir)
-      assert.deepEqual(summarizeTorDataDir(torDir), { exists: true, summary: 'empty' })
-      writeFileSync(join(torDir, 'state'), 'abc')
-      assert.deepEqual(summarizeTorDataDir(torDir), { exists: true, summary: 'state(3B)' })
-    } finally {
-      rmSync(root, { recursive: true, force: true })
+  it('preserves generated fields, rejects duplicate, malformed or bare records', () => {
+    const state = 'TorVersion Tor test\nLastWritten test\n'
+    const saved = state + 'Dormant 0\nOther field\n'
+    assert.equal(dormantState(saved, 1), state + 'Dormant 1\nOther field\n')
+    assert.equal(dormantState(dormantState(state, 1), 1), state + '\nDormant 1\n')
+    for (const bad of ['Dormant 1\n', saved + 'Dormant 1\n', state + 'Dormant bogus']) {
+      assert.throws(() => dormantState(bad, 1))
     }
+  })
+})
+
+describe('observeTor', () => {
+  const input = { mode: 'seeded', dormant: 1, cache: 'current' } as const
+  const base = {
+    input,
+    torMode: 'online' as const,
+    control: async () => assert.fail('unexpected control'),
+    save: () => {},
+  }
+  for (const ready of [true, false]) {
+    it(`retains a failed first result when fresh control ready=${String(ready)}`, async () => {
+      const evidence: string[] = []
+      const res = await observeTor({
+        ...base,
+        pollStatus: async () => ({
+          state: 'failed',
+          attempt: 1,
+          socksReady: true,
+          message: 'sensitive',
+          diagnostics: { exitCode: 0, signal: null, events: ['sensitive'] },
+        }),
+        control: async () => {
+          assert.match(evidence[0] ?? '', /failed/)
+          return {
+            ready,
+            socksReady: true,
+            progress: ready ? 100 : 0,
+            termination: 'probe deadline',
+            timeline: [0],
+            signal: null,
+            exitCode: 0,
+          }
+        },
+        save: (facts) => {
+          evidence.push(facts)
+        },
+      })
+      assert.equal(res.status.state, 'failed')
+      assert.ok(res.controlled)
+      assert.match(res.diagnosticSummary, ready ? /first attempt failed/ : /unresolved/)
+      assert.match(res.diagnosticSummary, /"dormant":1/)
+      assert.doesNotMatch(evidence.join(''), /sensitive/)
+    })
+  }
+  it('allows a full manager deadline, bounds milestones and leaves a stuck harness unresolved', async () => {
+    let ms = 0
+    const res = await observeTor({
+      ...base,
+      now: () => ms,
+      sleep: async (delta) => {
+        ms += delta
+      },
+      pollStatus: async () => ({ state: 'starting', attempt: 1, progress: (ms / 500) % 100, socksReady: true }),
+    })
+    assert.ok(ms > 120000)
+    assert.match(res.diagnosticSummary, /unresolved/)
+    assert.ok(res.diagnosticSummary.length < 1000)
+  })
+  it('rejects a later ready attempt', async () => {
+    await assert.rejects(
+      observeTor({ ...base, pollStatus: async () => ({ state: 'ready', attempt: 2, socksReady: true }) }),
+      /attempt one/,
+    )
   })
 })

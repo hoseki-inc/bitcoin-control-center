@@ -60,6 +60,7 @@ import {
   withRunLock,
   writeRunState,
 } from './run'
+import { seedDormantTor } from './tor-fixture'
 import { prepareSentinelBuild, prepareWebBuild, sentinelEsbuildArgs } from './web-build-cache'
 
 const recordHelperStats = trackHelperStats('launch')
@@ -83,6 +84,7 @@ const CdpTargetListSchema = z.array(
 const { values } = readArgs(
   {
     run: { type: 'string' },
+    'tor-dormant': { type: 'boolean' },
     fresh: { type: 'boolean' },
     desktop: { type: 'boolean' },
     pin: { type: 'boolean' },
@@ -101,6 +103,7 @@ const { values } = readArgs(
       'helpers/verify launch [--fresh] [--desktop | --pin | --electron ...] [--emulator ledger|trezor ...]. Starts a run and prints its ID and URL.',
     flags: {
       run: 'Run ID (default: a new one).',
+      'tor-dormant': 'Validate and seed dormant Tor before Electron starts.',
       fresh: 'Start with an empty app: skip the seed, for onboarding and empty-state journeys.',
       desktop: 'Run Sentinel and the web app as the desktop app does, in your browser (for desktop-web features).',
       pin: "Turn on PINs with Umbrel rules; the run's test PIN is 246813.",
@@ -121,6 +124,9 @@ const fresh = values.fresh === true
 const desktop = values.desktop === true
 const pin = values.pin === true
 const electron = values.electron === true
+if (values['tor-dormant'] === true && !electron) {
+  fail('--tor-dormant requires --electron')
+}
 const appPath = values.app
 const setupPinInUi = values['setup-pin-in-ui'] === true
 const releaseTag = values['release-tag']
@@ -699,6 +705,10 @@ if (electron) {
       electronExtraArgs.push(`--proxy-server=socks5://127.0.0.1:${socksPort}`, '--proxy-bypass-list=<-loopback>')
     }
 
+    if (values['tor-dormant'] === true) {
+      const proof = await seedDormantTor(copiedApp, paths.runDir, userDataDir)
+      writeFileSync(join(paths.logsDir, 'tor-seed.json'), JSON.stringify(proof), { flag: 'wx' })
+    }
     console.log('Starting the packaged Electron app')
     const electronBin = join(copiedApp, 'Contents/MacOS/Bitcoin Control Center')
     const electronProcess = await startProcess(

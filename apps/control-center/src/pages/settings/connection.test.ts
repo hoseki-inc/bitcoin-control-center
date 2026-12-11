@@ -64,6 +64,7 @@ interface TorStatusFixture {
   progress?: number
   attempt?: number
 }
+const TOR_TIMEOUT = 'Tor could not connect within two minutes.'
 let torStatus: TorStatusFixture
 let torAttempts: number
 // Simulates Tor failing before settings can observe "starting", such as a missing binary.
@@ -489,9 +490,13 @@ describe('desktop connection settings', () => {
       const advance = useStepTimers()
       await render()
       await turnTorOn()
-      torStatus = { state: 'failed', message: 'Tor could not connect within two minutes.', attempt: 1 }
+      torStatus = {
+        state: 'failed',
+        message: TOR_TIMEOUT,
+        attempt: 1,
+      }
       await advance(1000)
-      expect(container.textContent).toContain('Tor could not connect within two minutes.')
+      expect(container.textContent).toContain(TOR_TIMEOUT)
       expect(container.textContent).toContain('Test or Connect tries Tor again.')
       expect(torSwitch().checked).toBe(true)
       // Retrying never offers a direct connection: it starts Tor again and stays on Tor.
@@ -1256,7 +1261,11 @@ describe('desktop saved connections', () => {
       await type(field('connection-nickname'), 'Remote')
       await type(hostInput(), 'remote.example')
       await turnTorOn()
-      torStatus = { state: 'failed', message: 'Tor could not connect within two minutes.', attempt: 1 }
+      torStatus = {
+        state: 'failed',
+        message: TOR_TIMEOUT,
+        attempt: 1,
+      }
       await advance(1000)
       expect(torSwitch().checked).toBe(true)
       await click(formButton('Save'))
@@ -1347,7 +1356,11 @@ describe('desktop saved connections', () => {
       await type(field('connection-nickname'), 'Remote')
       await type(hostInput(), 'remote.example')
       await turnTorOn()
-      torStatus = { state: 'failed', message: 'Tor could not connect within two minutes.', attempt: 1 }
+      torStatus = {
+        state: 'failed',
+        message: TOR_TIMEOUT,
+        attempt: 1,
+      }
       await advance(1000)
       await click(formButton('Save & Connect'))
       expect(document.body.textContent).not.toContain('Connect without Tor?')
@@ -1370,7 +1383,11 @@ describe('desktop saved connections', () => {
       await type(hostInput(), 'example1234.onion')
       expect(formButton('Save').disabled).toBe(true)
       await turnTorOn()
-      torStatus = { state: 'failed', message: 'Tor could not connect within two minutes.', attempt: 1 }
+      torStatus = {
+        state: 'failed',
+        message: TOR_TIMEOUT,
+        attempt: 1,
+      }
       await advance(1000)
       await click(torSwitch())
       expect(document.body.textContent).toContain('Tor is currently down')
@@ -1511,18 +1528,18 @@ describe('desktop saved connections', () => {
       const advance = useStepTimers()
       activeProfile().torEnabled = true
       torStatus = { state: 'ready', attempt: 1 }
-      testResponse = Promise.resolve(trpcError('Tor could not connect within two minutes.'))
+      testResponse = Promise.resolve(trpcError(TOR_TIMEOUT))
       await render()
       await advance(0)
       await click(button('Test Connection'))
       await flush()
-      expect(container.textContent).toContain('Tor could not connect within two minutes.')
+      expect(container.textContent).toContain(TOR_TIMEOUT)
       torStatus = { state: 'failed', message: 'Tor could not start.', attempt: 1 }
       await advance(10_000)
-      expect(container.textContent).not.toContain('Tor could not connect within two minutes.')
+      expect(container.textContent).not.toContain(TOR_TIMEOUT)
       torStatus = { state: 'ready', attempt: 2 }
       await advance(10_000)
-      expect(container.textContent).not.toContain('Tor could not connect within two minutes.')
+      expect(container.textContent).not.toContain(TOR_TIMEOUT)
     })
   })
 

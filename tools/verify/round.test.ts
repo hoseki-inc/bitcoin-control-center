@@ -1119,9 +1119,9 @@ describe('round-runner helpers', () => {
   it('gives add-ledger its 360s watchdog budget and logs elapsed/remaining phase time', () => {
     assert.equal(watchdogTimeoutFor('add-ledger'), ADD_LEDGER_WATCHDOG_MS)
     assert.equal(ADD_LEDGER_WATCHDOG_MS, 360_000)
-    assert.equal(watchdogTimeoutFor('packaged-smoke'), 270_000)
+    assert.equal(watchdogTimeoutFor('packaged-smoke'), 420_000)
     assert.equal(watchdogTimeoutFor('pin-lock'), 240_000)
-    assert.equal(watchdogTimeoutFor('onboarding-server-tor'), 240_000)
+    assert.equal(watchdogTimeoutFor('onboarding-server-tor'), 420_000)
     assert.equal(watchdogTimeoutFor('manual-flex'), 300_000)
     assert.equal(watchdogTimeoutFor('manual-nanosp'), 300_000)
     assert.equal(watchdogTimeoutFor('accounts-sync-electrum'), 240_000)
@@ -1149,7 +1149,7 @@ describe('round-runner helpers', () => {
   it('defines a journey ceiling in RECIPE_CEILING_MS for every planned recipe', () => {
     const plan = buildRoundPlan('c8-check', loadMappedRecipeIds())
     const ceilingEntries = new Map<string, number>(Object.entries(RECIPE_CEILING_MS))
-    assert.equal(plan.length, 92)
+    assert.equal(plan.length, 93)
     for (const item of plan) {
       const ceiling = ceilingEntries.get(item.recipe)
       assert.ok(
@@ -2311,8 +2311,8 @@ describe('round-runner helpers', () => {
     assert.deepEqual(parity.failures, [])
   })
 
-  it('surfaces a packaged-smoke Tor retry from smoke.json (pass or fail) with a short retryNote pointer and gives packaged-smoke a 270s watchdog', () => {
-    assert.equal(watchdogTimeoutFor('packaged-smoke'), 270_000)
+  it('surfaces a packaged-smoke Tor retry from smoke.json (pass or fail) with a short retryNote pointer and gives packaged-smoke a 420s watchdog', () => {
+    assert.equal(watchdogTimeoutFor('packaged-smoke'), 420_000)
 
     const retryState: RunRetryState = { retried: false }
     applySmokeJsonToRetryState(
@@ -2327,7 +2327,7 @@ describe('round-runner helpers', () => {
       '/evidence/w16/smoke.json',
     )
     assert.equal(retryState.retried, true)
-    assert.equal(retryState.retryNote, 'tor bootstrap retry (pass; see /evidence/w16/smoke.json)')
+    assert.equal(retryState.retryNote, 'fresh Tor control (pass; see /evidence/w16/smoke.json)')
 
     const failedDir = mkdtempSync(join(tmpdir(), 'bcc-smoke-fail-retry-'))
     try {
@@ -2346,7 +2346,7 @@ describe('round-runner helpers', () => {
       const loaded = applySmokeJsonFileToRetryState(smokePath, failedRetryState)
       assert.equal(loaded?.status, 'fail')
       assert.equal(failedRetryState.retried, true)
-      assert.equal(failedRetryState.retryNote, `tor bootstrap retry (fail; see ${smokePath})`)
+      assert.equal(failedRetryState.retryNote, `fresh Tor control (fail; see ${smokePath})`)
     } finally {
       rmSync(failedDir, { recursive: true, force: true })
     }

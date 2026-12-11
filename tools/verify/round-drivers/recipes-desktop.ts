@@ -7,6 +7,8 @@ import { VERIFY_PIN } from '../client'
 import { extractPdfText } from '../pdf-text'
 import { ChildEnv, runAsync } from '../process'
 import { REPO_ROOT, isMacScreenLocked } from '../run'
+import { TorSnapshot, observeTor } from '../smoke-helpers'
+import { freshControl, torInput } from '../tor-fixture'
 import { type PinFillInput, type RecipeDriverApi, type RecipeDriverFn, fillPinInput } from './context'
 import { detailStatus } from './recipes-statements'
 
@@ -25,10 +27,10 @@ const TorElectrumStatusSchema = z.object({
         .object({
           json: z
             .object({
-              tor: z.object({ state: z.string(), socksReady: z.boolean() }).optional(),
+              tor: TorSnapshot.optional(),
             })
             .optional(),
-          tor: z.object({ state: z.string(), socksReady: z.boolean() }).optional(),
+          tor: TorSnapshot.optional(),
         })
         .optional(),
     })
@@ -300,6 +302,125 @@ async function countCdpPages(cdpPort: number): Promise<number> {
     return -1
   }
   return parsed.unwrap().filter((target) => target.type === 'page').length
+}
+
+function checkInput(a: RecipeDriverApi) {
+  assert.ok(a.state.userDataDir !== undefined)
+  assert.ok(!readFileSync(join(a.paths.logsDir, 'electron.log'), 'utf8').includes('portalProve.settings.startTor'))
+  const input = torInput(join(a.state.userDataDir, 'tor-data'))
+  assert.equal(input.mode, a.recipeId === 'settings-tor-dormant' ? 'seeded' : 'fresh')
+  if (input.mode === 'seeded') {
+    assert.ok(existsSync(join(a.paths.logsDir, 'tor-seed.json')))
+  }
+  a.store('Tor input', input)
+  return input
+}
+
+async function checkTor(a: RecipeDriverApi, input: ReturnType<typeof torInput>) {
+  const bundle = a.state.appBundle
+  assert.ok(bundle !== undefined)
+  const result = await observeTor({
+    torMode: 'online',
+    input,
+    pollStatus: async () => {
+      const rawJson: string = await a.page.evaluate(`(async () => {
+          const headers = {}
+          const tab = sessionStorage.getItem('bcc:tab')
+          if (tab !== null) headers['x-bcc-tab'] = tab
+          const response = await fetch('/trpc/portalProve.settings.electrumStatus', { headers })
+          return await response.text()
+        })()`)
+
+      const data = parseUnknown(TorElectrumStatusSchema, JSON.parse(rawJson)).unwrap()?.result?.data
+      const tor = data?.json?.tor ?? data?.tor
+      assert.ok(tor)
+      return tor
+    },
+    control: async () => freshControl(bundle, a.paths.runDir),
+    save: (facts) => {
+      writeFileSync(join(a.folder, 'tor.json'), facts)
+    },
+  })
+  a.trace(`Connect via Tor, manager ${result.status.state}, evidence in tor.json`)
+  if (result.controlled) {
+    a.recordRetry('Separate fresh Tor control, see tor.json')
+  }
+  if (a.recipeId !== 'onboarding-server-tor' && ['ready', 'failed'].includes(result.status.state)) {
+    const sw = a.page.locator('label.chakra-switch[data-tor]')
+    await a.att(sw, 'data-tor', result.status.state)
+    await sw.scrollIntoViewIfNeeded()
+    await a.snap('tor-settled')
+  }
+  assert.equal(result.status.state, 'ready', result.diagnosticSummary)
+  assert.equal(result.status.socksReady, true)
+}
+
+async function settingsTor(a: RecipeDriverApi): Promise<void> {
+  await a.page.reload()
+  await unlockElectronIfNeeded(a)
+  await a.page.locator('a[aria-label="Settings"]').click()
+  await a.page.getByRole('button', { name: 'New connection' }).click()
+  const cb = a.page.locator('#connection-tor')
+  const sw = a.page.locator('label.chakra-switch[data-tor]')
+  await cb.waitFor({ state: 'attached' })
+  assert.ok(a.state.userDataDir !== undefined)
+  a.trace(
+    `Open the form: /settings, New connection; switch checked=${String(await cb.isChecked())} data-tor=${String(await sw.getAttribute('data-tor'))}; tor-data exists=${String(existsSync(join(a.state.userDataDir, 'tor-data')))}`,
+  )
+  await a.checked(cb, false)
+  await a.att(sw, 'data-tor', 'off')
+  const input = checkInput(a)
+  await a.snap('new-connection')
+  await a.page.locator('label[for="connection-tor"]').click()
+  await a.checked(cb, true)
+  await checkTor(a, input)
+  await a.checked(cb, true)
+  assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
+  if (input.mode === 'fresh') {
+    await a.page.locator('#connection-host').fill('example.onion')
+    await a.page.locator('label[for="connection-tor"]').click()
+    await a.page.getByText('This connection needs Tor').waitFor({ timeout: 10_000 })
+    await a.snap('onion-needs-tor')
+    await a.page.getByRole('button', { name: 'Keep Tor on' }).click()
+    await a.page.getByText('This connection needs Tor').waitFor({ state: 'hidden', timeout: 10_000 })
+    await a.checked(cb, true)
+    await a.page.locator('#connection-host').fill('127.0.0.1')
+    await a.page.locator('#connection-port').fill(String(a.state.fakes.electrumPort))
+    await a.page.locator('#connection-protocol').selectOption('tcp')
+    await a.page.locator('label[for="connection-tor"]').click()
+    const testRequests: string[] = []
+    a.page.on('request', (request) => {
+      if (request.url().includes('settings.testElectrum')) {
+        testRequests.push(request.url())
+      }
+    })
+    await a.page.getByRole('button', { name: 'Test Connection' }).click()
+    await a.page.getByText('Connect without Tor?').waitFor({ timeout: 10_000 })
+    assert.equal(await a.page.getByText('The server will be able to see your IP address.').isVisible(), true)
+    await a.snap('connect-without-tor')
+    await a.page.getByRole('button', { name: 'Cancel' }).click()
+    await a.page.getByText('Connect without Tor?').waitFor({ state: 'hidden', timeout: 10_000 })
+    // A test that slipped through would answer after a round trip; let the page settle before looking.
+    await a.page.waitForLoadState('networkidle')
+    await a.sleep(1_000)
+    assert.deepEqual(testRequests, [], 'Cancel must not test the connection without Tor')
+    assert.equal(await a.R('alert').count(), 0)
+    await a.snap('cancelled')
+  }
+  const profiles = await a.q(
+    0,
+    'profiles',
+    'SELECT id, nickname, host, port, protocol, tor_enabled FROM desktop_connection_profiles',
+  )
+  const active = await a.q(0, 'active', "SELECT key, value FROM settings WHERE key = 'desktop_active_connection'")
+  const fakeRow = profiles.find((row) => row['host'] === '127.0.0.1' && row['port'] === a.state.fakes.electrumPort)
+  assert.ok(fakeRow !== undefined)
+  assert.equal(active[0]?.['value'], fakeRow['id'])
+  assert.equal(
+    profiles.every((row) => Number(row['tor_enabled'] ?? 0) === 0),
+    true,
+    `Expected no saved Tor-enabled profile, got ${JSON.stringify(profiles)}`,
+  )
 }
 
 export const DESKTOP_RECIPES = {
@@ -621,65 +742,12 @@ export const DESKTOP_RECIPES = {
     await a.val(a.I('Address'), 'example.onion')
     const logFile = join(a.paths.logsDir, 'electron.log')
     assert.equal(readFileSync(logFile, 'utf8').includes('portalProve.settings.startTor'), false)
+    const input = checkInput(a)
     await a.page.locator('label[for="node-tor"]').click()
     await a.ck('Start bundled Tor', /Hidden by Tor/, 'Hides your IP address. Tor can take a minute to start.')
     await a.checked(a.R('checkbox', 'Connect via Tor'), true)
-    const pollTorReadiness = async (): Promise<{ state: string; socksReady: boolean } | null> => {
-      let current: { state: string; socksReady: boolean } | null = null
-      for (let i = 0; i < 160; i += 1) {
-        const rawJson: string = await a.page.evaluate(`(async () => {
-          const headers = {}
-          const tab = sessionStorage.getItem('bcc:tab')
-          if (tab !== null) headers['x-bcc-tab'] = tab
-          const response = await fetch('/trpc/portalProve.settings.electrumStatus', { headers })
-          return await response.text()
-        })()`)
-        const parsed = parseUnknown(TorElectrumStatusSchema, JSON.parse(rawJson))
-        if (parsed.isOk()) {
-          const data = parsed.unwrap().result?.data
-          const tor = data?.json?.tor ?? data?.tor
-          if (tor !== undefined) {
-            current = { state: tor.state, socksReady: tor.socksReady }
-          }
-        }
-        if (current?.socksReady === true && current.state === 'ready') {
-          break
-        }
-        if (current?.state === 'failed' || current?.state === 'unavailable') {
-          break
-        }
-        await a.sleep(500)
-      }
-      return current
-    }
-    const firstAttempt = await pollTorReadiness()
-    let readiness = firstAttempt
-    if (firstAttempt?.state === 'failed' && firstAttempt.socksReady) {
-      const retryNote = `External Tor bootstrap failed after SOCKS ready (state=${firstAttempt.state}, socksReady=true); retrying once`
-      a.trace(retryNote)
-      a.recordRetry(retryNote)
-      await a.page.locator('label[for="node-tor"]').click()
-      await a.sleep(500)
-      await a.page.locator('label[for="node-tor"]').click()
-      readiness = await pollTorReadiness()
-      a.trace(`Tor retry outcome: state=${String(readiness?.state)} socksReady=${String(readiness?.socksReady)}`)
-      a.store('Tor attempts', {
-        firstState: firstAttempt.state,
-        firstSocksReady: firstAttempt.socksReady,
-        retried: true,
-        finalState: readiness?.state ?? 'null',
-        finalSocksReady: readiness?.socksReady ?? false,
-      })
-    }
-    assert.ok(readiness !== null)
-    a.store('Tor status', readiness)
-    assert.notEqual(
-      readiness.state,
-      'starting',
-      'Unreachable: Tor network blocked. Tor was still starting when the wait ended; check this machine can reach the Tor network',
-    )
-    assert.equal(readiness.state, 'ready')
-    assert.equal(readiness.socksReady, true)
+    await checkTor(a, input)
+    await a.checked(a.R('checkbox', 'Connect via Tor'), true)
     assert.ok(a.state.userDataDir !== undefined)
     assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
     assert.equal(readFileSync(logFile, 'utf8').includes('portalProve.settings.startTor'), true)
@@ -770,98 +838,8 @@ export const DESKTOP_RECIPES = {
     })
   },
 
-  'settings-electrum-tor': async (a) => {
-    await a.page.reload()
-    await unlockElectronIfNeeded(a)
-    await a.page.locator('a[aria-label="Settings"]').click()
-    await a.page.getByRole('button', { name: 'New connection' }).click()
-    const cb = a.page.locator('#connection-tor')
-    const sw = a.page.locator('label.chakra-switch[data-tor]')
-    await cb.waitFor({ state: 'attached' })
-    assert.ok(a.state.userDataDir !== undefined)
-    a.trace(
-      `Open the form: /settings, New connection; switch checked=${String(await cb.isChecked())} data-tor=${String(await sw.getAttribute('data-tor'))}; tor-data exists=${String(existsSync(join(a.state.userDataDir, 'tor-data')))}`,
-    )
-    await a.checked(cb, false)
-    await a.att(sw, 'data-tor', 'off')
-    const torAlreadyStarted = existsSync(join(a.state.userDataDir, 'tor-data'))
-    await a.snap('new-connection')
-    await a.page.locator('label[for="connection-tor"]').click()
-    await a.checked(cb, true)
-    const startMs = Date.now()
-    let sawStarting = false
-    let readyMs: number | null = null
-    let sawReadyText = false
-    while (Date.now() - startMs < 150_000) {
-      const torState = await sw.getAttribute('data-tor')
-      const out = (await a.page.locator('output').allInnerTexts()).join(' | ')
-      if (!sawStarting && /Starting Tor… \d+%/.test(out)) {
-        sawStarting = true
-        await a.page.locator('label[for="connection-tor"]').scrollIntoViewIfNeeded()
-        await a.snap('starting-tor')
-      }
-      if (out.includes('Tor ready')) {
-        sawReadyText = true
-      }
-      if (torState === 'ready' && out.includes('Tor ready')) {
-        readyMs = Date.now() - startMs
-        await a.page.getByText('Tor ready').scrollIntoViewIfNeeded()
-        await a.snap('tor-ready')
-        break
-      }
-      await a.sleep(100)
-    }
-    assert.ok(readyMs !== null, 'Tor did not reach ready state')
-    if (!torAlreadyStarted) {
-      assert.equal(sawStarting, true, 'Expected Starting Tor… progress text before ready')
-    }
-    assert.equal(sawReadyText, true)
-    assert.equal(existsSync(join(a.state.userDataDir, 'tor-data')), true)
-    a.trace(`Tor ready after ${readyMs} ms`)
-    await a.page.locator('#connection-host').fill('example.onion')
-    await a.page.locator('label[for="connection-tor"]').click()
-    await a.page.getByText('This connection needs Tor').waitFor({ timeout: 10_000 })
-    await a.snap('onion-needs-tor')
-    await a.page.getByRole('button', { name: 'Keep Tor on' }).click()
-    await a.page.getByText('This connection needs Tor').waitFor({ state: 'hidden', timeout: 10_000 })
-    await a.checked(cb, true)
-    await a.page.locator('#connection-host').fill('127.0.0.1')
-    await a.page.locator('#connection-port').fill(String(a.state.fakes.electrumPort))
-    await a.page.locator('#connection-protocol').selectOption('tcp')
-    await a.page.locator('label[for="connection-tor"]').click()
-    const testRequests: string[] = []
-    a.page.on('request', (request) => {
-      if (request.url().includes('settings.testElectrum')) {
-        testRequests.push(request.url())
-      }
-    })
-    await a.page.getByRole('button', { name: 'Test Connection' }).click()
-    await a.page.getByText('Connect without Tor?').waitFor({ timeout: 10_000 })
-    assert.equal(await a.page.getByText('The server will be able to see your IP address.').isVisible(), true)
-    await a.snap('connect-without-tor')
-    await a.page.getByRole('button', { name: 'Cancel' }).click()
-    await a.page.getByText('Connect without Tor?').waitFor({ state: 'hidden', timeout: 10_000 })
-    // A test that slipped through would answer after a round trip; let the page settle before looking.
-    await a.page.waitForLoadState('networkidle')
-    await a.sleep(1_000)
-    assert.deepEqual(testRequests, [], 'Cancel must not test the connection without Tor')
-    assert.equal(await a.R('alert').count(), 0)
-    await a.snap('cancelled')
-    const profiles = await a.q(
-      0,
-      'profiles',
-      'SELECT id, nickname, host, port, protocol, tor_enabled FROM desktop_connection_profiles',
-    )
-    const active = await a.q(0, 'active', "SELECT key, value FROM settings WHERE key = 'desktop_active_connection'")
-    const fakeRow = profiles.find((row) => row['host'] === '127.0.0.1' && row['port'] === a.state.fakes.electrumPort)
-    assert.ok(fakeRow !== undefined)
-    assert.equal(active[0]?.['value'], fakeRow['id'])
-    assert.equal(
-      profiles.every((row) => Number(row['tor_enabled'] ?? 0) === 0),
-      true,
-      `Expected no saved Tor-enabled profile, got ${JSON.stringify(profiles)}`,
-    )
-  },
+  'settings-tor-dormant': settingsTor,
+  'settings-electrum-tor': settingsTor,
 
   'statement-pdf-download': async (a) => {
     const electronLog = join(a.paths.logsDir, 'electron.log')

@@ -179,7 +179,7 @@ export function applySmokeJsonToRetryState(
   if (smoke.torRetried === true) {
     retryState.retried = true
     const pointer = smokeJsonPath ?? 'smoke.json'
-    retryState.retryNote = `tor bootstrap retry (${smoke.status}; see ${pointer})`
+    retryState.retryNote = `fresh Tor control (${smoke.status}; see ${pointer})`
   }
 }
 
@@ -2032,8 +2032,8 @@ export const RECIPE_CEILING_MS = {
   onboarding: DEFAULT_JOURNEY_CEILING_MS,
   'onboarding-server-own-node': DEFAULT_JOURNEY_CEILING_MS,
   'onboarding-server-public': DEFAULT_JOURNEY_CEILING_MS,
-  'onboarding-server-tor': 240_000,
-  'packaged-smoke': 270_000,
+  'onboarding-server-tor': 420_000,
+  'packaged-smoke': 420_000,
   'packaged-sign-trezor': 300_000,
   'packaged-sign-ledger': 300_000,
   'pending-claim-resume': DEFAULT_JOURNEY_CEILING_MS,
@@ -2044,7 +2044,8 @@ export const RECIPE_CEILING_MS = {
   'portfolio-monthly': DEFAULT_JOURNEY_CEILING_MS,
   'quarantine-cleanup': DEFAULT_JOURNEY_CEILING_MS,
   'settings-electrum': DEFAULT_JOURNEY_CEILING_MS,
-  'settings-electrum-tor': DEFAULT_JOURNEY_CEILING_MS,
+  'settings-electrum-tor': 420_000,
+  'settings-tor-dormant': 720_000,
   'settings-name': DEFAULT_JOURNEY_CEILING_MS,
   'settings-price': DEFAULT_JOURNEY_CEILING_MS,
   'settings-price-last-known': DEFAULT_JOURNEY_CEILING_MS,
@@ -2513,7 +2514,7 @@ async function executePlannedRun(
           const smokeJsonPath = join(EVIDENCE_ROOT, runId, 'smoke.json')
           let smoke: z.infer<typeof SmokeJsonSchema> | null = null
           try {
-            const smokeOut = await runHelperChecked(smokeArgs, helperOpts(270_000))
+            const smokeOut = await runHelperChecked(smokeArgs, helperOpts(420_000))
             log(smokeOut.trim())
           } finally {
             smoke = applySmokeJsonFileToRetryState(smokeJsonPath, retryState)
@@ -2671,7 +2672,10 @@ async function executePlannedRun(
         } else {
           const spec = launchSpecForMappedRecipe(recipe, appBundle)
           const launchArgs = ['launch', ...spec.flags, '--run', runId]
-          const launchOut = await runHelperChecked(launchArgs, helperOpts())
+          const launchOut = await runHelperChecked(
+            launchArgs,
+            helperOpts(recipe === 'settings-tor-dormant' ? 360_000 : undefined),
+          )
           log(launchOut.trim())
           snapshotRun()
           if (spec.seed) {
