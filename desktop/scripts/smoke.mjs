@@ -1,7 +1,7 @@
 // Run with the packaged Electron executable and ELECTRON_RUN_AS_NODE=1.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -65,7 +65,99 @@ let server
 const deadline = setTimeout(() => {
   console.error('Packaged smoke test timed out')
   process.exit(1)
-}, 30_000)
+}, 180_000)
+
+// The manager is bundled into Electron's main entry, which cannot run in Node mode.
+// Check its packaged policy, then require a real bootstrap request. The proxy
+// never forwards traffic or prints destinations. Dormant Tor can bind at 0%.
+async function smokeTor() {
+  const main = readFileSync(join(resources, 'app.asar/app/main/index.js'), 'utf8')
+  const wake = /["']--DormantCanceledByStartup["'],\s*["']([01])["']/.exec(main)?.[1]
+  assert.equal(wake, '1', 'Missing packaged Tor wake policy')
+  const dir = join(data, 'tor-data')
+  mkdirSync(dir, { mode: 0o700 })
+  writeFileSync(join(dir, 'state'), 'Dormant 1\n', { mode: 0o600 })
+  const proxy = createServer()
+  await new Promise((resolveListen, reject) => {
+    proxy.once('error', reject)
+    proxy.listen(0, '127.0.0.1', () => {
+      resolveListen(undefined)
+    })
+  })
+  const port = Number(field(proxy.address(), 'port'))
+  const binary = join(resources, 'tor', process.platform === 'win32' ? 'tor.exe' : 'tor')
+  const child = spawn(
+    binary,
+    [
+      '--SocksPort',
+      '127.0.0.1:auto',
+      '--DataDirectory',
+      dir,
+      '--DormantCanceledByStartup',
+      wake,
+      '--GeoIPFile',
+      '',
+      '--GeoIPv6File',
+      '',
+      '--Log',
+      'notice stdout',
+      '__OwningControllerProcess',
+      String(process.pid),
+      '--Socks5Proxy',
+      `127.0.0.1:${port}`,
+    ],
+    { stdio: ['ignore', 'pipe', 'ignore'] },
+  )
+  const closed = new Promise((done) => {
+    child.once('close', done)
+  })
+  let guardFired = false
+  const stop = setTimeout(() => {
+    guardFired = true
+    child.kill('SIGKILL')
+  }, 120_000)
+  try {
+    await new Promise((done, reject) => {
+      let bound = false
+      let requested = false
+      let tail = ''
+      function check() {
+        if (bound && requested) {
+          done(undefined)
+        }
+      }
+      child.once('error', reject)
+      child.once('close', (code, signal) => {
+        const reason = guardFired ? 'Tor bootstrap hang guard fired' : 'Tor exited before bootstrap'
+        const detail = signal === null ? `exit code ${String(code)}` : `signal ${signal}`
+        reject(new Error(`${reason} (${detail})`))
+      })
+      child.stdout.on('data', (chunk) => {
+        tail += String(chunk)
+        bound ||= tail.includes('Opened Socks listener connection (ready) on 127.0.0.1:')
+        tail = tail.slice(-128)
+        check()
+      })
+      proxy.on('connection', (socket) => {
+        sockets.add(socket)
+        socket.once('close', () => {
+          sockets.delete(socket)
+        })
+        socket.on('error', () => undefined)
+        socket.once('data', (chunk) => {
+          requested ||= chunk[0] === 5
+          check()
+        })
+      })
+    })
+  } finally {
+    child.kill()
+    proxy.close()
+    await closed
+    clearTimeout(stop)
+  }
+  console.log('Bundled Tor woke from dormant state, bound SOCKS and contacted the local bootstrap proxy.')
+}
 
 async function smoke() {
   await new Promise((done, fail) => {
@@ -112,10 +204,7 @@ async function smoke() {
   assert.equal(field(profile, 'nickname'), 'Current connection')
   assert.equal(field(profile, 'port'), occupiedPort)
   assert.equal(field(saved, 'activeId'), field(profile, 'id'))
-  execFileSync(join(resources, 'tor', process.platform === 'win32' ? 'tor.exe' : 'tor'), ['--version'], {
-    stdio: 'pipe',
-    timeout: 10_000,
-  })
+  await smokeTor()
   console.log(
     'Packaged backend, native SQLite, saved connections, frontend assets, dynamic port, fixture Electrum, and bundled Tor passed.',
   )

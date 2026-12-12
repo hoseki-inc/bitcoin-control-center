@@ -316,14 +316,8 @@ function checkInput(a: RecipeDriverApi) {
   return input
 }
 
-async function checkTor(a: RecipeDriverApi, input: ReturnType<typeof torInput>) {
-  const bundle = a.state.appBundle
-  assert.ok(bundle !== undefined)
-  const result = await observeTor({
-    torMode: 'online',
-    input,
-    pollStatus: async () => {
-      const rawJson: string = await a.page.evaluate(`(async () => {
+export async function readTorStatus(page: RecipeDriverApi['page']): Promise<z.output<typeof TorSnapshot>> {
+  const rawJson: string = await page.evaluate(`(async () => {
           const headers = {}
           const tab = sessionStorage.getItem('bcc:tab')
           if (tab !== null) headers['x-bcc-tab'] = tab
@@ -331,11 +325,19 @@ async function checkTor(a: RecipeDriverApi, input: ReturnType<typeof torInput>) 
           return await response.text()
         })()`)
 
-      const data = parseUnknown(TorElectrumStatusSchema, JSON.parse(rawJson)).unwrap()?.result?.data
-      const tor = data?.json?.tor ?? data?.tor
-      assert.ok(tor)
-      return tor
-    },
+  const data = parseUnknown(TorElectrumStatusSchema, JSON.parse(rawJson)).unwrap()?.result?.data
+  const tor = data?.json?.tor ?? data?.tor
+  assert.ok(tor)
+  return tor
+}
+
+async function checkTor(a: RecipeDriverApi, input: ReturnType<typeof torInput>) {
+  const bundle = a.state.appBundle
+  assert.ok(bundle !== undefined)
+  const result = await observeTor({
+    torMode: 'online',
+    input,
+    pollStatus: async () => readTorStatus(a.page),
     control: async () => freshControl(bundle, a.paths.runDir),
     save: (facts) => {
       writeFileSync(join(a.folder, 'tor.json'), facts)

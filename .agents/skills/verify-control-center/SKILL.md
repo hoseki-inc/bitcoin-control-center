@@ -163,7 +163,7 @@ If the daemon that started a container is gone for good, for example after reset
 
 `helpers/verify <command> [args]` runs `tools/verify/<command>.ts` with tsx from the repository root.
 
-Run `helpers/verify <command> --help` for a command's flags. The commands are `launch`, `seed`, `doctor`, `query`, `fault`, `strike`, `evidence`, `cleanup`, `smoke`, `emulator` and `round`.
+Run `helpers/verify <command> --help` for a command's flags. The commands are `launch`, `seed`, `doctor`, `query`, `fault`, `strike`, `evidence`, `cleanup`, `smoke`, `tor-history`, `emulator` and `round`.
 
 The seed data and fakes live in `tools/verify/chain.ts` and `tools/verify/fakes.ts`.
 
@@ -202,6 +202,15 @@ The seed data and fakes live in `tools/verify/chain.ts` and `tools/verify/fakes.
 - `emulator fault --device trezor --mode <mode>` and `emulator disconnect --device trezor` work as they do for Ledger; `--help` lists the modes.
 
 Coldcard's runner comes in a later change; until then it exits 1 saying so.
+
+## Returning Tor profiles on macOS
+
+Run these scripted checks on an unlocked Mac with a packaged candidate. Each creates its own disposable profile and keeps the local fakes running across two clean app exits. They run separately from the feature map because a recorded recipe requires one live Sentinel throughout. Keep the fresh and dormant Settings pair in every full round.
+
+- Weekly, run `helpers/verify tor-history --app "<candidate.app>"`. After the first exit the helper leaves Tor awake and fetches a microdescriptor consensus from Tor Project CollecTor for 48 hours ago. On HTTP 404 it tries 49 then 50 hours ago. The consensus must be more than 24 hours past its valid-until time. It removes only the archive annotation. Check `archive.json` and `current.json` for the input age in milliseconds and the current replacement. An unavailable archive leaves this check incomplete.
+- For release rehearsal, verify the previous published Mac installer against its published checksum, copy the app out and verify the signature with `codesign --verify --deep --strict "<previous.app>"`. Run `helpers/verify tor-history --previous "<previous.app>" --app "<candidate.app>"`. The old app must support verify mode. The helper checks distinct source commits, sets dormancy in the stopped profile and starts the candidate on those files.
+
+Both checks seed the test PIN, direct fake connection, accounts and statement once. On return, require PIN unlock, the saved statement in the UI, matching database records and the active fake. Each launch starts Tor from New connection in Settings and requires attempt one ready with SOCKS bound. Only Tor and the weekly archive fetch need external access. Review both sets of bundle, stored and Tor evidence, screenshots, doctor and shutdown logs under `verify-output/<run-id>/`. Only a successful exit after cleanup passes. Keep failed runs for diagnosis.
 
 ## Full verification round
 
