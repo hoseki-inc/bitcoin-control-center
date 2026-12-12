@@ -24,7 +24,7 @@ import {
   verifyFolderUntouched,
   waitForCondition,
 } from './smoke-helpers'
-import { dormantState } from './tor-fixture'
+import { consensusDates, dormantState, torInput, weeklyConsensus } from './tor-fixture'
 
 function makeAllEightPassingSteps(): StepResult[] {
   return [
@@ -467,7 +467,85 @@ describe('reloadAfterInitialLoad', () => {
   })
 })
 
+describe('Weekly Tor consensus', () => {
+  const now = () => Date.parse('2026-01-03T04:00:00Z')
+  const body =
+    'network-status-version 3 microdesc\nvalid-after 2026-01-01 02:00:00\nvalid-until 2026-01-01 05:00:00\ndirectory-signature test'
+  it('tries older hours on 404 and records age from valid-until', async () => {
+    const hours: string[] = []
+    const result = await weeklyConsensus(async (url) => {
+      hours.push(url.split('/').pop() ?? '')
+      return hours.length < 3 ? new Response(null, { status: 404 }) : new Response(body)
+    }, now)
+    assert.deepEqual(
+      hours,
+      ['04', '03', '02'].map((h) => `2026-01-01-${h}-00-00-consensus-microdesc`),
+    )
+    assert.equal(result.expiredForMs, 47 * 3600000)
+    assert.equal(result.text, body)
+  })
+  it('rejects the 24 hour boundary and fresher expired documents after fallback', async () => {
+    for (const end of ['04', '05']) {
+      let calls = 0
+      await assert.rejects(
+        weeklyConsensus(async () => {
+          calls += 1
+          return calls === 1
+            ? new Response(null, { status: 404 })
+            : new Response(body.replace('01-01 05', `01-02 ${end}`))
+        }, now),
+        /more than 24 hours/,
+      )
+      assert.equal(calls, 2)
+    }
+  })
+  it('reports missing hours as incomplete and stops on other HTTP errors', async () => {
+    for (const status of [404, 503]) {
+      let calls = 0
+      await assert.rejects(
+        weeklyConsensus(async () => {
+          calls += 1
+          return new Response(null, { status })
+        }, now),
+        /Weekly check incomplete/,
+      )
+      assert.equal(calls, status === 404 ? 3 : 1)
+    }
+  })
+})
+
 describe('Tor preconditions', () => {
+  it('uses the validity window, including the exact expiry boundary', () => {
+    const text = 'valid-after 2026-01-01 00:00:00\nvalid-until 2026-01-01 03:00:00\n'
+    const end = Date.parse('2026-01-01T03:00:00Z')
+    consensusDates(text, 'current', end - 1)
+    consensusDates(text, 'expired', end)
+    assert.throws(() => consensusDates(text, 'current', end))
+    assert.throws(() => consensusDates(text, 'expired', end - 1))
+    assert.throws(() => consensusDates(text, 'current', 0))
+    assert.throws(() => consensusDates(text.replace('03:', '00:'), 'expired', end))
+    assert.throws(() => consensusDates('', 'expired', end))
+  })
+  it('keeps expired input separate from dormant/current validation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'verify-history-'))
+    try {
+      const state = join(dir, 'state')
+      const original = 'TorVersion Tor test\nLastWritten test\n'
+      writeFileSync(state, dormantState(original, 0), { mode: 0o600 })
+      writeFileSync(
+        join(dir, 'cached-microdesc-consensus'),
+        'valid-after 2020-01-01 00:00:00\nvalid-until 2020-01-01 03:00:00\n',
+      )
+      const history = { dormant: 0, cache: 'expired' } as const
+      assert.deepEqual(torInput(dir, history), { mode: 'seeded', ...history })
+      assert.throws(() => torInput(dir))
+      writeFileSync(state, dormantState(original, 1))
+      assert.throws(() => torInput(dir), /Expected current consensus/)
+      assert.throws(() => torInput(dir, history))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
   it('pairs independent seeded app launches with different Tor histories', () => {
     const spec = launchSpecForMappedRecipe('settings-tor-dormant')
     assert.ok(spec.seed && spec.electron)
