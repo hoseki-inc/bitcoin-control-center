@@ -111,6 +111,18 @@ const manualAccount: ManualAccountDto = {
   balanceAsOf: null,
   createdAt: '2026-01-01T00:00:00.000Z',
 }
+const strike: ExchangeAccountDto = {
+  id: 'exchange-1',
+  exchange: 'strike',
+  displayName: 'My Strike',
+  currency: 'BTC',
+  balance: '1250000',
+  balanceAsOf: null,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  connectionStatus: 'connected',
+}
+const expiredStrike: ExchangeAccountDto = { ...strike, connectionStatus: 'needs_reconnect' }
+const kraken: ExchangeAccountDto = { ...strike, id: 'exchange-2', exchange: 'kraken', displayName: 'Kraken' }
 const wallet = claimFixture('re_clmx_wallet', 'Cold storage')
 const walletRow = (overrides: Partial<WalletBalanceRow> = {}): WalletBalanceRow => ({
   accountId: wallet.id,
@@ -147,6 +159,16 @@ describe('Accounts page', () => {
     expect(text).toContain('Paper wallet')
     // Only the holding's card shows its amount; a page total would repeat it in the header.
     expect(text.match(/1\.00000000 BTC/g)).toHaveLength(1)
+  })
+
+  it('hides every status count when a list fails', () => {
+    const text = renderPage({
+      claims: [wallet, { ...wallet, id: 're_clmx_pending', status: 'pending', isVerified: false }],
+      exchanges: [strike],
+      manual: [manualAccount],
+      failed: { etf: true },
+    })
+    expect(text.split('Add Account')[0]).not.toMatch(/\d+ (Verified|Connected|Pending|Unverified)/)
   })
 
   it('shows a recorded wallet balance at once while a newer one is fetched', () => {
@@ -199,18 +221,56 @@ describe('Accounts page', () => {
     expect(text).toContain('1 Unverified')
   })
 
+  it('shows a lone Strike account as Connected', () => {
+    const text = renderPage({ exchanges: [strike] })
+    expect(text).toContain('· 1 Connected')
+    expect(text).not.toContain('Verified')
+  })
+
+  it('counts verified wallets and connected exchanges separately', () => {
+    const text = renderPage({ claims: [wallet], exchanges: [strike] })
+    expect(text).toContain('· 1 Verified 1 Connected')
+    expect(text).not.toContain('2 Verified')
+  })
+
+  it('counts each connected exchange', () => {
+    const text = renderPage({ exchanges: [strike, kraken] })
+    expect(text).toContain('2 Connected')
+    expect(text).not.toContain('Verified')
+  })
+
+  it('keeps the verified wallet count when an exchange needs reconnecting', () => {
+    const text = renderPage({ claims: [wallet], exchanges: [expiredStrike] })
+    expect(text).toContain('1 Verified')
+    expect(text).not.toContain('1 Connected')
+  })
+
+  it('shows an expired exchange card without a status count or trailing separator', () => {
+    const text = renderPage({ exchanges: [expiredStrike], btcPrice: null })
+    expect(text).toContain('My Strike')
+    expect(text).toContain('Expired')
+    expect(text).not.toMatch(/\d+ (Verified|Connected)|·/)
+  })
+
+  it('still counts an expired wallet as verified', () => {
+    expect(renderPage({ claims: [{ ...wallet, status: 'expired' }] })).toContain('1 Verified')
+  })
+
+  it.each([
+    ['pending', 'Pending'],
+    ['unverified', 'Unverified'],
+  ] as const)('separates the count from the balance for a lone %s wallet', (status, label) => {
+    const text = renderPage({
+      claims: [{ ...wallet, status, isVerified: false }],
+      btcPrice: null,
+      walletRows: [walletRow()],
+    })
+    expect(text).toContain(`BTC · 1 ${label}`)
+  })
+
   it('holds the total back while an exchange balance has not been fetched yet', () => {
-    const exchange: ExchangeAccountDto = {
-      id: 'exchange-1',
-      exchange: 'kraken',
-      displayName: 'Kraken',
-      currency: 'BTC',
-      balance: null,
-      balanceAsOf: null,
-      createdAt: '2026-01-01T00:00:00.000Z',
-      connectionStatus: 'connected',
-    }
-    const text = renderPage({ exchanges: [exchange], manual: [manualAccount] })
+    const text = renderPage({ exchanges: [{ ...kraken, balance: null }], manual: [manualAccount] })
+    expect(text).toContain('1 Connected')
     expect(text).toContain('Paper wallet')
     expect(text).not.toContain('%')
   })

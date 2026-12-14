@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  type RecipeDriverApi,
   type RecipeDriverFn,
   fakeUsd7dChange,
   fakeUsdForBtc,
@@ -7,6 +8,18 @@ import {
   nyCreatedDateRegex,
   nyLongDate,
 } from './context'
+import { openStrikeConnectForm, recipeStrikeSteps, removeVerifyStrike } from './recipes-strike'
+
+async function checkEmptyStatement(a: RecipeDriverApi, label: string): Promise<void> {
+  await a.l('Statements')
+  await a.l('Generate Statement')
+  await a.url('/statements/create')
+  await a.ck(label, 'First, Connect an Account.', a.L('Connect Wallet'))
+  await a.att(a.L('Connect Wallet'), 'href', '/accounts/add')
+  assert.equal(await a.B('Generate Statement').count(), 0)
+  assert.equal(await a.page.getByLabel('Start Date', { exact: true }).count(), 0)
+  assert.equal(await a.page.getByLabel('End Date', { exact: true }).count(), 0)
+}
 
 export const CORE_RECIPES = {
   onboarding: async (a) => {
@@ -93,17 +106,37 @@ export const CORE_RECIPES = {
   },
 
   'statements-empty': async (a) => {
-    await a.l('Statements')
-    await a.l('Generate Statement')
-    await a.url('/statements/create')
-    await a.ck('Generate on a new install', 'First, Connect an Account.', a.L('Connect Wallet'))
-    await a.att(a.L('Connect Wallet'), 'href', '/accounts/add')
-    assert.equal(await a.B('Generate Statement').count(), 0)
-    // The date fields are type=date inputs, which have no textbox role, so look them up by label.
-    assert.equal(await a.page.getByLabel('Start Date', { exact: true }).count(), 0)
-    assert.equal(await a.page.getByLabel('End Date', { exact: true }).count(), 0)
-    const rows = await a.q()
-    assert.equal(rows[0]?.['accounts'], 0)
+    await checkEmptyStatement(a, 'Generate on a new install')
+    assert.deepEqual(await a.q(0, 'initial wallets'), [{ accounts: 0 }])
+
+    const strike = recipeStrikeSteps(a)
+    try {
+      await strike.next('set')
+      await openStrikeConnectForm(a, 'Add Your First Account')
+      await a.I('Account Name').fill('Verify Strike')
+      await a.I('API Key').fill('verify-strike-key')
+      await a.c('Continue')
+      await a.ck('Strike connected without Stacks', 'Strike Connected!')
+      await a.c('View Strike')
+      await a.url(/^\/accounts\/strike\/[^/]+$/)
+      await a.ck('Strike detail', 'Verify Strike', /^Connected$/, /0\.01250000\s*BTC/)
+      await a.l('Accounts')
+      await a.ck('Strike is the only account', a.L(/Verify Strike/).getByText(/^Connected$/), '1 Connected')
+      assert.equal(await a.T(/^\d+ Verified$/).count(), 0)
+
+      await checkEmptyStatement(a, 'Generate with only Strike connected')
+      assert.deepEqual(await a.q(1, 'wallets with Strike'), [{ accounts: 0 }])
+      assert.deepEqual(await a.q(2, 'connected exchanges'), [{ provider: 'strike', display_name: 'Verify Strike' }])
+      assert.deepEqual(await a.q(3, 'statements'), [{ statements: 0 }])
+
+      await a.l('Accounts')
+      await removeVerifyStrike(a)
+      await a.ck('Accounts is empty again', a.L('Add Your First Account'))
+      assert.deepEqual(await a.q(4, 'after removal'), [{ exchanges: 0 }])
+      strike.done()
+    } finally {
+      await a.vResult('strike', 'restore')
+    }
   },
 
   'app-shell': async (a) => {
@@ -189,6 +222,7 @@ export const CORE_RECIPES = {
       '2 Unverified',
       'Synced',
     )
+    assert.equal(await a.T(/^\d+ Connected$/).count(), 0)
     const cards: ReadonlyArray<readonly [string, string, number, string]> = [
       ['unverified', 'Verify Watch Taproot', 0.05, '2.8%'],
       ['unverified', 'Verify Watch Segwit', 1, '55.6%'],

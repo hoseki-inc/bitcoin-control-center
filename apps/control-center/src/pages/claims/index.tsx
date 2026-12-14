@@ -27,7 +27,7 @@ import { PageHeading } from '@hoseki/packages/ui/design-system/page-heading'
 import { ClaimCardKeystores, StatusBadge, getBadgeConfigForClaim } from '@hoseki/packages/ui/prove-verify-ui'
 import { formatUsd } from '@hoseki/packages/ui/utils/format'
 import { Decimal } from 'decimal.js'
-import { useEffect } from 'react'
+import { Children, type ReactNode, useEffect } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { BitcoinAmount } from '../../components/bitcoin-amount'
 import { UnverifiedTooltip } from '../../components/claims/bitkey/bitkey-notes'
@@ -65,7 +65,6 @@ export function ClaimsPage({ dataSource = accountsDataSource }: { dataSource?: A
 
   const claims = claimsQuery.data ?? []
   const exchangeAccounts = exchangeAccountsQuery.data ?? []
-  const connectedExchangeAccounts = exchangeAccounts.filter(isExchangeConnected)
   const manualAccounts = manualAccountsQuery.data ?? []
   const etfAccounts = etfAccountsQuery.data ?? []
   const claimIds = claims.map((c) => c.id)
@@ -96,8 +95,8 @@ export function ClaimsPage({ dataSource = accountsDataSource }: { dataSource?: A
 
   const hasClaims =
     claims.length > 0 || exchangeAccounts.length > 0 || manualAccounts.length > 0 || etfAccounts.length > 0
-  const verifiedCount =
-    claims.filter((c) => ensureClaimStatusNotExpired(c) === 'verified').length + connectedExchangeAccounts.length
+  const verifiedCount = claims.filter((c) => ensureClaimStatusNotExpired(c) === 'verified').length
+  const connectedCount = exchangeAccounts.filter(isExchangeConnected).length
   const pendingCount = claims.filter((c) => c.status === 'pending').length
   // A manual holding can't prove ownership, so its card always says Unverified.
   const unverifiedCount = claims.filter((c) => c.status === 'unverified').length + manualAccounts.length
@@ -152,29 +151,33 @@ export function ClaimsPage({ dataSource = accountsDataSource }: { dataSource?: A
                     </Text>
                   </>
                 )}
-                {verifiedCount > 0 && (
-                  <>
-                    <Text color="neutral.200">·</Text>
+                <StatusCounts>
+                  {verifiedCount > 0 && (
                     <Flex align="center" gap={1}>
                       <VerifiedBadge />
                       <Text textStyle="text/sm" color="success.600">
                         {verifiedCount} Verified
                       </Text>
                     </Flex>
-                  </>
-                )}
-                {pendingCount > 0 && (
-                  <Text textStyle="text/sm" color="warning.600">
-                    {pendingCount} Pending
-                  </Text>
-                )}
-                {unverifiedCount > 0 && (
-                  <UnverifiedTooltip label="Unverified accounts can’t prove ownership, so statements leave them out.">
+                  )}
+                  {connectedCount > 0 && (
                     <Text textStyle="text/sm" color="neutral.600">
-                      {unverifiedCount} Unverified
+                      {connectedCount} Connected
                     </Text>
-                  </UnverifiedTooltip>
-                )}
+                  )}
+                  {pendingCount > 0 && (
+                    <Text textStyle="text/sm" color="warning.600">
+                      {pendingCount} Pending
+                    </Text>
+                  )}
+                  {unverifiedCount > 0 && (
+                    <UnverifiedTooltip label="Unverified accounts can’t prove ownership, so statements leave them out.">
+                      <Text textStyle="text/sm" color="neutral.600">
+                        {unverifiedCount} Unverified
+                      </Text>
+                    </UnverifiedTooltip>
+                  )}
+                </StatusCounts>
                 {claimIds.length > 0 && <SyncIndicator wallets={wallets.status} />}
               </Flex>
             )}
@@ -810,6 +813,22 @@ function ManualNoteIcon(): JSX.Element {
         fill="none"
       />
     </Icon>
+  )
+}
+
+function StatusCounts({ children }: { children: ReactNode }): JSX.Element | null {
+  const [first, ...rest] = Children.toArray(children)
+  if (first === undefined) {
+    return null
+  }
+  return (
+    <>
+      <Flex align="center" gap={3} whiteSpace="nowrap">
+        <Text color="neutral.200">·</Text>
+        {first}
+      </Flex>
+      {rest}
+    </>
   )
 }
 

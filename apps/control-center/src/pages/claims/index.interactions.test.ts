@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router'
 import { assert, expect, it, onTestFinished, vi } from 'vitest'
 import { claimFixture } from '../../testing/claims'
 import type { ClaimDto, KeystoreDto } from '../../trpc/server-types'
-import type { AccountsDataSource } from './accounts-data'
+import type { AccountsDataSource, ExchangeAccountDto } from './accounts-data'
 import { ClaimsPage } from './index'
 
 const browser = await vi.hoisted(async () => {
@@ -132,6 +132,72 @@ it('counts only wallets waiting to be proven as pending, not tracked ones', asyn
 
   expect(container.textContent).toContain('1 Verified')
   expect(container.textContent).toContain('1 Pending')
+})
+
+it('drops only the Connected count when Strike expires', async () => {
+  const dom = browser.acquire()
+  vi.stubGlobal('Image', document.defaultView?.Image)
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  onTestFinished(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    vi.unstubAllGlobals()
+    dom.window.close()
+  })
+
+  const claims: ClaimDto[] = [
+    claimFixture('re_clmx_verified', 'Savings'),
+    { ...claimFixture('re_clmx_pending', 'Pending wallet'), status: 'pending', isVerified: false },
+    { ...claimFixture('re_clmx_tracked', 'Tracked wallet'), status: 'unverified', isVerified: false },
+  ]
+  const strike: ExchangeAccountDto = {
+    id: 'exchange-1',
+    exchange: 'strike',
+    displayName: 'My Strike',
+    currency: 'BTC',
+    balance: '1250000',
+    balanceAsOf: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    connectionStatus: 'connected',
+  }
+  const renderCounts = async (exchange: ExchangeAccountDto) => {
+    const dataSource: AccountsDataSource = {
+      useLists: () => ({
+        claimsQuery: { ...listQuery(), data: claims },
+        exchangeAccountsQuery: { ...listQuery(), data: [exchange] },
+        manualAccountsQuery: listQuery(),
+        etfAccountsQuery: listQuery(),
+        archivedClaimsQuery: listQuery(),
+        btcPriceQuery: { data: undefined, isLoading: false },
+      }),
+      useWalletBalances: () => ({ rows: [], isError: false }),
+      useRestore: () => ({ restore: () => undefined, restoringId: null }),
+      useAutoRefresh: () => undefined,
+      useStackSignals: () => new Map(),
+    }
+    await act(async () => {
+      root.render(
+        createElement(
+          TestChakraProvider,
+          null,
+          createElement(MemoryRouter, null, createElement(ClaimsPage, { dataSource })),
+        ),
+      )
+    })
+    return container.textContent.match(/\d+ (Verified|Connected|Pending|Unverified)/g)
+  }
+
+  await expect(renderCounts(strike)).resolves.toEqual(['1 Verified', '1 Connected', '1 Pending', '1 Unverified'])
+  await expect(renderCounts({ ...strike, connectionStatus: 'needs_reconnect' })).resolves.toEqual([
+    '1 Verified',
+    '1 Pending',
+    '1 Unverified',
+  ])
+  expect(container.querySelector('a[href="/accounts/strike/exchange-1"]')?.textContent).toContain('Expired')
 })
 
 it('explains the Unverified badge with Bitkey’s reason only on a Bitkey', async () => {
