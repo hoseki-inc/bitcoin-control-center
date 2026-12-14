@@ -12,6 +12,7 @@ function recipe(id: string): string {
 
 describe('Strike recipe inputs', () => {
   it('reads the fake Strike commands the drivers run from each recipe, in order', () => {
+    assert.deepEqual(recipeStrikeCommands(recipe('statements-empty')), [['strike', 'set', '--main', '0.0125']])
     assert.deepEqual(recipeStrikeCommands(recipe('strike-connect-stacks')), [
       ['strike', 'set', '--main', '0.01', '--stack', 'House fund=0.042', '--stack', "Kids' savings=0.0085"],
       ['strike', 'set', '--main', '0.02', '--stack', 'House fund=0.042', '--stack', "Kids' savings=0.0085"],

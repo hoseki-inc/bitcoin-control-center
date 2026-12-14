@@ -463,7 +463,7 @@
             {
               "id": "header-totals",
               "kind": "happy",
-              "does": "Total BTC and USD with Verified, Pending and Unverified counts"
+              "does": "Total BTC and USD with Verified, Connected, Pending and Unverified counts"
             },
             {
               "id": "wallet-card",
@@ -1929,7 +1929,7 @@
             {
               "id": "no-eligible-accounts",
               "kind": "failure",
-              "does": "First, Connect an Account. with Connect Wallet",
+              "does": "Shows ‘First, Connect an Account.’ and a Connect Wallet link with no accounts or only a connected exchange",
               "needs": "fresh"
             },
             {

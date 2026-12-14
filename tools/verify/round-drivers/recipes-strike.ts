@@ -22,8 +22,13 @@ export function recipeCsvBlocks(recipeText: string): string[] {
   )
 }
 
+interface StrikeSteps {
+  next: (action: 'set' | 'revoke' | 'restore') => Promise<void>
+  done: () => void
+}
+
 /** Runs the recipe's strike commands in order; `done` checks the driver ran every one. */
-function recipeStrikeSteps(a: RecipeDriverApi) {
+export function recipeStrikeSteps(a: RecipeDriverApi): StrikeSteps {
   const commands = recipeStrikeCommands(a.recipeText)
   let used = 0
   return {
@@ -75,17 +80,40 @@ async function pickerRow(
 
 /** The exact status badge, so the detail page's "First Connected" label can't satisfy it. */
 const CONNECTED = /^Connected$/
+const CONNECTED_COUNTS = ['1 Verified', '1 Connected', '2 Unverified'] as const
 
 /** Clicks a Chakra checkbox label inside the Strike balance picker (the input itself is hidden). */
 async function toggleStrikeOption(a: RecipeDriverApi, label: string): Promise<void> {
   await a.page.locator('label', { hasText: label }).first().click()
 }
 
-async function openStrikeConnectForm(a: RecipeDriverApi): Promise<void> {
+export async function openStrikeConnectForm(a: RecipeDriverApi, entry = 'Add Account'): Promise<void> {
   await a.l('Accounts')
-  await a.l('Add Account')
+  await a.l(entry)
   await a.l(/^Strike/)
   await a.seen(a.R('heading', 'Connect Strike Account'))
+}
+
+export async function removeVerifyStrike(a: RecipeDriverApi): Promise<void> {
+  await a.l(/Verify Strike/)
+  await a.c('Remove Account')
+  const removeDialog = a.R('dialog')
+  await a.ck('Remove confirmation dialog', removeDialog, 'Remove Verify Strike?')
+  await removeDialog.getByRole('button', { name: 'Remove', exact: true }).click()
+  await a.url('/accounts')
+  await a.gone(a.L(/Verify Strike/))
+}
+
+async function checkStatementWallets(a: RecipeDriverApi): Promise<void> {
+  await a.l('Statements')
+  await a.l('Generate Statement')
+  await a.url('/statements/create')
+  await a.checked(a.R('checkbox', 'Verify Savings'))
+  assert.equal(await a.R('checkbox').count(), 1)
+  const form = a.R('main')
+  assert.equal(await form.getByText(/Strike/).count(), 0)
+  await a.snap('Only Verify Savings is available and checked')
+  await a.l('Accounts')
 }
 
 async function uploadFile(a: RecipeDriverApi, name: string, mimeType: string, content: string): Promise<void> {
@@ -154,7 +182,14 @@ export const STRIKE_RECIPES = {
 
     // Second view on Accounts
     await a.l('Accounts')
-    await a.ck('Verify Strike card on Accounts', a.L(/Verify Strike/).getByText(CONNECTED), /0\.07050000\s*BTC/)
+    await a.ck(
+      'Verify Strike card on Accounts',
+      a.L(/Verify Strike/).getByText(CONNECTED),
+      /0\.07050000\s*BTC/,
+      ...CONNECTED_COUNTS,
+    )
+    assert.equal(await a.T('2 Verified').count(), 0)
+    await checkStatementWallets(a)
 
     // Duplicate warning
     await a.l('Add Account')
@@ -182,14 +217,9 @@ export const STRIKE_RECIPES = {
     )
 
     // Remove account
-    await a.l(/Verify Strike/)
-    await a.c('Remove Account')
-    const removeDialog = a.R('dialog')
-    await a.ck('Remove confirmation dialog', removeDialog, 'Remove Verify Strike?')
-    await removeDialog.getByRole('button', { name: 'Remove', exact: true }).click()
-    await a.url('/accounts')
-    await a.gone(a.L(/Verify Strike/))
-    await a.ck('Removed Verify Strike from Accounts', 'Accounts')
+    await removeVerifyStrike(a)
+    await a.ck('Removed Verify Strike from Accounts', '1 Verified', '2 Unverified')
+    assert.equal(await a.T(/^\d+ Connected$/).count(), 0)
 
     // Stored proof after removal
     const afterRows = await a.q(1, 'after removal')
@@ -219,7 +249,12 @@ export const STRIKE_RECIPES = {
       await a.ck('Balance unchanged after new Stack', /0\.05200000\s*BTC/)
       await a.l('Accounts')
       const card = a.L(/Verify Strike Review/)
-      await a.ck('New Stack badge on Accounts card', card.getByText(/^New Stack$/), card.getByText(CONNECTED))
+      await a.ck(
+        'New Stack badge on Accounts card',
+        card.getByText(/^New Stack$/),
+        card.getByText(CONNECTED),
+        ...CONNECTED_COUNTS,
+      )
 
       // Open Choose Stacks to see New tag and mark seen
       await a.l(/Verify Strike Review/)
@@ -268,7 +303,9 @@ export const STRIKE_RECIPES = {
       await a.c('Refresh Balance')
       await a.ck('Expired state on detail page', 'Strike connection expired', /^Expired$/i, a.B('Reconnect Account'))
       await a.l('Accounts')
-      await a.ck('Expired badge on Accounts card', /Verify Strike Review/, /^Expired$/i)
+      await a.ck('Expired badge on Accounts card', card.getByText(/^Expired$/i), '1 Verified', '2 Unverified')
+      assert.equal(await a.T(/^\d+ Connected$/).count(), 0)
+      await checkStatementWallets(a)
 
       // Connect error on revoked key
       await a.l(/Verify Strike Review/)
@@ -314,7 +351,11 @@ export const STRIKE_RECIPES = {
         true,
       )
 
+      await a.l('Accounts')
+      await a.ck('Reconnected Strike on Accounts', card.getByText(CONNECTED), ...CONNECTED_COUNTS)
+
       // Remove account
+      await a.l(/Verify Strike Review/)
       await a.c('Remove Account')
       const removeDialog = a.R('dialog')
       await removeDialog.getByRole('button', { name: 'Remove', exact: true }).click()

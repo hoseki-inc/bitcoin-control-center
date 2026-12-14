@@ -1,6 +1,6 @@
 # Accounts list
 
-A user opens Accounts and sees their total in BTC and US dollars with how many accounts are Verified, Pending and Unverified, then one card per account with its status, name, balance, dollar value and share of the total. A card opens the account, and both Add Account entries open the chooser. This recipe changes no data.
+A user opens Accounts and sees their total in BTC and US dollars with Verified, Connected, Pending and Unverified counts, then one card per account with its status, name, balance, dollar value and share of the total. A card opens the account, and both Add Account entries open the chooser. This recipe changes no data.
 
 ## Sub-features
 
