@@ -78,3 +78,10 @@ test('keeps Windows rehearsal jobs key-free and independent of the release publi
     assert.doesNotMatch(text, /Hoseki, Inc\.|CN=(?!Rehearsal-)/i)
   }
 })
+
+test('waits for Windows smoke exit code and retries temp cleanup without masking smoke results', () => {
+  const smoke = readFileSync(new URL('./smoke.mjs', import.meta.url), 'utf8')
+  const workflow = readFileSync(new URL('../../.github/workflows/desktop-runtime.yml', import.meta.url), 'utf8')
+  assert.match(smoke, /rmSync\(data,\s*\{[^}]*maxRetries:\s*10,\s*retryDelay:\s*500\s*\}\)/)
+  assert.match(workflow, /smoke\.mjs \(Join-Path \$app 'resources'\) \| Out-Host/)
+})

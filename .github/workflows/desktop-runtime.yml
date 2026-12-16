@@ -105,7 +105,7 @@ jobs:
           $app = Join-Path $env:RUNNER_TEMP 'smoke-win'
           Copy-Item -Recurse 'desktop/release/win-unpacked' $app
           $env:ELECTRON_RUN_AS_NODE = '1'
-          & (Join-Path $app 'Bitcoin Control Center.exe') desktop/scripts/smoke.mjs (Join-Path $app 'resources')
+          & (Join-Path $app 'Bitcoin Control Center.exe') desktop/scripts/smoke.mjs (Join-Path $app 'resources') | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Confirm packaging did not edit source files
         run: git diff --exit-code
