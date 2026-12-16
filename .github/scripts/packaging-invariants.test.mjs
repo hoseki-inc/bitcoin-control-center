@@ -102,6 +102,7 @@ test('Windows signing scripts and workflows never hardcode a publisher name whil
     '.github/workflows/win-package-verify.yml',
     '.github/workflows/win-sign-rehearsal.yml',
     '.github/workflows/win-sign.yml',
+    '.github/workflows/win-sign-passthrough.yml',
     '.github/workflows/release-2-build-candidates.yml',
     '.github/workflows/release-3-create-draft-release.yml',
     'desktop/scripts/win-sign-hook.mjs',

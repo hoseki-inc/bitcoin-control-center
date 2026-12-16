@@ -69,6 +69,7 @@ permissions:
 jobs:
   sign-inner:
     name: Sign Windows binaries
+    if: github.ref == 'refs/heads/main' && inputs.environment == 'release-signing'
     runs-on: windows-2022
     timeout-minutes: 30
     environment: ${{ inputs.environment }}
@@ -182,6 +183,7 @@ jobs:
   sign-installer:
     name: Sign Windows installer
     needs: [sign-inner, package]
+    if: github.ref == 'refs/heads/main' && inputs.environment == 'release-signing'
     runs-on: windows-2022
     timeout-minutes: 30
     environment: ${{ inputs.environment }}

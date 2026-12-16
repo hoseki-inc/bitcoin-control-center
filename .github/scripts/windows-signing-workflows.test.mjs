@@ -149,7 +149,7 @@ function assertIsolatedSignJob(workflowName = '', jobId = '', job = new Map()) {
 }
 
 test('Windows sign jobs isolate checkout to sign-windows.ps1 and never run Node, npm, or packaging tools', () => {
-  for (const name of ['win-sign-rehearsal.yml', 'win-sign.yml']) {
+  for (const name of ['win-sign-rehearsal.yml', 'win-sign.yml', 'win-sign-passthrough.yml']) {
     const workflow = loadWorkflow(name)
     const jobs = new Map(jobsOf(workflow).map(({ id, job }) => [id, job]))
     for (const signJobId of ['sign-inner', 'sign-installer']) {
@@ -160,8 +160,14 @@ test('Windows sign jobs isolate checkout to sign-windows.ps1 and never run Node,
   }
 })
 
-test('rehearsal, packaging, desktop-runtime, and CI workflows stay key-free with explicit contents: read only', () => {
-  for (const name of ['ci.yml', 'desktop-runtime.yml', 'win-package-verify.yml', 'win-sign-rehearsal.yml']) {
+test('rehearsal, passthrough, packaging, desktop-runtime, and CI workflows stay key-free with explicit contents: read only', () => {
+  for (const name of [
+    'ci.yml',
+    'desktop-runtime.yml',
+    'win-package-verify.yml',
+    'win-sign-rehearsal.yml',
+    'win-sign-passthrough.yml',
+  ]) {
     assertKeyFreeWorkflow(name, loadWorkflow(name))
   }
 })
@@ -266,6 +272,11 @@ test('win-sign.yml binds outputs to verify, isolates OIDC login, and enforces br
   for (const signJobId of ['sign-inner', 'sign-installer']) {
     const job = jobs.get(signJobId)
     assert.ok(job !== undefined)
+    assert.equal(
+      asString(job.get('if')),
+      "github.ref == 'refs/heads/main' && inputs.environment == 'release-signing'",
+      `win-sign.yml:${signJobId} must gate OIDC execution on main and release-signing`,
+    )
     assert.equal(asString(job.get('environment')), '${{ inputs.environment }}')
     const steps = stepsOf(job)
     const loginSteps = steps.filter((s) => asString(s.get('uses')).startsWith('azure/login@'))
@@ -278,7 +289,7 @@ test('win-sign.yml binds outputs to verify, isolates OIDC login, and enforces br
   }
 })
 
-test('Release 2 and Release 3 wire win-sign behind verification gates and check its output hashes', () => {
+test('Release 2 and Release 3 gate OIDC signing on main, isolate branch passthrough, and check output hashes', () => {
   /** @param {Map<string, unknown>} job */
   const needsList = (job) => {
     const raw = job.get('needs')
@@ -290,22 +301,54 @@ test('Release 2 and Release 3 wire win-sign behind verification gates and check 
   assert.equal(asRecord(r2Jobs.get('desktop')?.get('with'))?.get('stage-win-sign-inputs'), true)
   const r2WinSign = r2Jobs.get('win-sign')
   assert.ok(r2WinSign !== undefined)
+  assert.equal(
+    asString(r2WinSign.get('if')),
+    "github.ref == 'refs/heads/main'",
+    'Release 2 win-sign must only run on main so non-main refs never get id-token: write',
+  )
   assert.equal(asString(r2WinSign.get('uses')), './.github/workflows/win-sign.yml')
+  assert.equal(asString(asRecord(r2WinSign.get('with'))?.get('environment')), 'release-signing')
   assert.ok(needsList(r2WinSign).includes('desktop'))
   assert.ok(needsList(r2WinSign).includes('build'))
   assert.match(asString(asRecord(r2WinSign.get('with'))?.get('signed-artifact')), /^Bitcoin-Control-Center-/)
+
+  const r2Passthrough = r2Jobs.get('win-passthrough')
+  assert.ok(r2Passthrough !== undefined, 'Release 2 must define a key-free win-passthrough job for non-main refs')
+  assert.equal(asString(r2Passthrough.get('if')), "github.ref != 'refs/heads/main'")
+  assert.equal(asString(r2Passthrough.get('uses')), './.github/workflows/win-sign-passthrough.yml')
+  assertPermissionsBoundary(
+    r2Passthrough.get('permissions'),
+    'release-2-build-candidates.yml:win-passthrough',
+    false,
+    true,
+  )
+  assert.ok(needsList(r2Passthrough).includes('desktop'))
+  assert.ok(needsList(r2Passthrough).includes('build'))
+  assert.match(asString(asRecord(r2Passthrough.get('with'))?.get('signed-artifact')), /^Bitcoin-Control-Center-/)
+
   const r2Assemble = r2Jobs.get('assemble')
   assert.ok(r2Assemble !== undefined)
   assert.ok(needsList(r2Assemble).includes('win-sign'))
+  assert.ok(needsList(r2Assemble).includes('win-passthrough'))
+  const r2AssembleIf = asString(r2Assemble.get('if'))
+  assert.match(r2AssembleIf, /needs\.win-sign\.result == 'success'/)
+  assert.match(r2AssembleIf, /needs\.win-passthrough\.result == 'success'/)
   const r2AssembleText = JSON.stringify(r2Assemble.get('steps') ?? [])
   assert.match(r2AssembleText, /needs\.win-sign\.outputs\.artifact-id/)
+  assert.match(r2AssembleText, /needs\.win-passthrough\.outputs\.artifact-id/)
   assert.match(r2AssembleText, /needs\.win-sign\.outputs\.sha256/)
+  assert.match(r2AssembleText, /needs\.win-passthrough\.outputs\.sha256/)
 
   const r3 = loadWorkflow('release-3-create-draft-release.yml')
   const r3Jobs = new Map(jobsOf(r3).map(({ id, job }) => [id, job]))
   assert.equal(asRecord(r3Jobs.get('desktop')?.get('with'))?.get('stage-win-sign-inputs'), true)
   const r3WinSign = r3Jobs.get('win-sign')
   assert.ok(r3WinSign !== undefined)
+  assert.equal(
+    asString(r3WinSign.get('if')),
+    "github.ref == 'refs/heads/main'",
+    'Release 3 win-sign must gate OIDC execution on main',
+  )
   assert.equal(asString(r3WinSign.get('uses')), './.github/workflows/win-sign.yml')
   for (const dep of ['source', 'verify', 'desktop']) {
     assert.ok(needsList(r3WinSign).includes(dep), `Release 3 win-sign must need ${dep}`)
@@ -408,7 +451,13 @@ test('win-sign-rehearsal.yml runs test-mode signing and all asserted negative te
 })
 
 test('all Windows signing and rehearsal uploaded artifacts use the Bitcoin-Control-Center- prefix for PR cleanup', () => {
-  for (const name of ['desktop-runtime.yml', 'win-package-verify.yml', 'win-sign-rehearsal.yml', 'win-sign.yml']) {
+  for (const name of [
+    'desktop-runtime.yml',
+    'win-package-verify.yml',
+    'win-sign-rehearsal.yml',
+    'win-sign.yml',
+    'win-sign-passthrough.yml',
+  ]) {
     const workflow = loadWorkflow(name)
     const signedArtifactInput = asRecord(
       asRecord(asRecord(asRecord(workflow.get('on'))?.get('workflow_call'))?.get('inputs'))?.get('signed-artifact'),

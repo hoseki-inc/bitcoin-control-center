@@ -167,12 +167,14 @@ function Invoke-PreviousReleaseUpgradeLane($TargetInstaller, $TargetVersion, $Ma
             targetVersion = $TargetVersion
             markerPreserved = $false
             status = 'upgrade baseline missing'
+            skipped = $true
             reason = 'GITHUB_REPOSITORY or gh CLI unavailable'
             passed = $true
         }
     }
     $releasesJson = & gh api "repos/$repo/releases?per_page=20" 2>&1
     if ($LASTEXITCODE -ne 0) {
+        $global:LASTEXITCODE = 0
         Write-Host "::warning::upgrade baseline missing: failed to query published releases for $repo"
         return @{
             lane = 'previous-release'
@@ -180,11 +182,12 @@ function Invoke-PreviousReleaseUpgradeLane($TargetInstaller, $TargetVersion, $Ma
             targetVersion = $TargetVersion
             markerPreserved = $false
             status = 'upgrade baseline missing'
+            skipped = $true
             reason = 'failed to query published releases'
             passed = $true
         }
     }
-    $releases = @($releasesJson | ConvertFrom-Json)
+    $releases = @(($releasesJson -join "`n") | ConvertFrom-Json)
     $selected = $null
     $assetName = $null
     foreach ($rel in $releases) {
@@ -207,6 +210,7 @@ function Invoke-PreviousReleaseUpgradeLane($TargetInstaller, $TargetVersion, $Ma
             targetVersion = $TargetVersion
             markerPreserved = $false
             status = 'upgrade baseline missing'
+            skipped = $true
             reason = 'no published release with Windows installer and SHA256SUMS'
             passed = $true
         }
@@ -216,6 +220,7 @@ function Invoke-PreviousReleaseUpgradeLane($TargetInstaller, $TargetVersion, $Ma
     try {
         & gh release download $selected.tag_name --repo $repo --pattern $assetName --pattern 'SHA256SUMS' --dir $prevDir | Out-Host
         if ($LASTEXITCODE -ne 0) {
+            $global:LASTEXITCODE = 0
             Write-Host "::warning::upgrade baseline missing: failed to download $($selected.tag_name) from $repo"
             return @{
                 lane = 'previous-release'
@@ -223,6 +228,7 @@ function Invoke-PreviousReleaseUpgradeLane($TargetInstaller, $TargetVersion, $Ma
                 targetVersion = $TargetVersion
                 markerPreserved = $false
                 status = 'upgrade baseline missing'
+                skipped = $true
                 reason = "download failed for $($selected.tag_name)"
                 passed = $true
             }
@@ -311,6 +317,14 @@ function Test-Installer([string]$SigningMode = 'test') {
     $result.upgrades = $lanes
 }
 
+function Write-VerifyOutputs([string]$ArtifactId, [string]$Sha256, [string]$SigningLabel, [string]$Publisher, [string]$ReportSha256) {
+    Write-GitHubOutput 'artifact-id' $ArtifactId
+    Write-GitHubOutput 'sha256' $Sha256
+    Write-GitHubOutput 'signing-mode' $SigningLabel
+    Write-GitHubOutput 'publisher' $Publisher
+    Write-GitHubOutput 'report-sha256' $ReportSha256
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 if (!$Step) { throw 'Expected -Step package or verify' }
 $expectedCommit = if ($env:SOURCE_SHA) { $env:SOURCE_SHA } else { $env:GITHUB_SHA }
@@ -371,11 +385,9 @@ try {
     $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath evidence/result.json
     $reportSha = (Get-FileHash -LiteralPath evidence/result.json).Hash.ToLowerInvariant()
     if ($Step -eq 'verify' -and $result.passed) {
-        Write-GitHubOutput 'artifact-id' (if ($env:INSTALLER_ARTIFACT_ID) { $env:INSTALLER_ARTIFACT_ID } else { '' })
-        Write-GitHubOutput 'sha256' (if ($env:INSTALLER_SHA256) { $env:INSTALLER_SHA256 } else { '' })
-        Write-GitHubOutput 'signing-mode' $signingLabel
-        Write-GitHubOutput 'publisher' $result.publisher
-        Write-GitHubOutput 'report-sha256' $reportSha
+        $outArtifactId = if ($env:INSTALLER_ARTIFACT_ID) { $env:INSTALLER_ARTIFACT_ID } else { '' }
+        $outSha256 = if ($env:INSTALLER_SHA256) { $env:INSTALLER_SHA256 } else { '' }
+        Write-VerifyOutputs $outArtifactId $outSha256 $signingLabel $result.publisher $reportSha
     }
     if ($env:GITHUB_STEP_SUMMARY) {
         "Windows $Step ($signingLabel) passed = $($result.passed)" >> $env:GITHUB_STEP_SUMMARY
