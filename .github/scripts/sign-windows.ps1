@@ -60,11 +60,17 @@ function Expand-Bundle($Path, $Expected, $Destination) {
                 $entry.ExtractToFile($file, $false)
             } else { throw "Unexpected tar entry $name" }
         }
+    } catch [IO.InvalidDataException], [IO.EndOfStreamException] {
+        throw "Corrupt tar archive ${Path}: $($_.Exception.Message)"
     } finally { $reader.Dispose() }
 }
 
 function Read-Bundle($Root, [switch]$Signed) {
-    $manifest = Get-Content -Raw "$Root/manifest.json" | ConvertFrom-Json
+    try {
+        $manifest = Get-Content -Raw "$Root/manifest.json" | ConvertFrom-Json
+    } catch {
+        throw "Invalid manifest JSON in ${Root}: $($_.Exception.Message)"
+    }
     if ($manifest.unsignedElevateSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
         $manifest.lockSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
         $manifest.schema -ne 1 -or $manifest.sourceCommit -cne $env:GITHUB_SHA -or
@@ -389,7 +395,9 @@ function Assert-Signature($Path, [string]$Thumbprint, [string]$ExpectedSubject, 
     $output = & $tool verify /pa /all /v /tw $Path 2>&1
     $output | ForEach-Object { "$_" } | Out-Host
     if ($LASTEXITCODE -ne 0 -or ($output | Where-Object { "$_" -match 'SignTool Warning:' })) {
-        throw "signtool failed for $Path"
+        $detail = ($output | ForEach-Object { "$_" } | Where-Object { $_ -match 'SignTool (Error|Warning):' }) -join '; '
+        $status = (Get-AuthenticodeSignature -LiteralPath $Path).Status
+        throw "signtool failed for $Path (AuthenticodeStatus=$status): $detail"
     }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid') { throw "Invalid signature on $Path" }

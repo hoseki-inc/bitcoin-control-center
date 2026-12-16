@@ -107,13 +107,14 @@ function Get-UnsignedInstaller($Root, $ExpectedSha) {
     $file = Join-Path $Root $report.file
     Assert-Hash $file $ExpectedSha
     Assert-Hash $file $report.sha256
-    if ((Get-AuthenticodeSignature -LiteralPath $file).Status -eq 'Valid') {
-        throw 'Expected unsigned baseline installer'
+    $sigStatus = (Get-AuthenticodeSignature -LiteralPath $file).Status
+    if ($sigStatus -ne 'NotSigned') {
+        throw "Expected unsigned baseline installer (NotSigned), got $sigStatus"
     }
     return $file
 }
 
-function Invoke-UpgradeLane($Name, $BaselineInstaller, $BaselineVersion, $TargetInstaller, $TargetVersion, $Root, $Manifest, $InnerThumbprint, $InnerSubject) {
+function Invoke-UpgradeLane($Name, $BaselineInstaller, $BaselineVersion, $TargetInstaller, $TargetVersion, $Root, $Manifest, $InnerThumbprint, $InnerSubject, [scriptblock]$AssertBaseline) {
     Write-Host "Running upgrade lane: $Name ($BaselineVersion -> $TargetVersion)"
     if ((Test-Path -LiteralPath $Root) -or (Get-Installs)) {
         throw "Expected clean state before upgrade lane $Name"
@@ -126,6 +127,7 @@ function Invoke-UpgradeLane($Name, $BaselineInstaller, $BaselineVersion, $Target
     try {
         Invoke-Setup $BaselineInstaller "/S /currentuser /D=$Root"
         Assert-InstallState $Root $BaselineVersion
+        if ($AssertBaseline) { & $AssertBaseline $Root }
         [IO.File]::WriteAllText($markerPath, $markerValue, $utf8NoBom)
         Invoke-Setup $TargetInstaller "/S /currentuser /D=$Root"
         Assert-InstallState $Root $TargetVersion
@@ -170,12 +172,30 @@ function Test-Installer {
 
     $fixture = 'upgrade-fixture/Bitcoin-Control-Center-upgrade-fixture-0.0.1-win-x64.exe'
     Assert-Hash $fixture $env:UPGRADE_FIXTURE_SHA256
+    $sameVersionFixture = 'same-version-fixture/Bitcoin-Control-Center-same-version-fixture-win-x64.exe'
+    Assert-Hash $sameVersionFixture $env:SAME_VERSION_FIXTURE_SHA256
+    $expectedLicense = @($manifest.nonPeFiles | Where-Object { $_.path -ceq 'LICENSE.electron.txt' })
+    if ($expectedLicense.Count -ne 1) { throw 'Missing LICENSE.electron.txt in manifest nonPeFiles' }
+    $expectedLicenseHash = $expectedLicense[0].sha256
     $unsignedInstaller = Get-UnsignedInstaller unsigned-input $env:UNSIGNED_INSTALLER_SHA256
 
+    $assertSameVersionBaseline = {
+        param($InstallRoot)
+        $licensePath = Join-Path $InstallRoot 'LICENSE.electron.txt'
+        if (!(Test-Path -LiteralPath $licensePath)) {
+            throw 'Missing LICENSE.electron.txt in same-version baseline install'
+        }
+        $actualText = (Get-Content -Raw -LiteralPath $licensePath).Trim()
+        $actualHash = (Get-FileHash -LiteralPath $licensePath).Hash.ToLowerInvariant()
+        if ($actualText -cne 'same-version-baseline-revision' -or $actualHash -ceq $expectedLicenseHash) {
+            throw 'Same-version baseline payload is not distinguishable from target'
+        }
+    }
+
     $lanes = @(
-        (Invoke-UpgradeLane 'synthetic' $fixture '0.0.1' $installer $version (Join-Path $env:RUNNER_TEMP 'Upgrade synthetic with spaces') $manifest $inner $innerSubject)
-        (Invoke-UpgradeLane 'same-version' $installer $version $installer $version (Join-Path $env:RUNNER_TEMP 'Upgrade same version with spaces') $manifest $inner $innerSubject)
-        (Invoke-UpgradeLane 'unsigned-to-signed' $unsignedInstaller $version $installer $version (Join-Path $env:RUNNER_TEMP 'Upgrade unsigned with spaces') $manifest $inner $innerSubject)
+        (Invoke-UpgradeLane 'synthetic' $fixture '0.0.1' $installer $version (Join-Path $env:RUNNER_TEMP 'Upgrade synthetic with spaces') $manifest $inner $innerSubject $null)
+        (Invoke-UpgradeLane 'same-version' $sameVersionFixture $version $installer $version (Join-Path $env:RUNNER_TEMP 'Upgrade same version with spaces') $manifest $inner $innerSubject $assertSameVersionBaseline)
+        (Invoke-UpgradeLane 'unsigned-to-signed' $unsignedInstaller $version $installer $version (Join-Path $env:RUNNER_TEMP 'Upgrade unsigned with spaces') $manifest $inner $innerSubject $null)
     )
     $result.upgrades = $lanes
 }

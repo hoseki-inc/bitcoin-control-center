@@ -124,6 +124,8 @@ jobs:
       installer-thumbprint: ${{ needs.sign-installer.outputs.thumbprint }}
       upgrade-fixture-id: ${{ needs.package.outputs.upgrade-fixture-id }}
       upgrade-fixture-sha256: ${{ needs.package.outputs.upgrade-fixture-sha256 }}
+      same-version-fixture-id: ${{ needs.package.outputs.same-version-fixture-id }}
+      same-version-fixture-sha256: ${{ needs.package.outputs.same-version-fixture-sha256 }}
       unsigned-installer-id: ${{ inputs.win-artifact-id }}
       unsigned-installer-sha256: ${{ inputs.win-sha256 }}
 

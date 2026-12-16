@@ -24,13 +24,16 @@ function asString(value = /** @type {unknown} */ (undefined)) {
   return Object.prototype.toString.call(value) === '[object String]' ? String(value) : ''
 }
 
-function loadWorkflow(name = '') {
-  const path = new URL(`.github/workflows/${name}`, `file://${repository}`)
-  const text = readFileSync(path, 'utf8')
+function parseWorkflowYaml(text = '', label = 'workflow') {
   const json = execFileSync(process.execPath, [jsYamlBin], { input: text, encoding: 'utf8' })
   const parsed = asRecord(/** @type {unknown} */ (JSON.parse(json)))
-  assert.ok(parsed !== undefined, `Failed to parse workflow ${name}`)
+  assert.ok(parsed !== undefined, `Failed to parse workflow ${label}`)
   return parsed
+}
+
+function loadWorkflow(name = '') {
+  const path = new URL(`.github/workflows/${name}`, `file://${repository}`)
+  return parseWorkflowYaml(readFileSync(path, 'utf8'), name)
 }
 
 function jobsOf(workflow = new Map()) {
@@ -47,8 +50,62 @@ function stepsOf(job = new Map()) {
   return asArray(job.get('steps')).map((raw) => asRecord(raw) ?? new Map())
 }
 
-function permissionsOf(value = /** @type {unknown} */ (undefined)) {
-  return asRecord(value) ?? new Map()
+function assertPermissionsBoundary(
+  rawPermissions = /** @type {unknown} */ (undefined),
+  context = '',
+  allowIdToken = false,
+  requireContentsReadOnly = false,
+) {
+  if (rawPermissions === undefined) {
+    assert.equal(requireContentsReadOnly, false, `${context} must declare explicit permissions: { contents: read }`)
+    return
+  }
+  const scalar = asString(rawPermissions)
+  if (scalar !== '') {
+    assert.notEqual(scalar, 'write-all', `${context} must not grant write-all (implies id-token: write)`)
+    assert.equal(
+      requireContentsReadOnly,
+      false,
+      `${context} must declare explicit { contents: read }, not scalar "${scalar}"`,
+    )
+    assert.equal(scalar, 'read-all', `${context} has unexpected scalar permissions "${scalar}"`)
+    return
+  }
+  const map = asRecord(rawPermissions)
+  assert.ok(map !== undefined, `${context} permissions must be a valid mapping`)
+  if (!allowIdToken) {
+    assert.equal(map.has('id-token'), false, `${context} must not declare id-token permission`)
+  }
+  if (requireContentsReadOnly) {
+    assert.deepEqual(
+      [...map.entries()],
+      [['contents', 'read']],
+      `${context} must declare only contents: read permissions`,
+    )
+  }
+}
+
+function assertKeyFreeWorkflow(name = '', workflow = new Map()) {
+  assertPermissionsBoundary(workflow.get('permissions'), name, false, true)
+  for (const { id, job } of jobsOf(workflow)) {
+    if (job.get('permissions') !== undefined) {
+      assertPermissionsBoundary(job.get('permissions'), `${name}:${id}`, false, true)
+    }
+    assert.equal(job.get('secrets'), undefined, `${name}:${id} must not forward secrets`)
+    assert.doesNotMatch(
+      JSON.stringify(job.get('environment') ?? ''),
+      /release-signing/i,
+      `${name}:${id} must not reference release-signing environment`,
+    )
+    const withMap = asRecord(job.get('with'))
+    if (withMap !== undefined) {
+      assert.doesNotMatch(
+        JSON.stringify(withMap.get('environment') ?? ''),
+        /release-signing/i,
+        `${name}:${id} must not pass release-signing environment`,
+      )
+    }
+  }
 }
 
 function assertIsolatedSignJob(workflowName = '', jobId = '', job = new Map()) {
@@ -107,38 +164,61 @@ test('Windows sign jobs isolate checkout to sign-windows.ps1 and never run Node,
   }
 })
 
-test('rehearsal, packaging, desktop-runtime, and CI workflows stay key-free with no id-token or release-signing', () => {
+test('rehearsal, packaging, desktop-runtime, and CI workflows stay key-free with explicit contents: read only', () => {
   for (const name of ['ci.yml', 'desktop-runtime.yml', 'win-package-verify.yml', 'win-sign-rehearsal.yml']) {
-    const workflow = loadWorkflow(name)
-    assert.equal(
-      permissionsOf(workflow.get('permissions')).has('id-token'),
-      false,
-      `${name} must not declare workflow-level id-token permission`,
-    )
-    for (const { id, job } of jobsOf(workflow)) {
-      assert.equal(
-        permissionsOf(job.get('permissions')).has('id-token'),
-        false,
-        `${name}:${id} must not declare job-level id-token permission`,
-      )
-      assert.doesNotMatch(
-        JSON.stringify(job.get('environment') ?? ''),
-        /release-signing/i,
-        `${name}:${id} must not reference release-signing environment`,
-      )
-      const withMap = asRecord(job.get('with'))
-      if (withMap !== undefined) {
-        assert.doesNotMatch(
-          JSON.stringify(withMap.get('environment') ?? ''),
-          /release-signing/i,
-          `${name}:${id} must not pass release-signing environment`,
-        )
-      }
-    }
+    assertKeyFreeWorkflow(name, loadWorkflow(name))
   }
 })
 
-test('only explicitly allowed workflows may declare id-token or reference release-signing', () => {
+test('permissions boundary rejects write-all, unknown scalars, secrets forwarding, and disallowed id-token grants', () => {
+  assert.throws(() => {
+    assertKeyFreeWorkflow(
+      'synthetic.yml',
+      parseWorkflowYaml('permissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n'),
+    )
+  }, /write-all/)
+  assert.throws(() => {
+    assertKeyFreeWorkflow(
+      'synthetic.yml',
+      parseWorkflowYaml(
+        'permissions:\n  contents: read\njobs:\n  a:\n    permissions: write-all\n    runs-on: ubuntu-latest\n',
+      ),
+    )
+  }, /write-all/)
+  assert.throws(() => {
+    assertKeyFreeWorkflow(
+      'synthetic.yml',
+      parseWorkflowYaml('permissions: read-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n'),
+    )
+  }, /explicit \{ contents: read \}/)
+  assert.throws(() => {
+    assertPermissionsBoundary('custom-grant', 'synthetic.yml', false, false)
+  }, /unexpected scalar permissions/)
+  assert.throws(() => {
+    assertKeyFreeWorkflow(
+      'synthetic.yml',
+      parseWorkflowYaml(
+        'permissions:\n  contents: read\njobs:\n  a:\n    permissions:\n      contents: read\n      id-token: write\n    runs-on: ubuntu-latest\n',
+      ),
+    )
+  }, /must not declare id-token/)
+  assert.throws(() => {
+    assertKeyFreeWorkflow(
+      'synthetic.yml',
+      parseWorkflowYaml(
+        'permissions:\n  contents: read\njobs:\n  a:\n    uses: ./.github/workflows/other.yml\n    secrets: inherit\n',
+      ),
+    )
+  }, /must not forward secrets/)
+  assert.doesNotThrow(() => {
+    assertKeyFreeWorkflow(
+      'synthetic.yml',
+      parseWorkflowYaml('permissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n'),
+    )
+  })
+})
+
+test('only explicitly allowed workflows may declare id-token or reference release-signing, and none may grant write-all', () => {
   const idTokenAllowed = new Set([
     'win-sign.yml',
     'release-2-build-candidates.yml',
@@ -156,19 +236,11 @@ test('only explicitly allowed workflows may declare id-token or reference releas
   assert.ok(files.length > 0)
   for (const name of files) {
     const workflow = loadWorkflow(name)
-    if (permissionsOf(workflow.get('permissions')).has('id-token')) {
-      assert.ok(idTokenAllowed.has(name), `${name} is not allowed to request id-token`)
-    }
+    assertPermissionsBoundary(workflow.get('permissions'), name, idTokenAllowed.has(name), false)
     for (const { id, job } of jobsOf(workflow)) {
-      if (permissionsOf(job.get('permissions')).has('id-token')) {
-        assert.ok(idTokenAllowed.has(name), `${name}:${id} is not allowed to request id-token`)
-        if (name === 'win-sign.yml') {
-          assert.ok(
-            id === 'sign-inner' || id === 'sign-installer',
-            `Only sign-inner and sign-installer in win-sign.yml may request id-token (found ${id})`,
-          )
-        }
-      }
+      const jobAllowsIdToken =
+        idTokenAllowed.has(name) && (name !== 'win-sign.yml' || id === 'sign-inner' || id === 'sign-installer')
+      assertPermissionsBoundary(job.get('permissions'), `${name}:${id}`, jobAllowsIdToken, false)
       const envText = JSON.stringify(job.get('environment') ?? '')
       if (/release-signing/i.test(envText)) {
         assert.ok(releaseEnvAllowed.has(name), `${name}:${id} is not allowed to use release-signing`)
@@ -183,7 +255,7 @@ test('only explicitly allowed workflows may declare id-token or reference releas
   }
 })
 
-test('win-package-verify.yml validates unknown steps, builds the 0.0.1 upgrade fixture, and verifies hash-bound inputs', () => {
+test('win-package-verify.yml validates unknown steps, builds both upgrade fixtures, and verifies hash-bound inputs', () => {
   const workflow = loadWorkflow('win-package-verify.yml')
   const jobs = new Map(jobsOf(workflow).map(({ id, job }) => [id, job]))
 
@@ -203,6 +275,8 @@ test('win-package-verify.yml validates unknown steps, builds the 0.0.1 upgrade f
   assert.match(pkgRuns, /bash desktop\/build\.sh --win-installer desktop\/release\/win-unpacked/)
   assert.match(pkgRuns, /-c\.extraMetadata\.version=0\.0\.1/)
   assert.match(pkgRuns, /-c\.buildVersion=0\.0\.1/)
+  assert.match(pkgRuns, /same-version-baseline-revision/)
+  assert.match(pkgRuns, /Bitcoin-Control-Center-same-version-fixture-win-x64/)
   assert.match(pkgRuns, /git diff --exit-code/)
 
   const verify = jobs.get('verify')
@@ -215,6 +289,7 @@ test('win-package-verify.yml validates unknown steps, builds the 0.0.1 upgrade f
     '${{ inputs.signed-id }}',
     '${{ inputs.installer-id }}',
     '${{ inputs.upgrade-fixture-id }}',
+    '${{ inputs.same-version-fixture-id }}',
     '${{ inputs.unsigned-installer-id }}',
   ]) {
     assert.ok(downloadedIds.includes(expected), `verify must download ${expected} by artifact-ids`)

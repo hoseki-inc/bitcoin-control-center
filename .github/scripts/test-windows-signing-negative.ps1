@@ -24,6 +24,7 @@ function Assert-FailsWith([string]$Subcase, [string]$ExpectedPattern, [scriptblo
     if ($caught -notmatch $ExpectedPattern) {
         throw "Negative test $Case/$Subcase failed for the wrong reason: expected /$ExpectedPattern/, got: $caught"
     }
+    $global:LASTEXITCODE = 0
     Write-Host "PASS (rejected as expected) $Case/$Subcase -> $caught"
     $records.Add(@{
         case = $Case
@@ -39,6 +40,44 @@ function Flip-FileByte([string]$Path, [int]$OffsetFromEnd = 16) {
     if ($bytes.Length -le $OffsetFromEnd) { throw "File too small to flip byte: $Path" }
     $idx = $bytes.Length - $OffsetFromEnd
     $bytes[$idx] = $bytes[$idx] -bxor 0xFF
+    [IO.File]::WriteAllBytes($Path, $bytes)
+}
+
+function Flip-PEPayloadByte([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) {
+        throw "Invalid PE for payload tamper: $Path"
+    }
+    $peOffset = [int][BitConverter]::ToUInt32($bytes, 60)
+    if ($peOffset + 26 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x4550) {
+        throw "Invalid PE header for payload tamper: $Path"
+    }
+    $numSections = [int][BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optSize = [int][BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $optOffset = $peOffset + 24
+    $dirOffset = switch ([BitConverter]::ToUInt16($bytes, $optOffset)) {
+        0x10b { 96 }
+        0x20b { 112 }
+        default { throw "Invalid PE optional header for payload tamper: $Path" }
+    }
+    $certOffset = [int][BitConverter]::ToUInt32($bytes, $optOffset + $dirOffset + 32)
+    $sectionTable = $optOffset + $optSize
+    $targetOffset = -1
+    for ($s = 0; $s -lt $numSections; $s++) {
+        $sec = $sectionTable + ($s * 40)
+        if ($sec + 40 -gt $bytes.Length) { break }
+        $rawSize = [int][BitConverter]::ToUInt32($bytes, $sec + 16)
+        $rawPtr = [int][BitConverter]::ToUInt32($bytes, $sec + 20)
+        $candidate = $rawPtr + 16
+        if ($rawPtr -gt 0 -and $rawSize -ge 64 -and $candidate -lt $bytes.Length -and ($certOffset -eq 0 -or $candidate -lt $certOffset)) {
+            $targetOffset = $candidate
+            break
+        }
+    }
+    if ($targetOffset -lt 0) {
+        throw "Unexpected PE section layout for payload tamper: $Path"
+    }
+    $bytes[$targetOffset] = $bytes[$targetOffset] -bxor 0xFF
     [IO.File]::WriteAllBytes($Path, $bytes)
 }
 
@@ -73,22 +112,27 @@ try {
         'tamper-installer' {
             $copy = Join-Path $work 'input'
             Copy-Item -Recurse -LiteralPath input -Destination $copy
+            $exe = Get-Installer $copy
+            if ($env:INSTALLER_THUMBPRINT -cnotmatch '\A[a-f0-9]{40}\z' -or
+                (Get-CertThumbprint "$copy/installer.cer") -ne $env:INSTALLER_THUMBPRINT) {
+                throw 'Wrong test certificate identity before tamper'
+            }
+            Trust-PublicKey "$copy/installer.cer"
+            $installerSubject = Get-CertSubject "$copy/installer.cer"
+            Assert-Signature $exe -Thumbprint $env:INSTALLER_THUMBPRINT -ExpectedSubject $installerSubject
+            Flip-PEPayloadByte $exe
+            $tamperedHash = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
             $report = Get-Content -Raw "$copy/win.json" | ConvertFrom-Json
-            $exe = Join-Path $copy $report.file
-            Flip-FileByte $exe 32
+            $report.sha256 = $tamperedHash
+            $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$copy/win.json"
             Assert-FailsWith 'hash-mismatch' 'Hash mismatch' {
                 $null = Get-Installer $copy
             }
-            $tamperedHash = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
-            $report.sha256 = $tamperedHash
-            $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$copy/win.json"
-            Trust-PublicKey "$copy/installer.cer"
-            $installerSubject = Get-CertSubject "$copy/installer.cer"
             $origSha = $env:INSTALLER_SHA256
             try {
                 $env:INSTALLER_SHA256 = $tamperedHash
                 $tamperedExe = Get-Installer $copy
-                Assert-FailsWith 'signature-invalid' 'signtool failed|Invalid signature' {
+                Assert-FailsWith 'signature-invalid' 'signtool failed.*AuthenticodeStatus=HashMismatch' {
                     Assert-Signature $tamperedExe -Thumbprint $env:INSTALLER_THUMBPRINT -ExpectedSubject $installerSubject
                 }
             } finally {
@@ -149,7 +193,7 @@ try {
             $badJsonDir = Join-Path $work 'bad-json'
             Copy-Item -Recurse -LiteralPath $base.signed -Destination $badJsonDir
             Set-Content -LiteralPath "$badJsonDir/manifest.json" -Value '{not valid json'
-            Assert-FailsWith 'invalid-json' 'Conversion from JSON failed|Unexpected character|Invalid' {
+            Assert-FailsWith 'invalid-json' 'Invalid manifest JSON' {
                 $null = Read-Bundle $badJsonDir -Signed
             }
             $badCommitDir = Join-Path $work 'bad-commit'
@@ -179,7 +223,7 @@ try {
             $garbageTar = Join-Path $work 'garbage.tar'
             [IO.File]::WriteAllBytes($garbageTar, [byte[]](1..2048 | ForEach-Object { 0xFF }))
             $garbageSha = (Get-FileHash -LiteralPath $garbageTar).Hash.ToLowerInvariant()
-            Assert-FailsWith 'corrupted-archive' 'corrupted|invalid' {
+            Assert-FailsWith 'corrupted-archive' 'Corrupt tar archive' {
                 Expand-Bundle $garbageTar $garbageSha (Join-Path $work 'out-corrupt')
             }
             $traversalTar = Join-Path $work 'traversal.tar'
@@ -235,3 +279,4 @@ try {
     }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
+exit 0
