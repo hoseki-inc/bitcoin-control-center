@@ -1,0 +1,116 @@
+name: Windows test signing
+
+on:
+  workflow_call:
+    inputs:
+      win-pe-artifact-id:
+        type: string
+        required: true
+      win-pe-sha256:
+        type: string
+        required: true
+      win-unpacked-artifact-id:
+        type: string
+        required: true
+      win-unpacked-sha256:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sign-inner:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/sign-windows.ps1
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.win-pe-artifact-id }}
+          path: input
+          merge-multiple: true
+      - id: hash
+        env:
+          PE_SHA256: ${{ inputs.win-pe-sha256 }}
+        run: ./.github/scripts/sign-windows.ps1 -Mode test -Target inner
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: Bitcoin-Control-Center-win-x64-signed-inner
+          path: signed.tar
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+
+  package:
+    needs: sign-inner
+    uses: ./.github/workflows/win-package-verify.yml
+    with:
+      signed-id: ${{ needs.sign-inner.outputs.artifact-id }}
+      signed-sha256: ${{ needs.sign-inner.outputs.sha256 }}
+      step: package
+      unpacked-id: ${{ inputs.win-unpacked-artifact-id }}
+      unpacked-sha256: ${{ inputs.win-unpacked-sha256 }}
+
+  sign-installer:
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      thumbprint: ${{ steps.sign.outputs.thumbprint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/sign-windows.ps1
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          path: input
+          merge-multiple: true
+      - id: sign
+        env:
+          INSTALLER_SHA256: ${{ needs.package.outputs.sha256 }}
+        run: ./.github/scripts/sign-windows.ps1 -Mode test -Target installer
+      - id: hash
+        shell: bash
+        working-directory: input
+        run: |
+          file="$(jq -r .file win.json)"
+          hash="$(sha256sum "$file" | cut -d' ' -f1)"
+          jq --arg hash "$hash" '.sha256 = $hash | .signing = "test"' win.json > report
+          mv report win.json
+          printf '%s  %s\n' "$hash" "$file" > SHA256SUMS
+          echo "sha256=$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: Bitcoin-Control-Center-win-x64-test-signed
+          path: input/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+
+  verify:
+    needs: [sign-inner, sign-installer]
+    uses: ./.github/workflows/win-package-verify.yml
+    with:
+      signed-id: ${{ needs.sign-inner.outputs.artifact-id }}
+      signed-sha256: ${{ needs.sign-inner.outputs.sha256 }}
+      step: verify
+      installer-id: ${{ needs.sign-installer.outputs.artifact-id }}
+      installer-sha256: ${{ needs.sign-installer.outputs.sha256 }}
+      installer-thumbprint: ${{ needs.sign-installer.outputs.thumbprint }}

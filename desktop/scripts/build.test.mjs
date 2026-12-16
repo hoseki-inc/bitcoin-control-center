@@ -45,3 +45,36 @@ test('scopes desktop/node_modules lock-hash caching strictly to --mac-dir', () =
   assert.doesNotMatch(releaseBranch, /shasum|LOCK_HASH|\.bcc-lock-sha256/)
   assert.doesNotMatch(outsideBlock, /shasum|LOCK_HASH|\.bcc-lock-sha256/)
 })
+
+test('repackages the signed tree with the pinned NSIS hook before any app rebuild', () => {
+  const script = readFileSync(new URL('../build.sh', import.meta.url), 'utf8')
+  const config = readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8')
+  assert.equal(packageLock.packages['node_modules/app-builder-lib'].version, '26.18.0')
+  assert.match(config, /signtoolOptions:\s+sign: .\/scripts\/win-sign-hook.mjs\s+signingHashAlgorithms: \[sha256\]/)
+  assert.match(
+    script.split('corepack pnpm')[0] ?? '',
+    /--win-installer[\s\S]*--prepackaged[\s\S]*stage-artifact.mjs win[\s\S]*exit 0/,
+  )
+  assert.match(script, /BCC_WIN_SIGN_HOOK="capture=/)
+})
+
+test('keeps Windows rehearsal jobs key-free and independent of the release publisher', () => {
+  for (const workflow of ['ci', 'desktop-runtime', 'win-package-verify', 'win-sign-rehearsal']) {
+    const text = readFileSync(new URL(`../../.github/workflows/${workflow}.yml`, import.meta.url), 'utf8')
+    const config = execFileSync(
+      process.execPath,
+      [fileURLToPath(new URL('../node_modules/js-yaml/bin/js-yaml.js', import.meta.url))],
+      { input: text, encoding: 'utf8' },
+    )
+    assert.doesNotMatch(config, /id-token|release-signing|Hoseki, Inc\.|CN=(?!Rehearsal-)/i)
+    if (workflow === 'win-sign-rehearsal') {
+      assert.doesNotMatch(config, /\b(?:npm|pnpm|node|electron-builder|makensis)\b/)
+      assert.match(config, /sign-windows\.ps1 -Mode test -Target inner/)
+      assert.match(config, /sign-windows\.ps1 -Mode test -Target installer/)
+    }
+  }
+  for (const script of ['sign-windows', 'verify-windows-installer']) {
+    const text = readFileSync(new URL(`../../.github/scripts/${script}.ps1`, import.meta.url), 'utf8')
+    assert.doesNotMatch(text, /Hoseki, Inc\.|CN=(?!Rehearsal-)/i)
+  }
+})

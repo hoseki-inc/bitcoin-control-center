@@ -1,0 +1,115 @@
+name: Windows packaging and verification
+
+on:
+  workflow_call:
+    inputs:
+      step:
+        type: string
+        required: true
+      signed-id:
+        type: string
+        required: true
+      signed-sha256:
+        type: string
+        required: true
+      unpacked-id:
+        type: string
+      unpacked-sha256:
+        type: string
+      installer-id:
+        type: string
+      installer-sha256:
+        type: string
+      installer-thumbprint:
+        type: string
+    outputs:
+      artifact-id:
+        value: ${{ jobs.package.outputs.artifact-id }}
+      sha256:
+        value: ${{ jobs.package.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    if: inputs.step == 'package'
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: npm ci --prefix desktop --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.signed-id }}
+          path: handoff
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.unpacked-id }}
+          path: handoff
+          merge-multiple: true
+      - env:
+          SIGNED_SHA256: ${{ inputs.signed-sha256 }}
+          UNPACKED_SHA256: ${{ inputs.unpacked-sha256 }}
+        run: ./.github/scripts/verify-windows-installer.ps1 -Step package
+      - id: hash
+        shell: bash
+        run: |
+          bash desktop/build.sh --win-installer desktop/release/win-unpacked
+          git diff --exit-code
+          echo "sha256=$(jq -r .sha256 desktop/release/artifacts/win/win.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: Bitcoin-Control-Center-win-x64-unsigned-outer
+          path: desktop/release/artifacts/win/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    if: inputs.step == 'verify'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.signed-id }}
+          path: handoff
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.installer-id }}
+          path: input
+          merge-multiple: true
+      - env:
+          SIGNED_SHA256: ${{ inputs.signed-sha256 }}
+          INSTALLER_SHA256: ${{ inputs.installer-sha256 }}
+          INSTALLER_THUMBPRINT: ${{ inputs.installer-thumbprint }}
+        run: ./.github/scripts/verify-windows-installer.ps1 -Step verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        if: always()
+        with:
+          name: Bitcoin-Control-Center-win-x64-verification
+          path: evidence/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
