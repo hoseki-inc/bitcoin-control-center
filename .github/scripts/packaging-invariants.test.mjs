@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { test } from 'vitest'
 import desktopPackageLock from '../../desktop/package-lock.json' with { type: 'json' }
@@ -98,14 +98,15 @@ test('Windows signing scripts and workflows never hardcode a publisher name whil
     '.github/scripts/sign-windows.ps1',
     '.github/scripts/verify-windows-installer.ps1',
     '.github/scripts/test-windows-signing-negative.ps1',
+    '.github/scripts/assemble-desktop-release.mjs',
     '.github/workflows/win-package-verify.yml',
     '.github/workflows/win-sign-rehearsal.yml',
+    '.github/workflows/win-sign.yml',
+    '.github/workflows/release-2-build-candidates.yml',
+    '.github/workflows/release-3-create-draft-release.yml',
     'desktop/scripts/win-sign-hook.mjs',
     'desktop/scripts/stage-win-sign-inputs.mjs',
   ]
-  if (existsSync(new URL('.github/workflows/win-sign.yml', `file://${repository}`))) {
-    targets.push('.github/workflows/win-sign.yml')
-  }
   for (const path of targets) {
     const text = read(path)
     assert.doesNotMatch(text, /Hoseki,?\s*Inc\.?/i, `${path} must not hardcode Hoseki, Inc.`)

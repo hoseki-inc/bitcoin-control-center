@@ -1,0 +1,324 @@
+name: Sign Windows installer
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment holding Azure Artifact Signing variables, or empty for unsigned passthrough
+        type: string
+        required: true
+      source-sha:
+        description: Commit the installer was built from
+        type: string
+        required: true
+      win-artifact-id:
+        description: Artifact ID of the unsigned Windows installer from the desktop build
+        type: string
+        required: true
+      win-sha256:
+        description: SHA-256 of the unsigned Windows installer
+        type: string
+        required: true
+      win-pe-artifact-id:
+        description: Artifact ID of the staged PE bundle
+        type: string
+        required: true
+      win-pe-sha256:
+        description: SHA-256 of the staged PE bundle
+        type: string
+        required: true
+      win-unpacked-artifact-id:
+        description: Artifact ID of the staged win-unpacked tree
+        type: string
+        required: true
+      win-unpacked-sha256:
+        description: SHA-256 of the staged win-unpacked tree
+        type: string
+        required: true
+      signed-artifact:
+        description: Artifact name for the signed installer, its report, and SHA256SUMS
+        type: string
+        default: Bitcoin-Control-Center-win-x64-signed
+      require-publisher-signing:
+        description: Fail instead of passing through unsigned when no Azure signing variables are configured
+        type: boolean
+        default: false
+      retention-days:
+        type: number
+        default: 7
+    outputs:
+      artifact-id:
+        description: Immutable ID of the verified signed installer artifact
+        value: ${{ jobs.verify.outputs.verified-artifact-id }}
+      sha256:
+        description: SHA-256 of the verified signed installer
+        value: ${{ jobs.verify.outputs.verified-sha256 }}
+      signing-mode:
+        description: How the Windows installer is signed
+        value: ${{ jobs.verify.outputs.signing-mode }}
+      publisher:
+        description: Verified publisher subject from the signed installer certificate
+        value: ${{ jobs.verify.outputs.publisher }}
+      report-sha256:
+        description: SHA-256 of the verification report JSON
+        value: ${{ jobs.verify.outputs.report-sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  sign-inner:
+    name: Sign Windows binaries
+    runs-on: windows-2022
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      signing-mode: ${{ steps.sign.outputs.signing_mode }}
+      publisher-subject: ${{ steps.sign.outputs.publisher_subject }}
+    steps:
+      - name: Check out the signing script only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/sign-windows.ps1
+          sparse-checkout-cone-mode: false
+
+      - name: Verify commit and release-signing branch rule
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          SIGN_ENV: ${{ inputs.environment }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$SIGN_ENV" == "release-signing" && "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::release-signing may only run from main."
+            exit 1
+          fi
+
+      - name: Validate Windows signing configuration
+        id: config
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          REQUIRE_PUBLISHER_SIGNING: ${{ inputs.require-publisher-signing }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGNING_PUBLISHER_SUBJECT: ${{ vars.WINDOWS_SIGNING_PUBLISHER_SUBJECT }}
+        run: ./.github/scripts/sign-windows.ps1 -Mode azure -Target check
+
+      - name: Log in to Azure with OIDC
+        if: steps.config.outputs.signing_mode == 'azure'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download the PE bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.win-pe-artifact-id }}
+          path: input
+          merge-multiple: true
+
+      - name: Sign inner Windows binaries
+        id: sign
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          PE_SHA256: ${{ inputs.win-pe-sha256 }}
+          REQUIRE_PUBLISHER_SIGNING: ${{ inputs.require-publisher-signing }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGNING_PUBLISHER_SUBJECT: ${{ vars.WINDOWS_SIGNING_PUBLISHER_SUBJECT }}
+        run: ./.github/scripts/sign-windows.ps1 -Mode azure -Target inner
+
+      - name: Log out of Azure
+        if: always() && steps.config.outputs.signing_mode == 'azure'
+        shell: pwsh
+        run: |
+          if (Get-Command az -ErrorAction SilentlyContinue) {
+            az logout 2>$null
+            $global:LASTEXITCODE = 0
+          }
+
+      - name: Upload signed inner binaries
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Bitcoin-Control-Center-win-x64-signed-inner
+          path: signed.tar
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+
+  package:
+    needs: sign-inner
+    uses: ./.github/workflows/win-package-verify.yml
+    with:
+      step: package
+      signing-mode: ${{ needs.sign-inner.outputs.signing-mode }}
+      publisher-subject: ${{ needs.sign-inner.outputs.publisher-subject }}
+      source-sha: ${{ inputs.source-sha }}
+      signed-id: ${{ needs.sign-inner.outputs.artifact-id }}
+      signed-sha256: ${{ needs.sign-inner.outputs.sha256 }}
+      unpacked-id: ${{ inputs.win-unpacked-artifact-id }}
+      unpacked-sha256: ${{ inputs.win-unpacked-sha256 }}
+
+  sign-installer:
+    name: Sign Windows installer
+    needs: [sign-inner, package]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      signing-mode: ${{ steps.sign.outputs.signing_mode }}
+      publisher: ${{ steps.sign.outputs.publisher }}
+    steps:
+      - name: Check out the signing script only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/sign-windows.ps1
+          sparse-checkout-cone-mode: false
+
+      - name: Verify commit and release-signing branch rule
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          SIGN_ENV: ${{ inputs.environment }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$SIGN_ENV" == "release-signing" && "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::release-signing may only run from main."
+            exit 1
+          fi
+
+      - name: Validate Windows signing configuration
+        id: config
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          REQUIRE_PUBLISHER_SIGNING: ${{ inputs.require-publisher-signing }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGNING_PUBLISHER_SUBJECT: ${{ vars.WINDOWS_SIGNING_PUBLISHER_SUBJECT }}
+        run: ./.github/scripts/sign-windows.ps1 -Mode azure -Target check
+
+      - name: Log in to Azure with OIDC
+        if: steps.config.outputs.signing_mode == 'azure'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download the packaged installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          path: input
+          merge-multiple: true
+
+      - name: Sign the Windows installer
+        id: sign
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          INSTALLER_SHA256: ${{ needs.package.outputs.sha256 }}
+          REQUIRE_PUBLISHER_SIGNING: ${{ inputs.require-publisher-signing }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGNING_PUBLISHER_SUBJECT: ${{ vars.WINDOWS_SIGNING_PUBLISHER_SUBJECT }}
+        run: ./.github/scripts/sign-windows.ps1 -Mode azure -Target installer
+
+      - name: Log out of Azure
+        if: always() && steps.config.outputs.signing_mode == 'azure'
+        shell: pwsh
+        run: |
+          if (Get-Command az -ErrorAction SilentlyContinue) {
+            az logout 2>$null
+            $global:LASTEXITCODE = 0
+          }
+
+      - name: Record the signed installer in its report and checksum
+        id: hash
+        shell: bash
+        working-directory: input
+        env:
+          SIGNING_LABEL: ${{ steps.sign.outputs.signing_label }}
+          PUBLISHER: ${{ steps.sign.outputs.publisher }}
+        run: |
+          file="$(jq -r .file win.json | tr -d '\r')"
+          if [[ ! "$file" =~ ^Bitcoin-Control-Center-v[0-9]+\.[0-9]+\.[0-9]+_[0-9]+-win-x64\.exe$ ]]; then
+            echo "::error::Unexpected Windows installer file name."
+            exit 1
+          fi
+          hash="$(sha256sum "$file" | cut -d' ' -f1 | tr -d '\r')"
+          if [[ -n "$PUBLISHER" ]]; then
+            jq --arg hash "$hash" --arg signing "$SIGNING_LABEL" --arg publisher "$PUBLISHER" \
+              '.sha256 = $hash | .signing = $signing | .publisher = $publisher' win.json | tr -d '\r' > report
+          else
+            jq --arg hash "$hash" --arg signing "$SIGNING_LABEL" \
+              'del(.publisher) | .sha256 = $hash | .signing = $signing' win.json | tr -d '\r' > report
+          fi
+          mv report win.json
+          printf '%s  %s\n' "$hash" "$file" > SHA256SUMS
+          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the signed installer
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.signed-artifact }}
+          path: input/
+          retention-days: ${{ inputs.retention-days }}
+          compression-level: 0
+          if-no-files-found: error
+
+  verify:
+    needs: [sign-inner, package, sign-installer]
+    uses: ./.github/workflows/win-package-verify.yml
+    with:
+      step: verify
+      signing-mode: ${{ needs.sign-inner.outputs.signing-mode }}
+      publisher-subject: ${{ needs.sign-inner.outputs.publisher-subject }}
+      source-sha: ${{ inputs.source-sha }}
+      signed-id: ${{ needs.sign-inner.outputs.artifact-id }}
+      signed-sha256: ${{ needs.sign-inner.outputs.sha256 }}
+      installer-id: ${{ needs.sign-installer.outputs.artifact-id }}
+      installer-sha256: ${{ needs.sign-installer.outputs.sha256 }}
+      upgrade-fixture-id: ${{ needs.package.outputs.upgrade-fixture-id }}
+      upgrade-fixture-sha256: ${{ needs.package.outputs.upgrade-fixture-sha256 }}
+      same-version-fixture-id: ${{ needs.package.outputs.same-version-fixture-id }}
+      same-version-fixture-sha256: ${{ needs.package.outputs.same-version-fixture-sha256 }}
+      unsigned-installer-id: ${{ inputs.win-artifact-id }}
+      unsigned-installer-sha256: ${{ inputs.win-sha256 }}

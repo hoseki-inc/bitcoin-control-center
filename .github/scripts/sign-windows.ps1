@@ -1,8 +1,21 @@
-param([ValidateSet('test')]$Mode, [ValidateSet('inner','installer')]$Target)
+param([ValidateSet('test','azure')]$Mode, [ValidateSet('check','inner','installer')]$Target)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $tool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+$expectedSignToolPrefix = '10.0.26100.'
+$artifactSigningPackageVersion = '1.0.146'
+$artifactSigningPackageUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$artifactSigningPackageVersion/microsoft.artifactsigning.client.$artifactSigningPackageVersion.nupkg"
+$artifactSigningPackageSha256 = '7761e5d8f31e54b764da21d33cd8b0a2940e1b05526c7dfcb5e94b0431426f70'
+$azureConfigVars = @(
+    'AZURE_TENANT_ID'
+    'AZURE_CLIENT_ID'
+    'AZURE_SUBSCRIPTION_ID'
+    'AZURE_SIGNING_ENDPOINT'
+    'AZURE_SIGNING_ACCOUNT'
+    'AZURE_SIGNING_PROFILE'
+    'WINDOWS_SIGNING_PUBLISHER_SUBJECT'
+)
 $uninstaller = 'Uninstall Bitcoin Control Center.exe'
 $upstream = 'd3dcompiler_47.dll','dxcompiler.dll','dxil.dll'
 $sha256Oid = '2.16.840.1.101.3.4.2.1'
@@ -46,7 +59,7 @@ function Expand-Bundle($Path, $Expected, $Destination) {
     Assert-Hash $Path $Expected
     $root = (New-Item -ItemType Directory -Path $Destination).FullName
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $reader = [System.Formats.Tar.TarReader]::new([IO.File]::OpenRead((Resolve-Path $Path).Path))
+    $reader = [System.Formats.Tar.TarReader]::new([IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).Path))
     try {
         while ($entry = $reader.GetNextEntry()) {
             $name = $entry.Name.TrimEnd('/')
@@ -65,26 +78,31 @@ function Expand-Bundle($Path, $Expected, $Destination) {
     } finally { $reader.Dispose() }
 }
 
-function Read-Bundle($Root, [switch]$Signed) {
+function Read-Bundle($Root, [switch]$Signed, [string]$SigningMode = 'test') {
     try {
-        $manifest = Get-Content -Raw "$Root/manifest.json" | ConvertFrom-Json
+        $manifest = Get-Content -Raw -LiteralPath "$Root/manifest.json" | ConvertFrom-Json
     } catch {
         throw "Invalid manifest JSON in ${Root}: $($_.Exception.Message)"
     }
+    $expectedCommit = if ($env:SOURCE_SHA) { $env:SOURCE_SHA } else { $env:GITHUB_SHA }
     if ($manifest.unsignedElevateSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
         $manifest.lockSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
-        $manifest.schema -ne 1 -or $manifest.sourceCommit -cne $env:GITHUB_SHA -or
+        $manifest.schema -ne 1 -or $manifest.sourceCommit -cne $expectedCommit -or
         $manifest.builder -cne '26.18.0' -or $manifest.releaseVersion -notmatch '^\d+\.\d+\.\d+:\d+$') {
         throw 'Wrong build identity'
     }
     if (!$manifest.PSObject.Properties['nonPeFiles'] -or $null -eq $manifest.nonPeFiles) {
         throw 'Missing nonPeFiles in manifest'
     }
+    if ($Signed -and $manifest.PSObject.Properties['signingMode'] -and $manifest.signingMode -cne $SigningMode) {
+        throw "Unexpected manifest signingMode $($manifest.signingMode) (expected $SigningMode)"
+    }
+    $hasInnerCert = $Signed -and $SigningMode -eq 'test'
     $expected = @{'manifest.json' = $true}
-    if ($Signed) { $expected.Add('inner.cer',$true) }
+    if ($hasInnerCert) { $expected.Add('inner.cer',$true) }
     $allPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     [void]$allPaths.Add('manifest.json')
-    if ($Signed) { [void]$allPaths.Add('inner.cer') }
+    if ($hasInnerCert) { [void]$allPaths.Add('inner.cer') }
     foreach ($item in @($manifest.files)) {
         Assert-SafePath $item.path
         if (!$allPaths.Add($item.path)) { throw "Duplicate manifest path $($item.path)" }
@@ -418,8 +436,9 @@ function Assert-Signature($Path, [string]$Thumbprint, [string]$ExpectedSubject, 
 }
 
 function Get-Installer($Root) {
-    $report = Get-Content -Raw "$Root/win.json" | ConvertFrom-Json
-    if ($report.sourceCommit -cne $env:GITHUB_SHA -or $report.file -cnotmatch '^Bitcoin-Control-Center-v\d+\.\d+\.\d+_\d+-win-x64\.exe$') {
+    $report = Get-Content -Raw -LiteralPath "$Root/win.json" | ConvertFrom-Json
+    $expectedCommit = if ($env:SOURCE_SHA) { $env:SOURCE_SHA } else { $env:GITHUB_SHA }
+    if ($report.sourceCommit -cne $expectedCommit -or $report.file -cnotmatch '^Bitcoin-Control-Center-v\d+\.\d+\.\d+_\d+-win-x64\.exe$') {
         throw 'Invalid installer identity'
     }
     $file = Join-Path $Root $report.file
@@ -428,15 +447,246 @@ function Get-Installer($Root) {
     return $file
 }
 
-if ($MyInvocation.InvocationName -eq '.') { return }
-if ($Mode -ne 'test' -or !$Target -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Expected rehearsal at workflow commit' }
+function Assert-Unsigned($Path) {
+    $status = (Get-AuthenticodeSignature -LiteralPath $Path).Status
+    if ($status -ne 'NotSigned') {
+        throw "Expected unsigned PE $Path, got $status"
+    }
+}
 
+function Get-SignerSubject($Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) {
+        throw "No valid signer certificate on $Path"
+    }
+    return $signature.SignerCertificate.Subject
+}
+
+function Write-GitHubOutput([string]$Key, [string]$Value) {
+    if (!$env:GITHUB_OUTPUT) { return }
+    if ($Value -match '[\r\n]') {
+        $delim = "EOF_$([guid]::NewGuid().ToString('N'))"
+        @(
+            "$Key<<$delim"
+            $Value
+            $delim
+        ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+    } else {
+        "$Key=$Value" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+    }
+}
+
+function Resolve-AzureSigningConfig {
+    $values = @{}
+    $missing = [Collections.Generic.List[string]]::new()
+    $present = 0
+    foreach ($name in $azureConfigVars) {
+        $raw = [Environment]::GetEnvironmentVariable($name)
+        $trimmed = if ($null -eq $raw) { '' } else { $raw.Trim() }
+        $values[$name] = $trimmed
+        if ($trimmed -eq '') {
+            $missing.Add($name)
+        } else {
+            $present++
+        }
+    }
+    $require = ($env:REQUIRE_PUBLISHER_SIGNING -eq 'true')
+    if ($present -gt 0 -and $present -lt $azureConfigVars.Count) {
+        throw "Partial Azure Artifact Signing configuration: missing $($missing -join ', ')"
+    }
+    if ($present -eq 0) {
+        if ($require) {
+            throw 'Publisher signing is required, but no Azure Artifact Signing variables are configured.'
+        }
+        return [pscustomobject]@{
+            mode = 'unsigned'
+            signingLabel = 'no publisher signing configured'
+            endpoint = ''
+            account = ''
+            profile = ''
+            publisherSubject = ''
+        }
+    }
+    if ($values['AZURE_SIGNING_ENDPOINT'] -notmatch '^https://[a-z0-9-]+\.codesigning\.azure\.net/?$') {
+        throw 'Invalid AZURE_SIGNING_ENDPOINT: expected https://<region>.codesigning.azure.net'
+    }
+    [void](ConvertFrom-X500Subject $values['WINDOWS_SIGNING_PUBLISHER_SUBJECT'])
+    return [pscustomobject]@{
+        mode = 'azure'
+        signingLabel = 'Azure Artifact Signing'
+        endpoint = $values['AZURE_SIGNING_ENDPOINT'].TrimEnd('/')
+        account = $values['AZURE_SIGNING_ACCOUNT']
+        profile = $values['AZURE_SIGNING_PROFILE']
+        publisherSubject = $values['WINDOWS_SIGNING_PUBLISHER_SUBJECT']
+    }
+}
+
+function Assert-SignToolVersion {
+    if (!(Test-Path -LiteralPath $tool)) {
+        throw "Pinned signtool.exe not found at $tool"
+    }
+    $version = (Get-Item -LiteralPath $tool).VersionInfo.ProductVersion
+    if (!$version -or !$version.StartsWith($expectedSignToolPrefix, [StringComparison]::Ordinal)) {
+        throw "Unexpected signtool.exe version '$version' (expected prefix $expectedSignToolPrefix)"
+    }
+}
+
+function Install-ArtifactSigningDlib([string]$Destination) {
+    [void][IO.Directory]::CreateDirectory($Destination)
+    $nupkg = Join-Path $Destination "Microsoft.ArtifactSigning.Client.$artifactSigningPackageVersion.nupkg"
+    foreach ($attempt in 1..3) {
+        try {
+            Invoke-WebRequest -Uri $artifactSigningPackageUrl -OutFile $nupkg -UseBasicParsing
+            break
+        } catch {
+            if ($attempt -eq 3) { throw "Failed to download Microsoft.ArtifactSigning.Client ${artifactSigningPackageVersion}: $($_.Exception.Message)" }
+            Start-Sleep -Seconds (5 * $attempt)
+        }
+    }
+    Assert-Hash $nupkg $artifactSigningPackageSha256
+    $extractDir = Join-Path $Destination 'pkg'
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $extractDir)
+    $dlib = Join-Path $extractDir 'bin\x64\Azure.CodeSigning.Dlib.dll'
+    if (!(Test-Path -LiteralPath $dlib)) {
+        throw "Pinned Artifact Signing dlib missing at $dlib"
+    }
+    return $dlib
+}
+
+function Write-ArtifactSigningMetadata([string]$Path, $Config) {
+    $payload = [ordered]@{
+        Endpoint = $Config.endpoint
+        CodeSigningAccountName = $Config.account
+        CertificateProfileName = $Config.profile
+        ExcludeCredentials = @(
+            'EnvironmentCredential'
+            'ManagedIdentityCredential'
+            'WorkloadIdentityCredential'
+            'SharedTokenCacheCredential'
+            'VisualStudioCredential'
+            'VisualStudioCodeCredential'
+            'AzurePowerShellCredential'
+            'AzureDeveloperCliCredential'
+            'InteractiveBrowserCredential'
+        )
+    }
+    $json = $payload | ConvertTo-Json -Depth 4
+    $utf8NoBom = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText($Path, "$json`n", $utf8NoBom)
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+$expectedCommit = if ($env:SOURCE_SHA) { $env:SOURCE_SHA } else { $env:GITHUB_SHA }
+if (!$Mode -or !$Target -or (git rev-parse HEAD) -cne $expectedCommit) {
+    throw 'Expected signing script at workflow commit'
+}
+
+if ($Mode -eq 'azure') {
+    $config = Resolve-AzureSigningConfig
+    if ($Target -eq 'check') {
+        Write-GitHubOutput 'signing_mode' $config.mode
+        Write-GitHubOutput 'signing_label' $config.signingLabel
+        Write-GitHubOutput 'publisher_subject' $config.publisherSubject
+        return
+    }
+    if ($config.mode -eq 'unsigned') {
+        Write-Host '::warning::No Azure Artifact Signing variables are configured; continuing in unsigned passthrough mode.'
+        if ($env:GITHUB_STEP_SUMMARY) {
+            '- Windows signing: unsigned passthrough (no Azure Artifact Signing variables configured)' |
+                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+        }
+        if ($Target -eq 'inner') {
+            Expand-Bundle input/pe.tar $env:PE_SHA256 pe
+            $manifest = Read-Bundle pe
+            foreach ($item in @($manifest.files)) {
+                $item | Add-Member -NotePropertyName upstream -NotePropertyValue $false -Force
+            }
+            $manifest | Add-Member -NotePropertyName signingMode -NotePropertyValue 'unsigned' -Force
+            $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath pe/manifest.json
+            [System.Formats.Tar.TarFile]::CreateFromDirectory((Resolve-Path -LiteralPath pe).Path, (Join-Path $PWD 'signed.tar'), $false)
+            Write-GitHubOutput 'sha256' (Get-FileHash -LiteralPath signed.tar).Hash.ToLowerInvariant()
+            Write-GitHubOutput 'signing_mode' 'unsigned'
+            Write-GitHubOutput 'signing_label' $config.signingLabel
+            Write-GitHubOutput 'publisher_subject' ''
+        } else {
+            $installer = Get-Installer input
+            Assert-Unsigned $installer
+            Write-GitHubOutput 'signing_mode' 'unsigned'
+            Write-GitHubOutput 'signing_label' $config.signingLabel
+            Write-GitHubOutput 'publisher' ''
+        }
+        return
+    }
+
+    Assert-SignToolVersion
+    if ($Target -eq 'inner') {
+        Expand-Bundle input/pe.tar $env:PE_SHA256 pe
+        $manifest = Read-Bundle pe
+        $paths = @(foreach ($item in @($manifest.files)) {
+            $file = Join-Path pe $item.path
+            $item | Add-Member -NotePropertyName upstream -NotePropertyValue $false -Force
+            if ($item.path -in $upstream) {
+                try {
+                    Assert-Signature $file -Upstream
+                    $item.upstream = $true
+                    continue
+                } catch { Write-Host "Signing $file because $_" }
+            }
+            $file
+        })
+    } else {
+        $paths = @(Get-Installer input)
+    }
+
+    $dlibWork = Join-Path $env:RUNNER_TEMP "acs-dlib-$([guid]::NewGuid())"
+    try {
+        $dlib = Install-ArtifactSigningDlib $dlibWork
+        $metadataPath = Join-Path $dlibWork 'metadata.json'
+        Write-ArtifactSigningMetadata $metadataPath $config
+        foreach ($attempt in 1..3) {
+            & $tool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib /dmdf $metadataPath @paths
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { throw 'Azure Artifact Signing failed after 3 attempts' }
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+    } finally {
+        Remove-Item -LiteralPath $dlibWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    foreach ($path in $paths) {
+        Assert-Signature $path -ExpectedSubject $config.publisherSubject
+    }
+
+    if ($Target -eq 'inner') {
+        foreach ($item in @($manifest.files)) {
+            $file = Join-Path pe $item.path
+            $item.sha256 = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+            $item.size = (Get-Item -LiteralPath $file).Length
+        }
+        $manifest | Add-Member -NotePropertyName signingMode -NotePropertyValue 'azure' -Force
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath pe/manifest.json
+        [System.Formats.Tar.TarFile]::CreateFromDirectory((Resolve-Path -LiteralPath pe).Path, (Join-Path $PWD 'signed.tar'), $false)
+        Write-GitHubOutput 'sha256' (Get-FileHash -LiteralPath signed.tar).Hash.ToLowerInvariant()
+        Write-GitHubOutput 'signing_mode' 'azure'
+        Write-GitHubOutput 'signing_label' $config.signingLabel
+        Write-GitHubOutput 'publisher_subject' $config.publisherSubject
+    } else {
+        $verifiedPublisher = Get-SignerSubject $paths[0]
+        Write-GitHubOutput 'signing_mode' 'azure'
+        Write-GitHubOutput 'signing_label' $config.signingLabel
+        Write-GitHubOutput 'publisher' $verifiedPublisher
+    }
+    return
+}
+
+if ($Target -eq 'check') { throw 'Check target is only valid in azure mode' }
+Assert-SignToolVersion
 if ($Target -eq 'inner') {
     Expand-Bundle input/pe.tar $env:PE_SHA256 pe
     $manifest = Read-Bundle pe
-    $paths = foreach ($item in @($manifest.files)) {
+    $paths = @(foreach ($item in @($manifest.files)) {
         $file = Join-Path pe $item.path
-        $item | Add-Member -NotePropertyName upstream -NotePropertyValue $false
+        $item | Add-Member -NotePropertyName upstream -NotePropertyValue $false -Force
         if ($item.path -in $upstream) {
             try {
                 Assert-Signature $file -Upstream
@@ -445,7 +695,7 @@ if ($Target -eq 'inner') {
             } catch { Write-Host "Signing $file because $_" }
         }
         $file
-    }
+    })
     $public = 'pe/inner.cer'
 } else {
     $paths = @(Get-Installer input)
@@ -469,9 +719,10 @@ if ($Target -eq 'inner') {
         $item.sha256 = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
         $item.size = (Get-Item -LiteralPath $file).Length
     }
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content pe/manifest.json
-    [System.Formats.Tar.TarFile]::CreateFromDirectory((Resolve-Path pe).Path, (Join-Path $PWD 'signed.tar'), $false)
-    "sha256=$((Get-FileHash signed.tar).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+    $manifest | Add-Member -NotePropertyName signingMode -NotePropertyValue 'test' -Force
+    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath pe/manifest.json
+    [System.Formats.Tar.TarFile]::CreateFromDirectory((Resolve-Path -LiteralPath pe).Path, (Join-Path $PWD 'signed.tar'), $false)
+    Write-GitHubOutput 'sha256' (Get-FileHash -LiteralPath signed.tar).Hash.ToLowerInvariant()
 } else {
-    "thumbprint=$($cert.Thumbprint.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+    Write-GitHubOutput 'thumbprint' $cert.Thumbprint.ToLowerInvariant()
 }
