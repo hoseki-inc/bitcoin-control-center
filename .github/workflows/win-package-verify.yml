@@ -22,16 +22,46 @@ on:
         type: string
       installer-thumbprint:
         type: string
+      upgrade-fixture-id:
+        type: string
+      upgrade-fixture-sha256:
+        type: string
+      same-version-fixture-id:
+        type: string
+      same-version-fixture-sha256:
+        type: string
+      unsigned-installer-id:
+        type: string
+      unsigned-installer-sha256:
+        type: string
     outputs:
       artifact-id:
         value: ${{ jobs.package.outputs.artifact-id }}
       sha256:
         value: ${{ jobs.package.outputs.sha256 }}
+      upgrade-fixture-id:
+        value: ${{ jobs.package.outputs.upgrade-fixture-id }}
+      upgrade-fixture-sha256:
+        value: ${{ jobs.package.outputs.upgrade-fixture-sha256 }}
+      same-version-fixture-id:
+        value: ${{ jobs.package.outputs.same-version-fixture-id }}
+      same-version-fixture-sha256:
+        value: ${{ jobs.package.outputs.same-version-fixture-sha256 }}
 
 permissions:
   contents: read
 
 jobs:
+  invalid-step:
+    runs-on: ubuntu-latest
+    if: inputs.step != 'package' && inputs.step != 'verify'
+    steps:
+      - env:
+          STEP: ${{ inputs.step }}
+        run: |
+          printf '::error::Unknown win-package-verify step: %s. Expected package or verify.\n' "$STEP"
+          exit 1
+
   package:
     runs-on: windows-2022
     timeout-minutes: 30
@@ -39,6 +69,10 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.hash.outputs.sha256 }}
+      upgrade-fixture-id: ${{ steps.upload-fixture.outputs.artifact-id }}
+      upgrade-fixture-sha256: ${{ steps.hash.outputs.upgrade-fixture-sha256 }}
+      same-version-fixture-id: ${{ steps.upload-same-version-fixture.outputs.artifact-id }}
+      same-version-fixture-sha256: ${{ steps.hash.outputs.same-version-fixture-sha256 }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,13 +103,50 @@ jobs:
         shell: bash
         run: |
           bash desktop/build.sh --win-installer desktop/release/win-unpacked
+          app_version="$(jq -r .desktopVersion desktop/release/artifacts/win/win.json | tr -d '\r')"
+          (
+            cd desktop
+            rm -f release/Bitcoin-Control-Center-upgrade-fixture-0.0.1-win-x64.exe release/Bitcoin-Control-Center-same-version-fixture-win-x64.exe
+            npx --no-install electron-builder --win --x64 --prepackaged release/win-unpacked \
+              --publish never \
+              -c.extraMetadata.version=0.0.1 \
+              -c.buildVersion=0.0.1 \
+              "-c.artifactName=Bitcoin-Control-Center-upgrade-fixture-0.0.1-win-x64.\${ext}"
+            test -f release/win-unpacked/LICENSE.electron.txt
+            printf '\nsame-version-baseline-revision\n' >> release/win-unpacked/LICENSE.electron.txt
+            npx --no-install electron-builder --win --x64 --prepackaged release/win-unpacked \
+              --publish never \
+              "-c.extraMetadata.version=${app_version}" \
+              "-c.buildVersion=${app_version}" \
+              "-c.artifactName=Bitcoin-Control-Center-same-version-fixture-win-x64.\${ext}"
+          )
           git diff --exit-code
-          printf 'sha256=%s\n' "$(jq -r .sha256 desktop/release/artifacts/win/win.json | tr -d '\r')" >> "$GITHUB_OUTPUT"
+          {
+            printf 'sha256=%s\n' "$(jq -r .sha256 desktop/release/artifacts/win/win.json | tr -d '\r')"
+            printf 'upgrade-fixture-sha256=%s\n' "$(sha256sum desktop/release/Bitcoin-Control-Center-upgrade-fixture-0.0.1-win-x64.exe | cut -d' ' -f1 | tr -d '\r')"
+            printf 'same-version-fixture-sha256=%s\n' "$(sha256sum desktop/release/Bitcoin-Control-Center-same-version-fixture-win-x64.exe | cut -d' ' -f1 | tr -d '\r')"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: Bitcoin-Control-Center-win-x64-unsigned-outer
           path: desktop/release/artifacts/win/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-fixture
+        with:
+          name: Bitcoin-Control-Center-win-x64-upgrade-fixture
+          path: desktop/release/Bitcoin-Control-Center-upgrade-fixture-0.0.1-win-x64.exe
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-same-version-fixture
+        with:
+          name: Bitcoin-Control-Center-win-x64-same-version-fixture
+          path: desktop/release/Bitcoin-Control-Center-same-version-fixture-win-x64.exe
           retention-days: 2
           compression-level: 0
           if-no-files-found: error
@@ -108,11 +179,29 @@ jobs:
           artifact-ids: ${{ inputs.installer-id }}
           path: input
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.upgrade-fixture-id }}
+          path: upgrade-fixture
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.same-version-fixture-id }}
+          path: same-version-fixture
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.unsigned-installer-id }}
+          path: unsigned-input
+          merge-multiple: true
       - shell: pwsh
         env:
           SIGNED_SHA256: ${{ inputs.signed-sha256 }}
           INSTALLER_SHA256: ${{ inputs.installer-sha256 }}
           INSTALLER_THUMBPRINT: ${{ inputs.installer-thumbprint }}
+          UPGRADE_FIXTURE_SHA256: ${{ inputs.upgrade-fixture-sha256 }}
+          SAME_VERSION_FIXTURE_SHA256: ${{ inputs.same-version-fixture-sha256 }}
+          UNSIGNED_INSTALLER_SHA256: ${{ inputs.unsigned-installer-sha256 }}
         run: ./.github/scripts/verify-windows-installer.ps1 -Step verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload

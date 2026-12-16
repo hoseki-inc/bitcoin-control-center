@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import asar from '@electron/asar'
 import { test } from 'vitest'
-import { assertRequiredFiles, checkArchive, inventory, isPE, requiredFiles } from './stage-win-sign-inputs.mjs'
+import {
+  assertRequiredFiles,
+  checkArchive,
+  inventory,
+  inventoryNonPE,
+  inventoryTree,
+  isPE,
+  requiredFiles,
+} from './stage-win-sign-inputs.mjs'
 
 const pe = Buffer.alloc(128)
 pe.write('MZ')
@@ -27,6 +35,15 @@ test('checks both PE headers and scans packed asar content regardless of extensi
     inventory(source).map((file) => file.path),
     ['hidden.dat'],
   )
+  assert.deepEqual(
+    inventoryNonPE(source).map((file) => file.path),
+    ['fake.exe'],
+  )
+  const tree = inventoryTree(source)
+  assert.equal(tree.pe.length, 1)
+  assert.equal(tree.nonPe.length, 1)
+  assert.equal(tree.nonPe[0].size, 4)
+  assert.match(tree.nonPe[0].sha256, /^[a-f0-9]{64}$/)
   const archive = join(dir, 'app.asar')
   await asar.createPackage(source, archive)
   assert.throws(() => {

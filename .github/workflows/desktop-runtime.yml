@@ -7,6 +7,12 @@ on:
         type: boolean
         default: false
     outputs:
+      win-artifact-id:
+        description: Immutable ID of the unsigned Windows installer artifact, for upgrade verification
+        value: ${{ jobs.desktop-runtime.outputs.win-artifact-id }}
+      win-sha256:
+        description: SHA-256 of the unsigned Windows installer
+        value: ${{ jobs.desktop-runtime.outputs.win-sha256 }}
       win-pe-artifact-id:
         description: Windows pe artifact-id
         value: ${{ jobs.desktop-runtime.outputs.win-pe-artifact-id }}
@@ -50,6 +56,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     outputs:
+      win-artifact-id: ${{ steps.win-output.outputs.win_artifact_id }}
+      win-sha256: ${{ steps.win-output.outputs.win_sha256 }}
       win-pe-artifact-id: ${{ steps.pe.outputs.artifact-id }}
       win-pe-sha256: ${{ steps.hash.outputs.pe }}
       win-unpacked-artifact-id: ${{ steps.unpacked.outputs.artifact-id }}
@@ -128,12 +136,22 @@ jobs:
             echo "mac_artifact_id=$ARTIFACT_ID"
             echo "mac_sha256=$(jq -r '.sha256' desktop/release/artifacts/mac/mac.json)"
           } >> "$GITHUB_OUTPUT"
+      - name: Record the Windows installer for verification
+        id: win-output
+        if: matrix.target == 'win'
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          {
+            printf 'win_artifact_id=%s\n' "$ARTIFACT_ID"
+            printf 'win_sha256=%s\n' "$(jq -r '.sha256' desktop/release/artifacts/win/win.json | tr -d '\r')"
+          } >> "$GITHUB_OUTPUT"
       - name: Hash Windows signing inputs
         id: hash
         if: matrix.target == 'win' && inputs.stage-win-sign-inputs
         run: |
           for name in pe unpacked; do
-            echo "$name=$(sha256sum "desktop/release/$name.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+            printf '%s=%s\n' "$name" "$(sha256sum "desktop/release/$name.tar" | cut -d' ' -f1 | tr -d '\r')" >> "$GITHUB_OUTPUT"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: pe
