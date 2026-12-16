@@ -317,9 +317,11 @@ function Test-Installer([string]$SigningMode = 'test') {
     $result.upgrades = $lanes
 }
 
-function Write-VerifyOutputs([string]$ArtifactId, [string]$Sha256, [string]$SigningLabel, [string]$Publisher, [string]$ReportSha256) {
-    Write-GitHubOutput 'artifact-id' $ArtifactId
-    Write-GitHubOutput 'sha256' $Sha256
+function Write-VerifyOutputs([string]$SigningLabel, [string]$Publisher, [string]$ReportSha256) {
+    $artifactId = if ($env:INSTALLER_ARTIFACT_ID) { $env:INSTALLER_ARTIFACT_ID } else { '' }
+    $sha256 = if ($env:INSTALLER_SHA256) { $env:INSTALLER_SHA256 } else { '' }
+    Write-GitHubOutput 'artifact-id' $artifactId
+    Write-GitHubOutput 'sha256' $sha256
     Write-GitHubOutput 'signing-mode' $SigningLabel
     Write-GitHubOutput 'publisher' $Publisher
     Write-GitHubOutput 'report-sha256' $ReportSha256
@@ -385,9 +387,7 @@ try {
     $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath evidence/result.json
     $reportSha = (Get-FileHash -LiteralPath evidence/result.json).Hash.ToLowerInvariant()
     if ($Step -eq 'verify' -and $result.passed) {
-        $outArtifactId = if ($env:INSTALLER_ARTIFACT_ID) { $env:INSTALLER_ARTIFACT_ID } else { '' }
-        $outSha256 = if ($env:INSTALLER_SHA256) { $env:INSTALLER_SHA256 } else { '' }
-        Write-VerifyOutputs $outArtifactId $outSha256 $signingLabel $result.publisher $reportSha
+        Write-VerifyOutputs $signingLabel $result.publisher $reportSha
     }
     if ($env:GITHUB_STEP_SUMMARY) {
         "Windows $Step ($signingLabel) passed = $($result.passed)" >> $env:GITHUB_STEP_SUMMARY

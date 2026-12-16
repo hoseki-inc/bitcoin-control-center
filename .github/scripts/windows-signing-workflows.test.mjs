@@ -331,8 +331,14 @@ test('Release 2 and Release 3 gate OIDC signing on main, isolate branch passthro
   assert.ok(needsList(r2Assemble).includes('win-sign'))
   assert.ok(needsList(r2Assemble).includes('win-passthrough'))
   const r2AssembleIf = asString(r2Assemble.get('if'))
-  assert.match(r2AssembleIf, /needs\.win-sign\.result == 'success'/)
-  assert.match(r2AssembleIf, /needs\.win-passthrough\.result == 'success'/)
+  assert.match(
+    r2AssembleIf,
+    /github\.ref == 'refs\/heads\/main' && needs\.win-sign\.result == 'success' && needs\.win-passthrough\.result == 'skipped'/,
+  )
+  assert.match(
+    r2AssembleIf,
+    /github\.ref != 'refs\/heads\/main' && needs\.win-passthrough\.result == 'success' && needs\.win-sign\.result == 'skipped'/,
+  )
   const r2AssembleText = JSON.stringify(r2Assemble.get('steps') ?? [])
   assert.match(r2AssembleText, /needs\.win-sign\.outputs\.artifact-id/)
   assert.match(r2AssembleText, /needs\.win-passthrough\.outputs\.artifact-id/)
@@ -433,6 +439,7 @@ test('win-sign-rehearsal.yml runs test-mode signing and all asserted negative te
     .map((step) => asString(step.get('run')))
     .join('\n')
   assert.doesNotMatch(negativeRuns, forbiddenSignTools)
+  assert.match(negativeRuns, /test-windows-signing-unit\.ps1\b/)
   for (const name of [
     'tamper-installer',
     'tamper-tor',

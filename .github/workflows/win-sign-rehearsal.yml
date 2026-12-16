@@ -147,6 +147,7 @@ jobs:
             .github/scripts/sign-windows.ps1
             .github/scripts/verify-windows-installer.ps1
             .github/scripts/test-windows-signing-negative.ps1
+            .github/scripts/test-windows-signing-unit.ps1
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -163,6 +164,9 @@ jobs:
           artifact-ids: ${{ needs.sign-installer.outputs.artifact-id }}
           path: input
           merge-multiple: true
+      - name: Run Windows signing PowerShell unit tests
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-unit.ps1
       - name: Reject tampered installer (hash and signature)
         shell: pwsh
         run: ./.github/scripts/test-windows-signing-negative.ps1 -Case tamper-installer
