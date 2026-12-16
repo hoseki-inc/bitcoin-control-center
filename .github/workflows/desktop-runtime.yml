@@ -135,7 +135,7 @@ jobs:
           for name in pe unpacked; do
             echo "$name=$(sha256sum "desktop/release/$name.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: pe
         if: matrix.target == 'win' && inputs.stage-win-sign-inputs
         with:
@@ -144,7 +144,7 @@ jobs:
           retention-days: 2
           compression-level: 0
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: unpacked
         if: matrix.target == 'win' && inputs.stage-win-sign-inputs
         with:

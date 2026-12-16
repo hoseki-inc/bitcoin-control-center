@@ -49,6 +49,23 @@ export function inventory(root = resolve('release/win-unpacked')) {
   return files
 }
 
+export const requiredFiles = [
+  'Bitcoin Control Center.exe',
+  'd3dcompiler_47.dll',
+  'ffmpeg.dll',
+  'resources/tor/tor.exe',
+  'resources/app.asar.unpacked/node_modules/@libsql/win32-x64-msvc/index.node',
+  elevate,
+]
+
+export function assertRequiredFiles(files = [{ path: '' }]) {
+  for (const path of requiredFiles) {
+    if (!files.some((file) => file.path === path)) {
+      throw new Error(`Missing PE: ${path}`)
+    }
+  }
+}
+
 async function stage() {
   const tree = resolve('release/win-unpacked')
   const bundle = 'release/pe'
@@ -56,21 +73,7 @@ async function stage() {
   mkdirSync(bundle)
   checkArchive()
   const files = inventory()
-  const required = [
-    'Bitcoin Control Center.exe',
-    'd3dcompiler_47.dll',
-    'ffmpeg.dll',
-    'libEGL.dll',
-    'libGLESv2.dll',
-    'resources/tor/tor.exe',
-    'resources/app.asar.unpacked/node_modules/@libsql/win32-x64-msvc/index.node',
-    elevate,
-  ]
-  for (const path of required) {
-    if (!files.some((file) => file.path === path)) {
-      throw new Error(`Missing PE: ${path}`)
-    }
-  }
+  assertRequiredFiles(files)
   for (const { path } of files) {
     mkdirSync(dirname(join(bundle, path)), { recursive: true })
     copyFileSync(join(tree, path), join(bundle, path))

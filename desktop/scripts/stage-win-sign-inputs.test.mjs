@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import asar from '@electron/asar'
 import { test } from 'vitest'
-import { checkArchive, inventory, isPE } from './stage-win-sign-inputs.mjs'
+import { assertRequiredFiles, checkArchive, inventory, isPE, requiredFiles } from './stage-win-sign-inputs.mjs'
 
 const pe = Buffer.alloc(128)
 pe.write('MZ')
@@ -32,4 +32,19 @@ test('checks both PE headers and scans packed asar content regardless of extensi
   assert.throws(() => {
     checkArchive(archive)
   }, /hidden.dat/)
+})
+
+test('requires the expected Windows PEs and fails when any required file is missing', () => {
+  const complete = requiredFiles.map((path) => ({ path }))
+  assert.doesNotThrow(() => {
+    assertRequiredFiles(complete)
+  })
+  for (const missing of requiredFiles) {
+    assert.throws(
+      () => {
+        assertRequiredFiles(complete.filter((file) => file.path !== missing))
+      },
+      new RegExp(`Missing PE: ${missing.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+    )
+  }
 })

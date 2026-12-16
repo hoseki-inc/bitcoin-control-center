@@ -28,7 +28,9 @@ function Assert-Inventory($Root, $Manifest, $Thumbprint, [switch]$Installed) {
 }
 
 function Get-Installs {
-    Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+    if (!(Test-Path -LiteralPath $key)) { return @() }
+    Get-ChildItem -LiteralPath $key | Get-ItemProperty |
         Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Bitcoin Control Center*' }
 }
 

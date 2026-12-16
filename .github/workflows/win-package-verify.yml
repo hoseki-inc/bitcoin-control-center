@@ -41,26 +41,27 @@ jobs:
       sha256: ${{ steps.hash.outputs.sha256 }}
     steps:
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
       - run: npm ci --prefix desktop --ignore-scripts
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.signed-id }}
           path: handoff
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.unpacked-id }}
           path: handoff
           merge-multiple: true
-      - env:
+      - shell: pwsh
+        env:
           SIGNED_SHA256: ${{ inputs.signed-sha256 }}
           UNPACKED_SHA256: ${{ inputs.unpacked-sha256 }}
         run: ./.github/scripts/verify-windows-installer.ps1 -Step package
@@ -69,8 +70,8 @@ jobs:
         run: |
           bash desktop/build.sh --win-installer desktop/release/win-unpacked
           git diff --exit-code
-          echo "sha256=$(jq -r .sha256 desktop/release/artifacts/win/win.json)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          printf 'sha256=%s\n' "$(jq -r .sha256 desktop/release/artifacts/win/win.json | tr -d '\r')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: Bitcoin-Control-Center-win-x64-unsigned-outer
@@ -78,6 +79,14 @@ jobs:
           retention-days: 2
           compression-level: 0
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: Bitcoin-Control-Center-win-x64-package-evidence
+          path: evidence/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
 
   verify:
     runs-on: windows-2022
@@ -85,26 +94,27 @@ jobs:
     if: inputs.step == 'verify'
     steps:
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.signed-id }}
           path: handoff
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.installer-id }}
           path: input
           merge-multiple: true
-      - env:
+      - shell: pwsh
+        env:
           SIGNED_SHA256: ${{ inputs.signed-sha256 }}
           INSTALLER_SHA256: ${{ inputs.installer-sha256 }}
           INSTALLER_THUMBPRINT: ${{ inputs.installer-thumbprint }}
         run: ./.github/scripts/verify-windows-installer.ps1 -Step verify
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         if: always()
         with:

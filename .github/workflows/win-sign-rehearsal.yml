@@ -27,22 +27,23 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.hash.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts/sign-windows.ps1
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.win-pe-artifact-id }}
           path: input
           merge-multiple: true
       - id: hash
+        shell: pwsh
         env:
           PE_SHA256: ${{ inputs.win-pe-sha256 }}
         run: ./.github/scripts/sign-windows.ps1 -Mode test -Target inner
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: Bitcoin-Control-Center-win-x64-signed-inner
@@ -70,18 +71,19 @@ jobs:
       sha256: ${{ steps.hash.outputs.sha256 }}
       thumbprint: ${{ steps.sign.outputs.thumbprint }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts/sign-windows.ps1
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.package.outputs.artifact-id }}
           path: input
           merge-multiple: true
       - id: sign
+        shell: pwsh
         env:
           INSTALLER_SHA256: ${{ needs.package.outputs.sha256 }}
         run: ./.github/scripts/sign-windows.ps1 -Mode test -Target installer
@@ -89,13 +91,13 @@ jobs:
         shell: bash
         working-directory: input
         run: |
-          file="$(jq -r .file win.json)"
-          hash="$(sha256sum "$file" | cut -d' ' -f1)"
-          jq --arg hash "$hash" '.sha256 = $hash | .signing = "test"' win.json > report
+          file="$(jq -r .file win.json | tr -d '\r')"
+          hash="$(sha256sum "$file" | cut -d' ' -f1 | tr -d '\r')"
+          jq --arg hash "$hash" '.sha256 = $hash | .signing = "test"' win.json | tr -d '\r' > report
           mv report win.json
           printf '%s  %s\n' "$hash" "$file" > SHA256SUMS
-          echo "sha256=$hash" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: Bitcoin-Control-Center-win-x64-test-signed
