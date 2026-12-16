@@ -1,0 +1,277 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { test } from 'vitest'
+
+const repository = fileURLToPath(new URL('../../', import.meta.url))
+const jsYamlBin = fileURLToPath(new URL('../../desktop/node_modules/js-yaml/bin/js-yaml.js', import.meta.url))
+const forbiddenSignTools = /\b(?:npm|pnpm|npx|node|electron-builder|makensis)\b/i
+const forbiddenSetupActions = /^(?:actions\/setup-node(?:@|$)|\.\/\.github\/actions\/setup(?:$|\/))/
+
+function asRecord(value = /** @type {unknown} */ (undefined)) {
+  if (!(value instanceof Object) || Array.isArray(value)) {
+    return undefined
+  }
+  return new Map(Object.entries(value).map(([key, item]) => [key, /** @type {unknown} */ (item)]))
+}
+
+function asArray(value = /** @type {unknown} */ (undefined)) {
+  return Array.isArray(value) ? value.map((item) => /** @type {unknown} */ (item)) : []
+}
+
+function asString(value = /** @type {unknown} */ (undefined)) {
+  return Object.prototype.toString.call(value) === '[object String]' ? String(value) : ''
+}
+
+function loadWorkflow(name = '') {
+  const path = new URL(`.github/workflows/${name}`, `file://${repository}`)
+  const text = readFileSync(path, 'utf8')
+  const json = execFileSync(process.execPath, [jsYamlBin], { input: text, encoding: 'utf8' })
+  const parsed = asRecord(/** @type {unknown} */ (JSON.parse(json)))
+  assert.ok(parsed !== undefined, `Failed to parse workflow ${name}`)
+  return parsed
+}
+
+function jobsOf(workflow = new Map()) {
+  const jobs = asRecord(workflow.get('jobs'))
+  assert.ok(jobs !== undefined, 'Workflow is missing jobs')
+  return [...jobs.entries()].map(([id, raw]) => {
+    const job = asRecord(raw)
+    assert.ok(job !== undefined, `Job ${id} must be an object`)
+    return { id, job }
+  })
+}
+
+function stepsOf(job = new Map()) {
+  return asArray(job.get('steps')).map((raw) => asRecord(raw) ?? new Map())
+}
+
+function permissionsOf(value = /** @type {unknown} */ (undefined)) {
+  return asRecord(value) ?? new Map()
+}
+
+function assertIsolatedSignJob(workflowName = '', jobId = '', job = new Map()) {
+  const steps = stepsOf(job)
+  assert.ok(steps.length > 0, `${workflowName}:${jobId} must define steps`)
+  const checkoutSteps = steps.filter((step) => asString(step.get('uses')).startsWith('actions/checkout@'))
+  assert.equal(checkoutSteps.length, 1, `${workflowName}:${jobId} must have exactly one checkout step`)
+  const checkoutWith = asRecord(checkoutSteps[0]?.get('with'))
+  assert.ok(checkoutWith !== undefined, `${workflowName}:${jobId} checkout must specify with`)
+  assert.equal(checkoutWith.get('persist-credentials'), false, `${workflowName}:${jobId} must not persist credentials`)
+  assert.equal(
+    checkoutWith.get('sparse-checkout-cone-mode'),
+    false,
+    `${workflowName}:${jobId} must disable sparse-checkout cone mode`,
+  )
+  assert.equal(
+    asString(checkoutWith.get('sparse-checkout')).trim(),
+    '.github/scripts/sign-windows.ps1',
+    `${workflowName}:${jobId} must sparse-checkout only .github/scripts/sign-windows.ps1`,
+  )
+
+  for (const step of steps) {
+    const uses = asString(step.get('uses'))
+    const run = asString(step.get('run'))
+    assert.doesNotMatch(
+      uses,
+      forbiddenSetupActions,
+      `${workflowName}:${jobId} must not set up Node or repository tooling (${uses})`,
+    )
+    assert.doesNotMatch(
+      uses,
+      forbiddenSignTools,
+      `${workflowName}:${jobId} must not invoke build/packaging tools via uses (${uses})`,
+    )
+    assert.doesNotMatch(
+      run,
+      forbiddenSignTools,
+      `${workflowName}:${jobId} must not run npm, pnpm, npx, node, electron-builder, or makensis`,
+    )
+  }
+}
+
+test('Windows sign jobs isolate checkout to sign-windows.ps1 and never run Node, npm, or packaging tools', () => {
+  const workflows = ['win-sign-rehearsal.yml']
+  if (existsSync(new URL('.github/workflows/win-sign.yml', `file://${repository}`))) {
+    workflows.push('win-sign.yml')
+  }
+  for (const name of workflows) {
+    const workflow = loadWorkflow(name)
+    const jobs = new Map(jobsOf(workflow).map(({ id, job }) => [id, job]))
+    for (const signJobId of ['sign-inner', 'sign-installer']) {
+      const signJob = jobs.get(signJobId)
+      assert.ok(signJob !== undefined, `${name} must define ${signJobId}`)
+      assertIsolatedSignJob(name, signJobId, signJob)
+    }
+  }
+})
+
+test('rehearsal, packaging, desktop-runtime, and CI workflows stay key-free with no id-token or release-signing', () => {
+  for (const name of ['ci.yml', 'desktop-runtime.yml', 'win-package-verify.yml', 'win-sign-rehearsal.yml']) {
+    const workflow = loadWorkflow(name)
+    assert.equal(
+      permissionsOf(workflow.get('permissions')).has('id-token'),
+      false,
+      `${name} must not declare workflow-level id-token permission`,
+    )
+    for (const { id, job } of jobsOf(workflow)) {
+      assert.equal(
+        permissionsOf(job.get('permissions')).has('id-token'),
+        false,
+        `${name}:${id} must not declare job-level id-token permission`,
+      )
+      assert.doesNotMatch(
+        JSON.stringify(job.get('environment') ?? ''),
+        /release-signing/i,
+        `${name}:${id} must not reference release-signing environment`,
+      )
+      const withMap = asRecord(job.get('with'))
+      if (withMap !== undefined) {
+        assert.doesNotMatch(
+          JSON.stringify(withMap.get('environment') ?? ''),
+          /release-signing/i,
+          `${name}:${id} must not pass release-signing environment`,
+        )
+      }
+    }
+  }
+})
+
+test('only explicitly allowed workflows may declare id-token or reference release-signing', () => {
+  const idTokenAllowed = new Set([
+    'win-sign.yml',
+    'release-2-build-candidates.yml',
+    'release-3-create-draft-release.yml',
+  ])
+  const releaseEnvAllowed = new Set([
+    'mac-sign.yml',
+    'startos-sign.yml',
+    'win-sign.yml',
+    'release-2-build-candidates.yml',
+    'release-3-create-draft-release.yml',
+  ])
+  const dir = fileURLToPath(new URL('.github/workflows', `file://${repository}`))
+  const files = readdirSync(dir).filter((name) => name.endsWith('.yml') || name.endsWith('.yaml'))
+  assert.ok(files.length > 0)
+  for (const name of files) {
+    const workflow = loadWorkflow(name)
+    if (permissionsOf(workflow.get('permissions')).has('id-token')) {
+      assert.ok(idTokenAllowed.has(name), `${name} is not allowed to request id-token`)
+    }
+    for (const { id, job } of jobsOf(workflow)) {
+      if (permissionsOf(job.get('permissions')).has('id-token')) {
+        assert.ok(idTokenAllowed.has(name), `${name}:${id} is not allowed to request id-token`)
+        if (name === 'win-sign.yml') {
+          assert.ok(
+            id === 'sign-inner' || id === 'sign-installer',
+            `Only sign-inner and sign-installer in win-sign.yml may request id-token (found ${id})`,
+          )
+        }
+      }
+      const envText = JSON.stringify(job.get('environment') ?? '')
+      if (/release-signing/i.test(envText)) {
+        assert.ok(releaseEnvAllowed.has(name), `${name}:${id} is not allowed to use release-signing`)
+        if (name === 'win-sign.yml') {
+          assert.ok(
+            id === 'sign-inner' || id === 'sign-installer',
+            `Only sign-inner and sign-installer in win-sign.yml may use release-signing (found ${id})`,
+          )
+        }
+      }
+    }
+  }
+})
+
+test('win-package-verify.yml validates unknown steps, builds the 0.0.1 upgrade fixture, and verifies hash-bound inputs', () => {
+  const workflow = loadWorkflow('win-package-verify.yml')
+  const jobs = new Map(jobsOf(workflow).map(({ id, job }) => [id, job]))
+
+  const invalidStep = jobs.get('invalid-step')
+  assert.ok(invalidStep !== undefined, 'win-package-verify.yml must reject unknown step values')
+  assert.match(asString(invalidStep.get('if')), /inputs\.step != 'package' && inputs\.step != 'verify'/)
+  assert.ok(
+    stepsOf(invalidStep).some((step) => /\bexit 1\b/.test(asString(step.get('run')))),
+    'invalid-step must exit 1',
+  )
+
+  const pkg = jobs.get('package')
+  assert.ok(pkg !== undefined)
+  const pkgRuns = stepsOf(pkg)
+    .map((step) => asString(step.get('run')))
+    .join('\n')
+  assert.match(pkgRuns, /bash desktop\/build\.sh --win-installer desktop\/release\/win-unpacked/)
+  assert.match(pkgRuns, /-c\.extraMetadata\.version=0\.0\.1/)
+  assert.match(pkgRuns, /-c\.buildVersion=0\.0\.1/)
+  assert.match(pkgRuns, /git diff --exit-code/)
+
+  const verify = jobs.get('verify')
+  assert.ok(verify !== undefined)
+  const downloads = stepsOf(verify)
+    .filter((step) => asString(step.get('uses')).startsWith('actions/download-artifact@'))
+    .map((step) => asRecord(step.get('with')) ?? new Map())
+  const downloadedIds = downloads.map((w) => asString(w.get('artifact-ids')))
+  for (const expected of [
+    '${{ inputs.signed-id }}',
+    '${{ inputs.installer-id }}',
+    '${{ inputs.upgrade-fixture-id }}',
+    '${{ inputs.unsigned-installer-id }}',
+  ]) {
+    assert.ok(downloadedIds.includes(expected), `verify must download ${expected} by artifact-ids`)
+  }
+})
+
+test('win-sign-rehearsal.yml runs test-mode signing and all asserted negative tests without Node/npm', () => {
+  const workflow = loadWorkflow('win-sign-rehearsal.yml')
+  const jobs = new Map(jobsOf(workflow).map(({ id, job }) => [id, job]))
+
+  const signInnerRuns = stepsOf(jobs.get('sign-inner') ?? new Map())
+    .map((step) => asString(step.get('run')))
+    .join('\n')
+  const signInstallerRuns = stepsOf(jobs.get('sign-installer') ?? new Map())
+    .map((step) => asString(step.get('run')))
+    .join('\n')
+  assert.match(signInnerRuns, /sign-windows\.ps1 -Mode test -Target inner/)
+  assert.match(signInstallerRuns, /sign-windows\.ps1 -Mode test -Target installer/)
+
+  const negative = jobs.get('negative-tests')
+  assert.ok(negative !== undefined, 'win-sign-rehearsal.yml must define negative-tests')
+  const negativeRuns = stepsOf(negative)
+    .map((step) => asString(step.get('run')))
+    .join('\n')
+  assert.doesNotMatch(negativeRuns, forbiddenSignTools)
+  for (const name of [
+    'tamper-installer',
+    'tamper-tor',
+    'swap-uninstaller',
+    'corrupt-manifest',
+    'corrupt-tar',
+    'extra-pe',
+    'tamper-non-pe',
+  ]) {
+    assert.match(
+      negativeRuns,
+      new RegExp(`test-windows-signing-negative\\.ps1 -Case ${name}\\b`),
+      `negative-tests must execute -Case ${name}`,
+    )
+  }
+})
+
+test('all Windows signing and rehearsal uploaded artifacts use the Bitcoin-Control-Center- prefix for PR cleanup', () => {
+  for (const name of ['desktop-runtime.yml', 'win-package-verify.yml', 'win-sign-rehearsal.yml']) {
+    const workflow = loadWorkflow(name)
+    for (const { id, job } of jobsOf(workflow)) {
+      for (const step of stepsOf(job)) {
+        if (!asString(step.get('uses')).startsWith('actions/upload-artifact@')) {
+          continue
+        }
+        const artifactName = asString(asRecord(step.get('with'))?.get('name'))
+        assert.match(
+          artifactName,
+          /^Bitcoin-Control-Center-/,
+          `${name}:${id} uploaded artifact "${artifactName}" must start with Bitcoin-Control-Center-`,
+        )
+      }
+    }
+  }
+})

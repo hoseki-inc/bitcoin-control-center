@@ -5,10 +5,40 @@ Set-StrictMode -Version Latest
 $tool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
 $uninstaller = 'Uninstall Bitcoin Control Center.exe'
 $upstream = 'd3dcompiler_47.dll','dxcompiler.dll','dxil.dll'
+$sha256Oid = '2.16.840.1.101.3.4.2.1'
+$upstreamTimestampOids = '2.16.840.1.101.3.4.2.1','2.16.840.1.101.3.4.2.2','2.16.840.1.101.3.4.2.3'
+$rfc3161Oid = '1.3.6.1.4.1.311.3.3.1'
+$x500OidMap = @{
+    CN = '2.5.4.3'
+    L = '2.5.4.7'
+    S = '2.5.4.8'
+    ST = '2.5.4.8'
+    O = '2.5.4.10'
+    OU = '2.5.4.11'
+    C = '2.5.4.6'
+    STREET = '2.5.4.9'
+    SERIALNUMBER = '2.5.4.5'
+    DC = '0.9.2342.19200300.100.1.25'
+    UID = '0.9.2342.19200300.100.1.1'
+    E = '1.2.840.113549.1.9.1'
+    EMAILADDRESS = '1.2.840.113549.1.9.1'
+}
 
 function Assert-Hash($Path, $Expected) {
-    if ($Expected -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $Path).Hash -ne $Expected) {
+    if ($Expected -cnotmatch '\A[a-f0-9]{64}\z' -or (Get-FileHash -LiteralPath $Path).Hash -ne $Expected) {
         throw "Hash mismatch for $Path"
+    }
+}
+
+function Assert-SafePath($Name) {
+    if ([string]::IsNullOrEmpty($Name) -or $Name.StartsWith('/') -or $Name.EndsWith('/')) {
+        throw "Unsafe tar path $Name"
+    }
+    foreach ($part in $Name.Split('/')) {
+        if (!$part -or $part -eq '.' -or $part -eq '..' -or
+            $part -match '[<>:"\\|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)') {
+            throw "Unsafe tar path $Name"
+        }
     }
 }
 
@@ -20,11 +50,7 @@ function Expand-Bundle($Path, $Expected, $Destination) {
     try {
         while ($entry = $reader.GetNextEntry()) {
             $name = $entry.Name.TrimEnd('/')
-            foreach ($part in $name.Split('/')) {
-                if (!$part -or $part -match '[<>:"\\|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)') {
-                    throw "Unsafe tar path $name"
-                }
-            }
+            Assert-SafePath $name
             if (!$seen.Add($name)) { throw "Duplicate tar path $name" }
             $file = Join-Path $root $name
             if ($entry.EntryType -eq 'Directory') {
@@ -40,14 +66,30 @@ function Expand-Bundle($Path, $Expected, $Destination) {
 function Read-Bundle($Root, [switch]$Signed) {
     $manifest = Get-Content -Raw "$Root/manifest.json" | ConvertFrom-Json
     if ($manifest.unsignedElevateSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+        $manifest.lockSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
         $manifest.schema -ne 1 -or $manifest.sourceCommit -cne $env:GITHUB_SHA -or
-        $manifest.builder -ne '26.18.0' -or $manifest.releaseVersion -notmatch '^\d+\.\d+\.\d+:\d+$') {
+        $manifest.builder -cne '26.18.0' -or $manifest.releaseVersion -notmatch '^\d+\.\d+\.\d+:\d+$') {
         throw 'Wrong build identity'
+    }
+    if (!$manifest.PSObject.Properties['nonPeFiles'] -or $null -eq $manifest.nonPeFiles) {
+        throw 'Missing nonPeFiles in manifest'
     }
     $expected = @{'manifest.json' = $true}
     if ($Signed) { $expected.Add('inner.cer',$true) }
-    foreach ($item in $manifest.files) {
+    $allPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    [void]$allPaths.Add('manifest.json')
+    if ($Signed) { [void]$allPaths.Add('inner.cer') }
+    foreach ($item in @($manifest.files)) {
+        Assert-SafePath $item.path
+        if (!$allPaths.Add($item.path)) { throw "Duplicate manifest path $($item.path)" }
         $expected.Add($item.path,$true)
+    }
+    foreach ($item in @($manifest.nonPeFiles)) {
+        Assert-SafePath $item.path
+        if (!$allPaths.Add($item.path)) { throw "Duplicate manifest path $($item.path)" }
+        if ($item.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or $item.size -lt 0) {
+            throw "Invalid non-PE entry $($item.path)"
+        }
     }
     $actual = @(Get-ChildItem -LiteralPath $Root -Recurse -Force -File)
     if ($actual.Count -ne $expected.Count) { throw 'Bundle file count mismatch' }
@@ -56,7 +98,7 @@ function Read-Bundle($Root, [switch]$Signed) {
         $name = [IO.Path]::GetRelativePath($base,$file.FullName).Replace('\','/')
         if (!$expected.ContainsKey($name)) { throw "Unlisted file $name" }
     }
-    foreach ($item in $manifest.files) {
+    foreach ($item in @($manifest.files)) {
         $file = Join-Path $Root $item.path
         Assert-Hash $file $item.sha256
         if ((Get-Item -LiteralPath $file).Length -ne $item.size -or !(Test-PE $file)) { throw "Invalid PE $file" }
@@ -77,42 +119,263 @@ function Test-PE($Path) {
     try {
         if ($reader.BaseStream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { return $false }
         $reader.BaseStream.Position = 60
-        $reader.BaseStream.Position = $reader.ReadUInt32()
-        return $reader.BaseStream.Position + 4 -le $reader.BaseStream.Length -and $reader.ReadUInt32() -eq 0x4550
+        $peOffset = [int64]$reader.ReadUInt32()
+        if ($peOffset + 4 -gt $reader.BaseStream.Length) { return $false }
+        $reader.BaseStream.Position = $peOffset
+        return $reader.ReadUInt32() -eq 0x4550
     } finally { $reader.Dispose() }
 }
 
-function Assert-Digest($Path) {
+function Compute-HashByOid([byte[]]$Data, [string]$Oid) {
+    switch ($Oid) {
+        '2.16.840.1.101.3.4.2.1' { return ,([Security.Cryptography.SHA256]::HashData($Data)) }
+        '2.16.840.1.101.3.4.2.2' { return ,([Security.Cryptography.SHA384]::HashData($Data)) }
+        '2.16.840.1.101.3.4.2.3' { return ,([Security.Cryptography.SHA512]::HashData($Data)) }
+        default { throw "Unsupported hash algorithm OID $Oid" }
+    }
+}
+
+function Assert-Digest($Path, [switch]$Upstream) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).Path))
     try {
+        $streamLength = $reader.BaseStream.Length
+        if ($streamLength -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { throw "Invalid PE $Path" }
         $reader.BaseStream.Position = 60
-        $optional = $reader.ReadUInt32() + 24
+        $peOffset = [int64]$reader.ReadUInt32()
+        if ($peOffset + 26 -gt $streamLength) { throw "Invalid PE $Path" }
+        $reader.BaseStream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid PE $Path" }
+        $optional = $peOffset + 24
         $reader.BaseStream.Position = $optional
         $directory = switch ($reader.ReadUInt16()) { 0x10b {96} 0x20b {112} default {throw "Invalid PE $Path"} }
+        if ($optional + $directory + 40 -gt $streamLength) { throw "Invalid PE $Path" }
+        $reader.BaseStream.Position = $optional + $directory - 4
+        if ($reader.ReadUInt32() -le 4) { throw "Unsigned PE $Path" }
         $reader.BaseStream.Position = $optional + $directory + 32
-        $certOffset = $reader.ReadUInt32()
-        $certSize = $reader.ReadUInt32()
-        if ($certOffset -eq 0 -or $certSize -lt 8) { throw "Unsigned PE $Path" }
+        $certOffset = [int64]$reader.ReadUInt32()
+        $certSize = [int64]$reader.ReadUInt32()
+        if ($certOffset -eq 0 -or $certSize -lt 8 -or ($certOffset + $certSize) -gt $streamLength) {
+            throw "Unsigned PE $Path"
+        }
         $reader.BaseStream.Position = $certOffset
-        $length = $reader.ReadUInt32()
-        if ($length -lt 8 -or $length -gt $certSize) { throw "Invalid certificate table on $Path" }
-        $reader.BaseStream.Position += 4
+        $length = [int64]$reader.ReadUInt32()
+        [void]$reader.ReadUInt16()
+        $certType = $reader.ReadUInt16()
+        if ($length -lt 8 -or $length -gt $certSize -or $certType -ne 2) {
+            throw "Invalid certificate table on $Path"
+        }
+        $raw = $reader.ReadBytes([int]($length - 8))
+        $ber = [System.Formats.Asn1.AsnReader]::new($raw, 'BER')
         $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
-        $cms.Decode($reader.ReadBytes($length - 8))
+        $cms.Decode($ber.ReadEncodedValue().ToArray())
         $data = [System.Formats.Asn1.AsnReader]::new($cms.ContentInfo.Content, 'BER')
         $content = $data.ReadSequence()
         [void]$content.ReadEncodedValue()
-        $oid = $content.ReadSequence().ReadSequence().ReadObjectIdentifier()
-        if ($oid -ne '2.16.840.1.101.3.4.2.1' -or $cms.SignerInfos.Count -ne 1 -or
-            '1.3.6.1.4.1.311.3.3.1' -notin $cms.SignerInfos[0].UnsignedAttributes.Oid.Value) {
+        $fileDigestOid = $content.ReadSequence().ReadSequence().ReadObjectIdentifier()
+        if ($fileDigestOid -ne $sha256Oid -or $cms.SignerInfos.Count -ne 1) {
             throw "Expected SHA256 and RFC 3161 on $Path"
         }
+        $signer = $cms.SignerInfos[0]
+        if ($signer.DigestAlgorithm.Value -ne $sha256Oid) {
+            throw "Expected SHA256 signer digest on $Path"
+        }
+        $tsAttrs = @($signer.UnsignedAttributes | Where-Object { $_.Oid.Value -eq $rfc3161Oid })
+        if ($tsAttrs.Count -lt 1 -or $tsAttrs[0].Values.Count -lt 1) {
+            throw "Expected SHA256 and RFC 3161 on $Path"
+        }
+        $tsBytes = $tsAttrs[0].Values[0].RawData
+        $tsCms = [Security.Cryptography.Pkcs.SignedCms]::new()
+        $tsCms.Decode($tsBytes)
+        if ($tsCms.ContentInfo.ContentType.Value -ne '1.2.840.113549.1.9.16.1.4' -or $tsCms.SignerInfos.Count -lt 1) {
+            throw "Invalid RFC 3161 timestamp on $Path"
+        }
+        $tsCms.CheckSignature($true)
+        [byte[]]$tstInfoBytes = $tsCms.ContentInfo.Content
+        if ($tstInfoBytes.Length -gt 0 -and $tstInfoBytes[0] -eq 0x04) {
+            $tstReader = [System.Formats.Asn1.AsnReader]::new($tstInfoBytes, 'BER')
+            [byte[]]$tstInfoBytes = $tstReader.ReadOctetString()
+        }
+        $tokenInfo = $null
+        $consumed = 0
+        if (![Security.Cryptography.Pkcs.Rfc3161TimestampTokenInfo]::TryDecode([ReadOnlyMemory[byte]]::new($tstInfoBytes), [ref]$tokenInfo, [ref]$consumed) -or
+            $consumed -ne $tstInfoBytes.Length -or $null -eq $tokenInfo) {
+            throw "Invalid RFC 3161 timestamp on $Path"
+        }
+        $tsHashOid = $tokenInfo.HashAlgorithmId.Value
+        $allowedTsOids = if ($Upstream) { $upstreamTimestampOids } else { @($sha256Oid) }
+        if ($tsHashOid -notin $allowedTsOids) {
+            throw "Expected SHA256 RFC 3161 timestamp digest on $Path"
+        }
+        if ($tokenInfo.Timestamp -eq [DateTimeOffset]::MinValue) {
+            throw "Missing RFC 3161 timestamp value on $Path"
+        }
+        [byte[]]$expectedImprint = Compute-HashByOid $signer.GetSignature() $tsHashOid
+        [byte[]]$actualImprint = $tokenInfo.GetMessageHash().ToArray()
+        if (![Linq.Enumerable]::SequenceEqual($expectedImprint, $actualImprint)) {
+            throw "RFC 3161 timestamp imprint mismatch on $Path"
+        }
     } finally { $reader.Dispose() }
+}
+
+function Resolve-X500AttributeOid([string]$Key) {
+    $trimmed = $Key.Trim()
+    if ([string]::IsNullOrEmpty($trimmed)) { throw 'Empty X.500 attribute key' }
+    $upper = $trimmed.ToUpperInvariant()
+    if ($x500OidMap.ContainsKey($upper)) { return $x500OidMap[$upper] }
+    if ($upper -match '^OID\.(\d+(?:\.\d+)+)$') { return $Matches[1] }
+    if ($upper -match '^\d+(?:\.\d+)+$') { return $upper }
+    $resolved = [Security.Cryptography.Oid]::new($trimmed).Value
+    if ([string]::IsNullOrEmpty($resolved) -or $resolved -notmatch '^\d+(?:\.\d+)+$') {
+        throw "Unknown X.500 attribute key $trimmed"
+    }
+    return $resolved
+}
+
+function Get-X500RdnList([Security.Cryptography.X509Certificates.X500DistinguishedName]$Dn) {
+    $reader = [System.Formats.Asn1.AsnReader]::new($Dn.RawData, 'BER')
+    $seq = $reader.ReadSequence()
+    $rdns = [Collections.Generic.List[object]]::new()
+    while ($seq.HasData) {
+        $set = $seq.ReadSetOf()
+        $attrs = [Collections.Generic.List[object]]::new()
+        while ($set.HasData) {
+            $atv = $set.ReadSequence()
+            $oid = $atv.ReadObjectIdentifier()
+            $tag = $atv.PeekTag()
+            if ($tag.TagClass -ne [System.Formats.Asn1.TagClass]::Universal) {
+                throw "Unsupported X.500 value tag on OID $oid"
+            }
+            $value = $atv.ReadCharacterString([System.Formats.Asn1.UniversalTagNumber]$tag.TagValue)
+            $attrs.Add([pscustomobject]@{ oid = $oid; value = $value })
+        }
+        $rdns.Add(@($attrs | Sort-Object oid, value))
+    }
+    $rdns.Reverse()
+    return ,$rdns.ToArray()
+}
+
+function ConvertFrom-X500Subject([string]$Subject) {
+    if ([string]::IsNullOrWhiteSpace($Subject)) { throw 'Empty X.500 subject' }
+    $len = $Subject.Length
+    $i = 0
+    $rdns = [Collections.Generic.List[object]]::new()
+    while ($i -lt $len) {
+        $attrs = [Collections.Generic.List[object]]::new()
+        while ($true) {
+            while ($i -lt $len -and [char]::IsWhiteSpace($Subject[$i])) { $i++ }
+            $keyStart = $i
+            while ($i -lt $len -and $Subject[$i] -ne '=' -and $Subject[$i] -ne ',' -and $Subject[$i] -ne ';' -and $Subject[$i] -ne '+') { $i++ }
+            if ($i -ge $len -or $Subject[$i] -ne '=') { throw "Invalid X.500 subject: $Subject" }
+            $oid = Resolve-X500AttributeOid $Subject.Substring($keyStart, $i - $keyStart)
+            $i++
+            while ($i -lt $len -and [char]::IsWhiteSpace($Subject[$i])) { $i++ }
+            $sb = [Text.StringBuilder]::new()
+            if ($i -lt $len -and $Subject[$i] -eq '"') {
+                $i++
+                $closed = $false
+                while ($i -lt $len) {
+                    $ch = $Subject[$i]
+                    if ($ch -eq '"') {
+                        if ($i + 1 -lt $len -and $Subject[$i + 1] -eq '"') {
+                            [void]$sb.Append('"')
+                            $i += 2
+                        } else {
+                            $i++
+                            $closed = $true
+                            break
+                        }
+                    } elseif ($ch -eq '\') {
+                        if ($i + 1 -ge $len) { throw "Unterminated escape in X.500 subject: $Subject" }
+                        [void]$sb.Append($Subject[$i + 1])
+                        $i += 2
+                    } else {
+                        [void]$sb.Append($ch)
+                        $i++
+                    }
+                }
+                if (!$closed) { throw "Unterminated quote in X.500 subject: $Subject" }
+                while ($i -lt $len -and [char]::IsWhiteSpace($Subject[$i])) { $i++ }
+                $value = $sb.ToString()
+            } else {
+                $hexBytes = [Collections.Generic.List[byte]]::new()
+                $trailingSpaces = 0
+                while ($i -lt $len) {
+                    $ch = $Subject[$i]
+                    if ($ch -eq ',' -or $ch -eq ';' -or $ch -eq '+') { break }
+                    if ($ch -eq '\') {
+                        if ($i + 1 -ge $len) { throw "Unterminated escape in X.500 subject: $Subject" }
+                        if ($i + 2 -lt $len -and $Subject.Substring($i + 1, 2) -match '^[0-9A-Fa-f]{2}$') {
+                            $hexBytes.Add([Convert]::ToByte($Subject.Substring($i + 1, 2), 16))
+                            $trailingSpaces = 0
+                            $i += 3
+                            continue
+                        }
+                        if ($hexBytes.Count -gt 0) {
+                            [void]$sb.Append([Text.Encoding]::UTF8.GetString($hexBytes.ToArray()))
+                            $hexBytes.Clear()
+                        }
+                        [void]$sb.Append($Subject[$i + 1])
+                        $trailingSpaces = 0
+                        $i += 2
+                    } else {
+                        if ($hexBytes.Count -gt 0) {
+                            [void]$sb.Append([Text.Encoding]::UTF8.GetString($hexBytes.ToArray()))
+                            $hexBytes.Clear()
+                        }
+                        [void]$sb.Append($ch)
+                        if ([char]::IsWhiteSpace($ch)) { $trailingSpaces++ } else { $trailingSpaces = 0 }
+                        $i++
+                    }
+                }
+                if ($hexBytes.Count -gt 0) {
+                    [void]$sb.Append([Text.Encoding]::UTF8.GetString($hexBytes.ToArray()))
+                }
+                if ($trailingSpaces -gt 0) { $sb.Length -= $trailingSpaces }
+                $value = $sb.ToString()
+            }
+            $attrs.Add([pscustomobject]@{ oid = $oid; value = $value })
+            if ($i -lt $len -and $Subject[$i] -eq '+') {
+                $i++
+                continue
+            }
+            break
+        }
+        $rdns.Add(@($attrs | Sort-Object oid, value))
+        if ($i -lt $len) {
+            if ($Subject[$i] -ne ',' -and $Subject[$i] -ne ';') { throw "Invalid X.500 delimiter in: $Subject" }
+            $i++
+            while ($i -lt $len -and [char]::IsWhiteSpace($Subject[$i])) { $i++ }
+            if ($i -ge $len) { throw "Trailing delimiter in X.500 subject: $Subject" }
+        }
+    }
+    return ,$rdns.ToArray()
+}
+
+function Test-X500SubjectMatch([Security.Cryptography.X509Certificates.X500DistinguishedName]$Actual, [string]$Expected) {
+    $actualRdns = Get-X500RdnList $Actual
+    $expectedRdns = ConvertFrom-X500Subject $Expected
+    if ($actualRdns.Count -ne $expectedRdns.Count) { return $false }
+    for ($idx = 0; $idx -lt $actualRdns.Count; $idx++) {
+        $aSet = @($actualRdns[$idx])
+        $eSet = @($expectedRdns[$idx])
+        if ($aSet.Count -ne $eSet.Count) { return $false }
+        for ($j = 0; $j -lt $aSet.Count; $j++) {
+            if ($aSet[$j].oid -cne $eSet[$j].oid -or $aSet[$j].value -cne $eSet[$j].value) {
+                return $false
+            }
+        }
+    }
+    return $true
 }
 
 function Get-CertThumbprint($Path) {
     $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $Path).Path)
     try { return $cert.Thumbprint.ToLowerInvariant() } finally { $cert.Dispose() }
+}
+
+function Get-CertSubject($Path) {
+    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $Path).Path)
+    try { return $cert.Subject } finally { $cert.Dispose() }
 }
 
 function Trust-PublicKey($Path) {
@@ -121,7 +384,7 @@ function Trust-PublicKey($Path) {
     }
 }
 
-function Assert-Signature($Path, $Thumbprint) {
+function Assert-Signature($Path, [string]$Thumbprint, [string]$ExpectedSubject, [switch]$Upstream) {
     Write-Host "Verifying $Path"
     $output = & $tool verify /pa /all /v /tw $Path 2>&1
     $output | ForEach-Object { "$_" } | Out-Host
@@ -130,12 +393,20 @@ function Assert-Signature($Path, $Thumbprint) {
     }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid') { throw "Invalid signature on $Path" }
-    if ($Thumbprint) {
-        if ($signature.SignerCertificate.Thumbprint -ne $Thumbprint) { throw "Wrong signer on $Path" }
-    } elseif ($signature.SignerCertificate.GetNameInfo('SimpleName',$false) -notin 'Microsoft Corporation','Microsoft Windows','Microsoft Windows Publisher') {
-        throw "Unexpected upstream signer on $Path"
+    if ($Upstream) {
+        if ($signature.SignerCertificate.GetNameInfo('SimpleName',$false) -notin 'Microsoft Corporation','Microsoft Windows','Microsoft Windows Publisher') {
+            throw "Unexpected upstream signer on $Path"
+        }
+    } else {
+        if (!$Thumbprint -and !$ExpectedSubject) { throw "Missing expected signer identity for $Path" }
+        if ($Thumbprint -and $signature.SignerCertificate.Thumbprint -ne $Thumbprint) {
+            throw "Wrong signer on $Path"
+        }
+        if ($ExpectedSubject -and !(Test-X500SubjectMatch $signature.SignerCertificate.SubjectName $ExpectedSubject)) {
+            throw "Subject mismatch on $Path"
+        }
     }
-    Assert-Digest $Path
+    Assert-Digest $Path -Upstream:$Upstream
 }
 
 function Get-Installer($Root) {
@@ -155,12 +426,12 @@ if ($Mode -ne 'test' -or !$Target -or (git rev-parse HEAD) -cne $env:GITHUB_SHA)
 if ($Target -eq 'inner') {
     Expand-Bundle input/pe.tar $env:PE_SHA256 pe
     $manifest = Read-Bundle pe
-    $paths = foreach ($item in $manifest.files) {
+    $paths = foreach ($item in @($manifest.files)) {
         $file = Join-Path pe $item.path
         $item | Add-Member -NotePropertyName upstream -NotePropertyValue $false
         if ($item.path -in $upstream) {
             try {
-                Assert-Signature $file $null
+                Assert-Signature $file -Upstream
                 $item.upstream = $true
                 continue
             } catch { Write-Host "Signing $file because $_" }
@@ -182,10 +453,10 @@ foreach ($attempt in 1..3) {
     if ($attempt -eq 3) { throw 'Signing failed' }
     Start-Sleep -Seconds (5 * $attempt)
 }
-foreach ($path in $paths) { Assert-Signature $path $cert.Thumbprint }
+foreach ($path in $paths) { Assert-Signature $path -Thumbprint $cert.Thumbprint -ExpectedSubject $cert.Subject }
 
 if ($Target -eq 'inner') {
-    foreach ($item in $manifest.files) {
+    foreach ($item in @($manifest.files)) {
         $file = Join-Path pe $item.path
         $item.sha256 = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
         $item.size = (Get-Item -LiteralPath $file).Length

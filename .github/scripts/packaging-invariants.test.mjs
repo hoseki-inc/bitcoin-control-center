@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { test } from 'vitest'
+import desktopPackageLock from '../../desktop/package-lock.json' with { type: 'json' }
+import desktopPackage from '../../desktop/package.json' with { type: 'json' }
 
 const repository = fileURLToPath(new URL('../../', import.meta.url))
 /** @param {string} path */
@@ -89,4 +91,38 @@ test('every package.json pins exact dependency versions', () => {
 
 test('npm and pnpm save exact versions by default', () => {
   assert.match(read('.npmrc'), /^save-exact=true$/m)
+})
+
+test('Windows signing scripts and workflows never hardcode a publisher name while keeping uninstall Publisher', () => {
+  const targets = [
+    '.github/scripts/sign-windows.ps1',
+    '.github/scripts/verify-windows-installer.ps1',
+    '.github/scripts/test-windows-signing-negative.ps1',
+    '.github/workflows/win-package-verify.yml',
+    '.github/workflows/win-sign-rehearsal.yml',
+    'desktop/scripts/win-sign-hook.mjs',
+    'desktop/scripts/stage-win-sign-inputs.mjs',
+  ]
+  if (existsSync(new URL('.github/workflows/win-sign.yml', `file://${repository}`))) {
+    targets.push('.github/workflows/win-sign.yml')
+  }
+  for (const path of targets) {
+    const text = read(path)
+    assert.doesNotMatch(text, /Hoseki,?\s*Inc\.?/i, `${path} must not hardcode Hoseki, Inc.`)
+    assert.doesNotMatch(text, /CN=(?!Rehearsal-)/i, `${path} must not hardcode a certificate publisher subject`)
+  }
+  assert.equal(desktopPackage.author, 'Hoseki, Inc.')
+})
+
+test('desktop pins electron-builder and app-builder-lib to 26.18.0 for Windows NSIS signing handoff', () => {
+  assert.equal(
+    desktopPackage.devDependencies['electron-builder'],
+    '26.18.0',
+    'Bumping electron-builder requires rerunning the Windows signing rehearsal',
+  )
+  assert.equal(
+    desktopPackageLock.packages['node_modules/app-builder-lib'].version,
+    '26.18.0',
+    'Bumping app-builder-lib requires rerunning the Windows signing rehearsal',
+  )
 })

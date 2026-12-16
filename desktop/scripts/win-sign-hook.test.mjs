@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test, vi } from 'vitest'
-import { elevate, sign, uninstaller } from './win-sign-hook.mjs'
+import { elevate, sha256, sign, uninstaller } from './win-sign-hook.mjs'
 
 test('only substitutes the two NSIS inputs and leaves the outer installer alone', ({ onTestFinished }) => {
   const dir = mkdtempSync(join(tmpdir(), 'nsis-'))
@@ -59,4 +59,47 @@ test('only substitutes the two NSIS inputs and leaves the outer installer alone'
   assert.equal(readFileSync(helper, 'utf8'), 'signed')
   assert.equal(readFileSync(uninstall, 'utf8'), 'signed')
   assert.equal(readFileSync(installer, 'utf8'), 'outer')
+})
+
+test('ignores unset hook mode, ignores non-uninstaller captures, and rejects invalid hook configuration', ({
+  onTestFinished,
+}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'nsis-mode-'))
+  onTestFinished(() => {
+    rmSync(dir, { recursive: true })
+  })
+  onTestFinished(() => vi.unstubAllEnvs())
+  const sample = join(dir, 'sample.exe')
+  writeFileSync(sample, 'original')
+
+  vi.stubEnv('BCC_WIN_SIGN_HOOK', undefined)
+  vi.stubEnv('BCC_WIN_INSTALLER', undefined)
+  assert.doesNotThrow(() => {
+    sign({ path: sample })
+  })
+  assert.equal(readFileSync(sample, 'utf8'), 'original')
+
+  vi.stubEnv('BCC_WIN_SIGN_HOOK', `capture=${dir}`)
+  assert.doesNotThrow(() => {
+    sign({ path: sample })
+  })
+  assert.equal(existsSync(join(dir, 'uninstaller.exe')), false)
+
+  for (const mode of ['', 'bogus=dir', 'substitute']) {
+    vi.stubEnv('BCC_WIN_SIGN_HOOK', mode)
+    vi.stubEnv('BCC_WIN_INSTALLER', sample)
+    assert.throws(() => {
+      sign({ path: sample })
+    }, /Invalid signing hook mode/)
+  }
+
+  vi.stubEnv('BCC_WIN_SIGN_HOOK', `substitute=${dir}`)
+  vi.stubEnv('BCC_WIN_INSTALLER', undefined)
+  assert.throws(() => {
+    sign({ path: sample })
+  }, /Invalid signing hook mode/)
+
+  assert.throws(() => {
+    sha256('not-a-buffer')
+  }, /Expected file bytes/)
 })

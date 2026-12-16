@@ -109,6 +109,8 @@ jobs:
     if: needs.changes.outputs.desktop == 'true'
     uses: ./.github/workflows/win-sign-rehearsal.yml
     with:
+      win-artifact-id: ${{ needs.desktop.outputs.win-artifact-id }}
+      win-sha256: ${{ needs.desktop.outputs.win-sha256 }}
       win-pe-artifact-id: ${{ needs.desktop.outputs.win-pe-artifact-id }}
       win-pe-sha256: ${{ needs.desktop.outputs.win-pe-sha256 }}
       win-unpacked-artifact-id: ${{ needs.desktop.outputs.win-unpacked-artifact-id }}

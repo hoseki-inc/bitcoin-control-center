@@ -24,15 +24,18 @@ export function checkArchive(archive = 'release/win-unpacked/resources/app.asar'
   }
 }
 
-function describe(root = 'release/pe', path = uninstaller) {
+function describeFile(root = 'release/pe', path = uninstaller) {
   const bytes = readFileSync(join(root, path))
-  if (isPE(bytes)) {
-    return { path, size: bytes.length, sha256: sha256(bytes) }
-  }
+  return { pe: isPE(bytes), entry: { path, size: bytes.length, sha256: sha256(bytes) } }
 }
 
-export function inventory(root = resolve('release/win-unpacked')) {
-  const files = []
+function comparePath(left = { path: '' }, right = { path: '' }) {
+  return left.path < right.path ? -1 : left.path > right.path ? 1 : 0
+}
+
+export function inventoryTree(root = resolve('release/win-unpacked')) {
+  const pe = []
+  const nonPe = []
   for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
     if (entry.isSymbolicLink()) {
       throw new Error('Unexpected link in Windows tree')
@@ -41,12 +44,24 @@ export function inventory(root = resolve('release/win-unpacked')) {
       continue
     }
     const path = relative(root, join(entry.parentPath, entry.name)).replaceAll('\\', '/')
-    const file = describe(root, path)
-    if (file) {
-      files.push(file)
+    const described = describeFile(root, path)
+    if (described.pe) {
+      pe.push(described.entry)
+    } else {
+      nonPe.push(described.entry)
     }
   }
-  return files
+  pe.sort(comparePath)
+  nonPe.sort(comparePath)
+  return { pe, nonPe }
+}
+
+export function inventory(root = resolve('release/win-unpacked')) {
+  return inventoryTree(root).pe
+}
+
+export function inventoryNonPE(root = resolve('release/win-unpacked')) {
+  return inventoryTree(root).nonPe
 }
 
 export const requiredFiles = [
@@ -72,18 +87,22 @@ async function stage() {
   rmSync(bundle, { recursive: true, force: true })
   mkdirSync(bundle)
   checkArchive()
-  const files = inventory()
+  const { pe: files, nonPe: nonPeFiles } = inventoryTree(tree)
   assertRequiredFiles(files)
+  if (!nonPeFiles.some((file) => file.path === 'resources/app.asar')) {
+    throw new Error('Missing non-PE: resources/app.asar')
+  }
   for (const { path } of files) {
     mkdirSync(dirname(join(bundle, path)), { recursive: true })
     copyFileSync(join(tree, path), join(bundle, path))
   }
   copyFileSync('release/uninstaller.exe', join(bundle, uninstaller))
-  const captured = describe()
-  if (!captured) {
+  const captured = describeFile()
+  if (!captured.pe) {
     throw new Error('Invalid NSIS uninstaller')
   }
-  files.push(captured)
+  files.push(captured.entry)
+  files.sort(comparePath)
   const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
   const releaseVersion = execFileSync(process.execPath, ['../start9/scripts/version.mjs', 'get'], {
     encoding: 'utf8',
@@ -99,6 +118,7 @@ async function stage() {
     builder: packages['node_modules/app-builder-lib'].version,
     unsignedElevateSha256: files.find((file) => file.path === elevate).sha256,
     files,
+    nonPeFiles,
   }
   writeFileSync(join(bundle, 'manifest.json'), JSON.stringify(manifest, null, 2))
   await create({ cwd: bundle, file: resolve('release/pe.tar'), portable: true }, [

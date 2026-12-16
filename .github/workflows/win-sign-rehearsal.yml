@@ -3,6 +3,12 @@ name: Windows test signing
 on:
   workflow_call:
     inputs:
+      win-artifact-id:
+        type: string
+        required: true
+      win-sha256:
+        type: string
+        required: true
       win-pe-artifact-id:
         type: string
         required: true
@@ -107,7 +113,7 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: [sign-inner, sign-installer]
+    needs: [sign-inner, package, sign-installer]
     uses: ./.github/workflows/win-package-verify.yml
     with:
       signed-id: ${{ needs.sign-inner.outputs.artifact-id }}
@@ -116,3 +122,71 @@ jobs:
       installer-id: ${{ needs.sign-installer.outputs.artifact-id }}
       installer-sha256: ${{ needs.sign-installer.outputs.sha256 }}
       installer-thumbprint: ${{ needs.sign-installer.outputs.thumbprint }}
+      upgrade-fixture-id: ${{ needs.package.outputs.upgrade-fixture-id }}
+      upgrade-fixture-sha256: ${{ needs.package.outputs.upgrade-fixture-sha256 }}
+      unsigned-installer-id: ${{ inputs.win-artifact-id }}
+      unsigned-installer-sha256: ${{ inputs.win-sha256 }}
+
+  negative-tests:
+    needs: [sign-inner, sign-installer]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      SIGNED_SHA256: ${{ needs.sign-inner.outputs.sha256 }}
+      UNPACKED_SHA256: ${{ inputs.win-unpacked-sha256 }}
+      INSTALLER_SHA256: ${{ needs.sign-installer.outputs.sha256 }}
+      INSTALLER_THUMBPRINT: ${{ needs.sign-installer.outputs.thumbprint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/sign-windows.ps1
+            .github/scripts/verify-windows-installer.ps1
+            .github/scripts/test-windows-signing-negative.ps1
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-inner.outputs.artifact-id }}
+          path: handoff
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.win-unpacked-artifact-id }}
+          path: handoff
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-installer.outputs.artifact-id }}
+          path: input
+          merge-multiple: true
+      - name: Reject tampered installer (hash and signature)
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case tamper-installer
+      - name: Reject dropped or replaced Tor binary
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case tamper-tor
+      - name: Reject swapped foreign-signed uninstaller
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case swap-uninstaller
+      - name: Reject corrupted manifest
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case corrupt-manifest
+      - name: Reject corrupted or unsafe tar
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case corrupt-tar
+      - name: Reject extra PE in install tree
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case extra-pe
+      - name: Reject tampered, extra, or missing non-PE file
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-negative.ps1 -Case tamper-non-pe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: Bitcoin-Control-Center-win-x64-negative-tests
+          path: evidence/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
