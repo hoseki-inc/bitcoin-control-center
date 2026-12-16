@@ -33,6 +33,9 @@ mac:
   entitlements: entitlements.mac.plist
   entitlementsInherit: entitlements.mac.plist
 win:
+  signtoolOptions:
+    sign: ./scripts/win-sign-hook.mjs
+    signingHashAlgorithms: [sha256]
   target:
     - target: nsis
       arch:

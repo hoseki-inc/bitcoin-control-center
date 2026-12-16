@@ -50,7 +50,7 @@ jobs:
                   desktop=true
                   startos=true
                   ;;
-                desktop/*|.github/workflows/desktop-runtime.yml)
+                desktop/*|.github/workflows/desktop-runtime.yml|.github/workflows/win-*.yml|.github/scripts/*windows*.ps1)
                   desktop=true
                   ;;
                 start9/*|.github/actions/setup-startos/*|.github/actions/install-start-cli/*|.github/actions/sign-startos-package/*|.github/workflows/startos-build.yml|.github/workflows/startos-sign.yml)
@@ -101,6 +101,18 @@ jobs:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
     uses: ./.github/workflows/desktop-runtime.yml
+    with:
+      stage-win-sign-inputs: true
+
+  rehearsal:
+    needs: [changes, desktop]
+    if: needs.changes.outputs.desktop == 'true'
+    uses: ./.github/workflows/win-sign-rehearsal.yml
+    with:
+      win-pe-artifact-id: ${{ needs.desktop.outputs.win-pe-artifact-id }}
+      win-pe-sha256: ${{ needs.desktop.outputs.win-pe-sha256 }}
+      win-unpacked-artifact-id: ${{ needs.desktop.outputs.win-unpacked-artifact-id }}
+      win-unpacked-sha256: ${{ needs.desktop.outputs.win-unpacked-sha256 }}
 
   startos:
     needs: changes
@@ -111,7 +123,7 @@ jobs:
   # never skip this gate and accidentally satisfy branch protection.
   verify:
     if: always()
-    needs: [changes, checks, desktop, startos]
+    needs: [changes, checks, desktop, rehearsal, startos]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable build to pass
@@ -120,6 +132,8 @@ jobs:
           CHECKS_RESULT: ${{ needs.checks.result }}
           DESKTOP_REQUIRED: ${{ needs.changes.outputs.desktop }}
           DESKTOP_RESULT: ${{ needs.desktop.result }}
+          REHEARSAL_REQUIRED: ${{ needs.changes.outputs.desktop }}
+          REHEARSAL_RESULT: ${{ needs.rehearsal.result }}
           STARTOS_REQUIRED: ${{ needs.changes.outputs.startos }}
           STARTOS_RESULT: ${{ needs.startos.result }}
         run: |
@@ -127,7 +141,7 @@ jobs:
             echo "::error::Build selection and repository checks must succeed."
             exit 1
           fi
-          for platform in DESKTOP STARTOS; do
+          for platform in DESKTOP REHEARSAL STARTOS; do
             required_variable="${platform}_REQUIRED"
             result_variable="${platform}_RESULT"
             required="${!required_variable}"

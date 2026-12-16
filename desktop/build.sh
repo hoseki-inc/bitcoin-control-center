@@ -12,8 +12,8 @@ case "$TARGET" in
       *) echo 'Specify --win to cross-build Windows, or use a native Mac/Windows runner.' >&2; exit 1 ;;
     esac
     ;;
-  --mac|--mac-dir|--win|--all) ;;
-  *) echo 'Usage: ./desktop/build.sh [--mac|--mac-dir|--win|--all]' >&2; exit 1 ;;
+  --mac|--mac-dir|--win|--all|--win-installer) ;;
+  *) echo 'Usage: ./desktop/build.sh [--mac|--mac-dir|--win|--all|--win-installer <tree>]' >&2; exit 1 ;;
 esac
 
 cd "$REPO_ROOT"
@@ -24,6 +24,28 @@ APP_VERSION="${VERSION%:*}"
 SOURCE_SHA="$(git rev-parse HEAD)"
 SOURCE_DIRTY=false
 if [[ -n "$(git status --porcelain)" ]]; then SOURCE_DIRTY=true; fi
+
+COMMON=(
+  --publish never
+  "-c.extraMetadata.version=$APP_VERSION"
+  "-c.extraMetadata.bccReleaseVersion=$VERSION"
+  "-c.extraMetadata.bccSourceCommit=$SOURCE_SHA"
+  "-c.extraMetadata.bccSourceDirty=$SOURCE_DIRTY"
+  "-c.buildVersion=$APP_VERSION"
+)
+
+WIN_NAME="Bitcoin-Control-Center-${TAG}-win-x64"
+if [[ "$TARGET" == --win-installer ]]; then
+  TREE="$(cd "${2:?Expected win-unpacked path}" && pwd)"
+  cd "$SCRIPT_DIR"
+  test "$TREE" = "$SCRIPT_DIR/release/win-unpacked"
+  rm -f "release/$WIN_NAME.exe"
+  BCC_WIN_SIGN_HOOK="substitute=release/signed" BCC_WIN_INSTALLER="release/$WIN_NAME.exe" \
+    npx --no-install electron-builder --win --x64 --prepackaged release/win-unpacked "${COMMON[@]}" \
+    "-c.artifactName=$WIN_NAME.\${ext}"
+  node scripts/stage-artifact.mjs win
+  exit 0
+fi
 
 if [[ "$TARGET" == --mac || "$TARGET" == --mac-dir || "$TARGET" == --all ]]; then
   if [[ "$(uname -s)" != Darwin ]]; then
@@ -59,15 +81,6 @@ fi
 corepack pnpm build:desktop:app
 
 cd "$SCRIPT_DIR"
-COMMON=(
-  --publish never
-  "-c.extraMetadata.version=$APP_VERSION"
-  "-c.extraMetadata.bccReleaseVersion=$VERSION"
-  "-c.extraMetadata.bccSourceCommit=$SOURCE_SHA"
-  "-c.extraMetadata.bccSourceDirty=$SOURCE_DIRTY"
-  "-c.buildVersion=$APP_VERSION"
-)
-
 if [[ "$TARGET" == --win || "$TARGET" == --all ]]; then
   if [[ ! -f node_modules/@libsql/win32-x64-msvc/index.node ]]; then
     echo "==> Installing the Windows libSQL prebuild for cross-platform packaging..."
@@ -107,9 +120,16 @@ if [[ "$TARGET" == --mac || "$TARGET" == --all ]]; then
   node scripts/stage-artifact.mjs mac
 fi
 if [[ "$TARGET" == --win || "$TARGET" == --all ]]; then
+  if [[ "${BCC_STAGE_WIN_SIGN_INPUTS:-}" == true ]]; then
+    rm -f release/uninstaller.exe
+    export BCC_WIN_SIGN_HOOK="capture=release"
+  fi
   npx --no-install electron-builder --win --x64 "${COMMON[@]}" \
-    "-c.artifactName=Bitcoin-Control-Center-${TAG}-win-x64.\${ext}"
+    "-c.artifactName=$WIN_NAME.\${ext}"
   node scripts/stage-artifact.mjs win
+  if [[ "${BCC_STAGE_WIN_SIGN_INPUTS:-}" == true ]]; then
+    node scripts/stage-win-sign-inputs.mjs
+  fi
 fi
 
 echo "Installers and release metadata are in desktop/release/artifacts/"
