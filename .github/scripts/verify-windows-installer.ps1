@@ -185,9 +185,10 @@ function Test-Installer {
         if (!(Test-Path -LiteralPath $licensePath)) {
             throw 'Missing LICENSE.electron.txt in same-version baseline install'
         }
-        $actualText = (Get-Content -Raw -LiteralPath $licensePath).Trim()
+        $lines = @(Get-Content -LiteralPath $licensePath | Where-Object { $_ -ne '' })
+        $lastLine = if ($lines.Count -gt 0) { $lines[-1].Trim() } else { '' }
         $actualHash = (Get-FileHash -LiteralPath $licensePath).Hash.ToLowerInvariant()
-        if ($actualText -cne 'same-version-baseline-revision' -or $actualHash -ceq $expectedLicenseHash) {
+        if ($lines.Count -lt 2 -or $lastLine -cne 'same-version-baseline-revision' -or $actualHash -ceq $expectedLicenseHash) {
             throw 'Same-version baseline payload is not distinguishable from target'
         }
     }

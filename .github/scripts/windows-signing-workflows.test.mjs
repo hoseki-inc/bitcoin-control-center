@@ -275,7 +275,8 @@ test('win-package-verify.yml validates unknown steps, builds both upgrade fixtur
   assert.match(pkgRuns, /bash desktop\/build\.sh --win-installer desktop\/release\/win-unpacked/)
   assert.match(pkgRuns, /-c\.extraMetadata\.version=0\.0\.1/)
   assert.match(pkgRuns, /-c\.buildVersion=0\.0\.1/)
-  assert.match(pkgRuns, /same-version-baseline-revision/)
+  assert.match(pkgRuns, /same-version-baseline-revision\\n'\s+>>\s+release\/win-unpacked\/LICENSE\.electron\.txt/)
+  assert.doesNotMatch(pkgRuns, /[^>]>\s*release\/win-unpacked\/LICENSE\.electron\.txt/)
   assert.match(pkgRuns, /Bitcoin-Control-Center-same-version-fixture-win-x64/)
   assert.match(pkgRuns, /git diff --exit-code/)
 

@@ -113,7 +113,7 @@ jobs:
               -c.buildVersion=0.0.1 \
               "-c.artifactName=Bitcoin-Control-Center-upgrade-fixture-0.0.1-win-x64.\${ext}"
             test -f release/win-unpacked/LICENSE.electron.txt
-            printf 'same-version-baseline-revision\n' > release/win-unpacked/LICENSE.electron.txt
+            printf '\nsame-version-baseline-revision\n' >> release/win-unpacked/LICENSE.electron.txt
             npx --no-install electron-builder --win --x64 --prepackaged release/win-unpacked \
               --publish never \
               "-c.extraMetadata.version=${app_version}" \
