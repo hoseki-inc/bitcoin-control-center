@@ -51,6 +51,7 @@ overrides:
   protobufjs@<7.6.5: 7.6.5
   qs@<6.16.1: 6.16.1
   rollup@<4.59.0: 4.59.0
+  semver@>=7.0.0 <7.8.6: 7.8.6
   shell-quote@<1.9.0: 1.9.0
   source-map-js@>=1.0.0 <1.2.2: 1.2.2
   tiny-secp256k1@<1.1.7: 1.1.7
@@ -61,7 +62,7 @@ overrides:
   undici@>=5.29.0 <6.24.0: 6.24.1
   undici@<5.29.0: 5.29.0
   uuid@<11.1.1: 11.1.1
-  vite@>=6.0.0 <6.4.5: 6.4.5
+  vite@>=6.0.0 <6.4.6: 6.4.6
   ws@>=8.0.0 <8.23.0: 8.23.0
   yaml@>=2.0.0 <2.8.3: 2.8.3
   yaml@>=1.0.0 <1.10.3: 1.10.3
@@ -6193,16 +6194,6 @@ packages:
     resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
     hasBin: true
 
-  semver@7.7.3:
-    resolution: {integrity: sha512-SdsKMrI9TdgjdweUSR9MweHA4EJ8YxHn8DFaDisvhVlUOe4BF1tLD7GAj0lIqWVl+dPb/rExr0Btby5loQm20Q==}
-    engines: {node: '>=10'}
-    hasBin: true
-
-  semver@7.8.5:
-    resolution: {integrity: sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==}
-    engines: {node: '>=10'}
-    hasBin: true
-
   semver@7.8.6:
     resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
@@ -6746,18 +6737,18 @@ packages:
   vite-plugin-node-polyfills@0.28.0:
     resolution: {integrity: sha512-NXct/ci2ef4fRyCfTb8fk2HmR80Rv7icLd+cRH41TnUugDzdKMFKqFPpZYCFUInZMMem9bkLv5pkq02+7Xu7+w==}
     peerDependencies:
-      vite: 6.4.5
+      vite: 6.4.6
 
   vite-tsconfig-paths@5.1.4:
     resolution: {integrity: sha512-cYj0LRuLV2c2sMqhqhGpaO3LretdtMn/BVX4cPLanIZuwwrkVl+lK84E/miEXkCHWXuq65rhNN4rXsBcOB3S4w==}
     peerDependencies:
-      vite: 6.4.5
+      vite: 6.4.6
     peerDependenciesMeta:
       vite:
         optional: true
 
-  vite@6.4.5:
-    resolution: {integrity: sha512-4enwjFfi4IwtEh0w+jPzpLVOFQiPHmmzPxcHXQOyEur47o6u0jE573DmGpjA+7irXoMLYRZD5ZaFUEneS3abPg==}
+  vite@6.4.6:
+    resolution: {integrity: sha512-RtsraAwEG68idOA6iUOoIpOlcSKROnf815aIq9qHTSrDNpLoBrBa12suyfcEd8qn0xwOVQI1Yhm1GbmTjF600A==}
     engines: {node: ^18.0.0 || ^20.0.0 || >=22.0.0}
     hasBin: true
     peerDependencies:
@@ -6855,7 +6846,7 @@ packages:
       '@vitest/ui': 5.1.1
       happy-dom: '*'
       jsdom: '*'
-      vite: 6.4.5
+      vite: 6.4.6
     peerDependenciesMeta:
       '@edge-runtime/vm':
         optional: true
@@ -8419,8 +8410,8 @@ snapshots:
       '@ladle/react-context': 1.0.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@mdx-js/mdx': 3.1.1
       '@mdx-js/react': 3.1.1(@types/react@18.3.31)(react@19.3.1)
-      '@vitejs/plugin-react': 4.7.0(vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
-      '@vitejs/plugin-react-swc': 3.11.0(vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
+      '@vitejs/plugin-react': 4.7.0(vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
+      '@vitejs/plugin-react-swc': 3.11.0(vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
       axe-core: 4.11.1
       boxen: 8.0.1
       chokidar: 4.0.3
@@ -8447,8 +8438,8 @@ snapshots:
       remark-gfm: 4.0.1
       source-map: 0.7.6
       vfile: 6.0.3
-      vite: 6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
-      vite-tsconfig-paths: 5.1.4(@typescript/typescript6@6.0.2)(vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
+      vite: 6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
+      vite-tsconfig-paths: 5.1.4(@typescript/typescript6@6.0.2)(vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))
     transitivePeerDependencies:
       - '@swc/helpers'
       - '@types/node'
@@ -8471,15 +8462,15 @@ snapshots:
       '@ledgerhq/errors': 6.37.0
       '@ledgerhq/logs': 6.19.0
       rxjs: 7.8.2
-      semver: 7.7.3
+      semver: 7.8.6
 
   '@ledgerhq/devices@8.16.0':
     dependencies:
-      semver: 7.7.3
+      semver: 7.8.6
 
   '@ledgerhq/devices@8.18.1':
     dependencies:
-      semver: 7.8.5
+      semver: 7.8.6
 
   '@ledgerhq/errors@6.37.0': {}
 
@@ -8495,7 +8486,7 @@ snapshots:
       bs58: 4.0.1
       bs58check: 2.1.2
       invariant: 2.2.4
-      semver: 7.7.3
+      semver: 7.8.6
 
   '@ledgerhq/hw-transport-webhid@6.36.0':
     dependencies:
@@ -9644,15 +9635,15 @@ snapshots:
 
   '@ungap/structured-clone@1.3.3': {}
 
-  '@vitejs/plugin-react-swc@3.11.0(vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))':
+  '@vitejs/plugin-react-swc@3.11.0(vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))':
     dependencies:
       '@rolldown/pluginutils': 1.0.0-beta.27
       '@swc/core': 1.15.47
-      vite: 6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
+      vite: 6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
     transitivePeerDependencies:
       - '@swc/helpers'
 
-  '@vitejs/plugin-react@4.7.0(vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))':
+  '@vitejs/plugin-react@4.7.0(vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3))':
     dependencies:
       '@babel/core': 7.29.6
       '@babel/plugin-transform-react-jsx-self': 7.27.1(@babel/core@7.29.6)
@@ -9660,7 +9651,7 @@ snapshots:
       '@rolldown/pluginutils': 1.0.0-beta.27
       '@types/babel__core': 7.20.5
       react-refresh: 0.17.0
-      vite: 6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
+      vite: 6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
     transitivePeerDependencies:
       - supports-color
 
@@ -11032,7 +11023,7 @@ snapshots:
       process-warning: 5.1.0
       rfdc: 1.4.1
       secure-json-parse: 4.1.0
-      semver: 7.8.5
+      semver: 7.8.6
       toad-cache: 3.7.4
 
   fastq@1.20.3:
@@ -13413,10 +13404,6 @@ snapshots:
 
   semver@6.3.2: {}
 
-  semver@7.7.3: {}
-
-  semver@7.8.5: {}
-
   semver@7.8.6: {}
 
   set-blocking@2.0.0: {}
@@ -14022,18 +14009,18 @@ snapshots:
     transitivePeerDependencies:
       - rollup
 
-  vite-tsconfig-paths@5.1.4(@typescript/typescript6@6.0.2)(vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)):
+  vite-tsconfig-paths@5.1.4(@typescript/typescript6@6.0.2)(vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)):
     dependencies:
       debug: 4.4.3
       globrex: 0.1.2
       tsconfck: 3.1.6(@typescript/typescript6@6.0.2)
     optionalDependencies:
-      vite: 6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
+      vite: 6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3)
     transitivePeerDependencies:
       - supports-color
       - typescript
 
-  vite@6.4.5(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3):
+  vite@6.4.6(@types/node@22.20.1)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.108.2)(tsx@4.23.15)(yaml@2.8.3):
     dependencies:
       esbuild: 0.25.12
       fdir: 6.5.0(picomatch@4.0.5)
