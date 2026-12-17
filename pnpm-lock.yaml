@@ -70,6 +70,9 @@ patchedDependencies:
   '@ladle/react@5.1.1':
     hash: d8d56a06607c9b1b6aa5736749fe6d17df06f4dc11f1791fe7269508dd5dd72d
     path: patches/@ladle__react@5.1.1.patch
+  lottie-web@5.13.0:
+    hash: ef54757a2ddd65b6f8178f7161969c6d8c8559d451b2b076d9f93b5f26ac235a
+    path: patches/lottie-web@5.13.0.patch
 
 importers:
 
@@ -11917,11 +11920,11 @@ snapshots:
 
   lottie-react@2.4.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     dependencies:
-      lottie-web: 5.13.0
+      lottie-web: 5.13.0(patch_hash=ef54757a2ddd65b6f8178f7161969c6d8c8559d451b2b076d9f93b5f26ac235a)
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
 
-  lottie-web@5.13.0: {}
+  lottie-web@5.13.0(patch_hash=ef54757a2ddd65b6f8178f7161969c6d8c8559d451b2b076d9f93b5f26ac235a): {}
 
   lru-cache@11.5.3: {}
 

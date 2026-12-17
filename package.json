@@ -201,7 +201,8 @@
     },
     "minimumReleaseAge": 10080,
     "patchedDependencies": {
-      "@ladle/react@5.1.1": "patches/@ladle__react@5.1.1.patch"
+      "@ladle/react@5.1.1": "patches/@ladle__react@5.1.1.patch",
+      "lottie-web@5.13.0": "patches/lottie-web@5.13.0.patch"
     }
   }
 }

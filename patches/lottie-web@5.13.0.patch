@@ -1,0 +1,40 @@
+diff --git a/build/player/lottie.js b/build/player/lottie.js
+index ecaaf2d0022c4d8f9d5bd2cfe8e948669eb9f5f3..70d9856a2e636f7a115655454898e019f3771b17 100644
+--- a/build/player/lottie.js
++++ b/build/player/lottie.js
+@@ -4438,6 +4438,10 @@
+   lottie.__getFactory = getFactory;
+   lottie.version = '5.13.0';
+   function checkReady() {
++    if (typeof document === 'undefined') {
++      clearInterval(readyStateCheckInterval);
++      return;
++    }
+     if (document.readyState === 'complete') {
+       clearInterval(readyStateCheckInterval);
+       searchAnimations();
+@@ -4464,7 +4468,7 @@
+     queryString = myScript.src ? myScript.src.replace(/^[^\?]+\??/, '') : ''; // eslint-disable-line no-useless-escape
+     renderer = getQueryVariable('renderer');
+   }
+-  var readyStateCheckInterval = setInterval(checkReady, 100);
++  var readyStateCheckInterval;
+ 
+   // this adds bodymovin to the window object for backwards compatibility
+   try {
+@@ -17058,6 +17062,15 @@
+   registerEffect$1(35, SVGTransformEffect, false);
+   registerEffect(35, CVTransformEffect);
+ 
++  if (document.readyState === 'complete') {
++    searchAnimations();
++  } else {
++    readyStateCheckInterval = setInterval(checkReady, 100);
++    if (readyStateCheckInterval && typeof readyStateCheckInterval.unref === 'function') {
++      readyStateCheckInterval.unref();
++    }
++  }
++
+   return lottie;
+ 
+ }));
