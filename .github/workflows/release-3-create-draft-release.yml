@@ -302,7 +302,7 @@ jobs:
       win-unpacked-artifact-id: ${{ needs.desktop.outputs.win-unpacked-artifact-id }}
       win-unpacked-sha256: ${{ needs.desktop.outputs.win-unpacked-sha256 }}
       signed-artifact: Bitcoin-Control-Center-win-x64-release
-      require-publisher-signing: false
+      require-publisher-signing: true
 
   assemble:
     name: Assemble and verify release files
@@ -393,7 +393,7 @@ jobs:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           node .github/scripts/assemble-desktop-release.mjs desktop-artifacts artifacts "$VERSION" "$SOURCE_SHA" \
-            --append-notes artifacts/GITHUB_RELEASE_NOTES.md
+            --require-windows-signing --append-notes artifacts/GITHUB_RELEASE_NOTES.md
           (cd artifacts && sha256sum -c SHA256SUMS)
 
       - name: Upload the release files
