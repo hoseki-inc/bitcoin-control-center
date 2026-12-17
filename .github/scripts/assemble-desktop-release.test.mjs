@@ -4,7 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { onTestFinished, test } from 'vitest'
-import { assembleDesktopRelease } from './assemble-desktop-release.mjs'
+import {
+  AZURE_WINDOWS_SIGNING,
+  UNSIGNED_WINDOWS_SIGNING,
+  assembleDesktopRelease,
+  formatDesktopReleaseNotes,
+  parseArgs,
+} from './assemble-desktop-release.mjs'
 
 const version = '0.2.3:1'
 const sourceCommit = 'a'.repeat(40)
@@ -135,4 +141,65 @@ test('requires both platforms at the exact packaging revision', () => {
   rmSync(f.win.directory, { recursive: true })
   assert.throws(f.run, /ENOENT/)
   assert.equal(existsSync(join(f.output, f.mac.report.file)), false)
+})
+
+test('always rejects test-signed reports even when Windows signing is not required', () => {
+  for (const signing of ['test', 'Test', 'test-cert']) {
+    const f = fixture()
+    writeFileSync(f.win.manifest, JSON.stringify({ ...f.win.report, signing }))
+    assert.throws(f.run, /test-signed/)
+    assert.equal(existsSync(join(f.output, f.mac.report.file)), false)
+  }
+})
+
+test('requireWindowsSigning rejects unsigned or non-Azure Windows reports and accepts Azure signing', () => {
+  for (const signing of [undefined, UNSIGNED_WINDOWS_SIGNING, 'self-signed', 'test']) {
+    const f = fixture()
+    const updated = signing === undefined ? f.win.report : { ...f.win.report, signing }
+    writeFileSync(f.win.manifest, JSON.stringify(updated))
+    assert.throws(() => {
+      assembleDesktopRelease(f.downloads, f.output, version, sourceCommit, { requireWindowsSigning: true })
+    }, /publisher signing is required|test-signed/)
+    assert.equal(existsSync(join(f.output, f.mac.report.file)), false)
+  }
+
+  const f = fixture()
+  writeFileSync(
+    f.win.manifest,
+    JSON.stringify({ ...f.win.report, signing: AZURE_WINDOWS_SIGNING, publisher: 'CN=Example Publisher' }),
+  )
+  assembleDesktopRelease(f.downloads, f.output, version, sourceCommit, { requireWindowsSigning: true })
+  assert.ok(existsSync(join(f.output, f.win.report.file)))
+})
+
+test('generates release notes per Windows signing mode and rejects test mode', () => {
+  const signedNotes = formatDesktopReleaseNotes(AZURE_WINDOWS_SIGNING)
+  assert.match(signedNotes, /The Windows installer and its programs are signed and timestamped/)
+  assert.match(signedNotes, /DESKTOP_BUILDS\.json/)
+  assert.match(signedNotes, /SmartScreen can still warn on early downloads/)
+
+  const unsignedNotes = formatDesktopReleaseNotes(UNSIGNED_WINDOWS_SIGNING)
+  assert.match(unsignedNotes, /The Windows installer has no publisher signature yet/)
+
+  assert.throws(() => formatDesktopReleaseNotes('test'), /test-signed/)
+  assert.throws(() => formatDesktopReleaseNotes('custom'), /Unexpected Windows signing mode/)
+
+  const f = fixture()
+  const notesPath = join(f.output, 'GITHUB_RELEASE_NOTES.md')
+  writeFileSync(notesPath, 'Base release notes.\n')
+  writeFileSync(f.win.manifest, JSON.stringify({ ...f.win.report, signing: AZURE_WINDOWS_SIGNING }))
+  assembleDesktopRelease(f.downloads, f.output, version, sourceCommit, { appendNotes: notesPath })
+  const combined = readFileSync(notesPath, 'utf8')
+  assert.ok(combined.startsWith('Base release notes.\n'))
+  assert.match(combined, /The Windows installer and its programs are signed and timestamped/)
+})
+
+test('parses CLI flags for --require-windows-signing and --append-notes', () => {
+  const parsed = parseArgs(['dl', 'out', version, sourceCommit, '--require-windows-signing', '--append-notes', 'n.md'])
+  assert.equal(parsed.downloads, 'dl')
+  assert.equal(parsed.output, 'out')
+  assert.equal(parsed.options.requireWindowsSigning, true)
+  assert.equal(parsed.options.appendNotes, 'n.md')
+  assert.throws(() => parseArgs(['dl', 'out', version, sourceCommit, '--unknown']), /Unknown option/)
+  assert.throws(() => parseArgs(['dl', 'out', version, sourceCommit, '--append-notes']), /Expected a file path/)
 })

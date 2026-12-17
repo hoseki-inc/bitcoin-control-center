@@ -94,6 +94,9 @@ jobs:
       - run: npm --prefix start9 run check
       - run: pnpm test
       - run: npm --prefix start9 test
+      - name: Run Windows signing PowerShell unit tests
+        shell: pwsh
+        run: ./.github/scripts/test-windows-signing-unit.ps1
       - name: Build web, StartOS, and desktop bundles
         run: pnpm build:ci
 

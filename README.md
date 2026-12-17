@@ -539,7 +539,7 @@ Installers are named `Bitcoin-Control-Center-<release-tag>-<platform>-<arch>` an
 
 The [desktop build workflow](.github/workflows/desktop-runtime.yml) builds both installers on pull requests and pushes to `main`, then smoke-tests the packaged runtime (SQLite, backend startup, frontend assets, saved connections, and the bundled Tor binary). Pull request installers are downloadable from the workflow run and are deleted when the pull request closes; builds from `main` are kept for 14 days. The workflow does not replace installing the DMG/EXE, exercising hardware wallets, or testing upgrades with real data.
 
-Pull request, `main`, and local builds are ad-hoc signed, so macOS blocks them. Release 2 candidates from `main`, and every Release 3 draft, are re-signed with the project's Developer ID and notarized by Apple in a separate job that runs no build code ([Mac signing workflow](.github/workflows/mac-sign.yml)). Windows installers have no publisher signature yet, and automatic updates are separate release work.
+Pull request, `main`, and local builds are ad-hoc signed, so macOS blocks them. Release 2 candidates from `main`, and every Release 3 draft, are re-signed with the project's Developer ID and notarized by Apple in a separate job that runs no build code ([Mac signing workflow](.github/workflows/mac-sign.yml)). Release 2 candidates from `main` and Release 3 drafts also sign and timestamp the Windows installer and its bundled executables when configured, in isolated jobs that run no build code ([Windows signing workflow](.github/workflows/win-sign.yml)); automatic updates are separate release work.
 
 Run the isolated dependency checks in Electron's bundled Node runtime with:
 
