@@ -174,7 +174,7 @@ jobs:
       win-unpacked-artifact-id: ${{ needs.desktop.outputs.win-unpacked-artifact-id }}
       win-unpacked-sha256: ${{ needs.desktop.outputs.win-unpacked-sha256 }}
       signed-artifact: Bitcoin-Control-Center-win-x64-candidate
-      require-publisher-signing: false
+      require-publisher-signing: true
       retention-days: 14
 
   win-passthrough:
@@ -306,5 +306,6 @@ jobs:
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          node .github/scripts/assemble-desktop-release.mjs desktop-artifacts artifacts "$VERSION" "$GITHUB_SHA"
+          node .github/scripts/assemble-desktop-release.mjs desktop-artifacts artifacts "$VERSION" "$GITHUB_SHA" \
+            ${{ github.ref == 'refs/heads/main' && '--require-windows-signing' || '' }}
           (cd artifacts && sha256sum -c SHA256SUMS)
