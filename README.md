@@ -70,7 +70,7 @@ Sentinel is the only application backend and owns the frontend API contract. Dis
 Local browser development requires:
 
 - Git
-- Node.js 22.23.4+, 24.22.1+, or 26.12.1+ within those major versions; `.nvmrc` selects Node 22.23.4
+- Node.js 22.23.4+, 24.22.1+, or 26.12.1+ within those major versions; `.nvmrc` selects Node 22.24.0
 - Corepack and pnpm 10.17.0
 - Access to an Electrum server whose network matches `BITCOIN_NETWORK`
 - A Chromium-based browser for WebHID hardware-wallet workflows

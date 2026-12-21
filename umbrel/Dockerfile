@@ -1,6 +1,6 @@
 # Platform-neutral runtime image for the Umbrel package. umbrel/build.sh builds
 # Sentinel and the web app first, then builds this image from the repository root.
-FROM node:22.23.4-bookworm-slim@sha256:5991875dfb80938dd8a6ba3fe3e96fd04929e70792762b3319d8caadbbe229bc
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 ARG SENTINEL_RELEASE_VERSION
 RUN test -n "$SENTINEL_RELEASE_VERSION" && printf '%s\n' "$SENTINEL_RELEASE_VERSION" | grep -Eq '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}:[0-9]{1,6}$'

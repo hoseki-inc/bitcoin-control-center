@@ -14,7 +14,7 @@ ADD --checksum=sha256:03061b2a50c7a498de2bbb92d7cb078ce433011f085a4994117c2726be
 
 FROM yq-${TARGETARCH} AS yq
 
-FROM node:22.23.4-bookworm-slim@sha256:5991875dfb80938dd8a6ba3fe3e96fd04929e70792762b3319d8caadbbe229bc
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 ENV HOST=0.0.0.0
 ENV PORT=3400
