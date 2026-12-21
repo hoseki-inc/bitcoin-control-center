@@ -200,7 +200,6 @@
       "yaml@>=2.0.0 <2.8.3": "2.8.3",
       "yaml@>=1.0.0 <1.10.3": "1.10.3"
     },
-    "minimumReleaseAge": 10080,
     "patchedDependencies": {
       "@ladle/react@5.1.1": "patches/@ladle__react@5.1.1.patch",
       "lottie-web@5.13.0": "patches/lottie-web@5.13.0.patch"
