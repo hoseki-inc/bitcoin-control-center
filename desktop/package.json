@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@libsql/client": "0.18.0",
-    "@react-pdf/renderer": "4.9.0",
+    "@react-pdf/renderer": "4.9.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "yoga-layout": "3.2.1"
@@ -25,7 +25,7 @@
   "devDependencies": {
     "electron": "44.12.2",
     "electron-builder": "26.18.0",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "overrides": {
     "global-agent": "4.1.3",
